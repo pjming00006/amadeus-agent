@@ -32,7 +32,7 @@ from support import notice_sender
 from support import FakeGitHub
 
 support.stub_boto3()
-from devjobs import dev_job_gates, dev_job_leases, dev_job_worker, dev_jobs, pr_sync  # noqa: E402
+from devjobs import dev_job_gates, dev_job_leases, dev_job_worker, dev_jobs, pr_subscriptions, pr_sync  # noqa: E402
 from devjobs.dev_job_recovery import merge_conflicts  # noqa: E402
 from tracing import turn_record  # noqa: E402
 from test_dev_jobs_salvage import GitJobTest  # noqa: E402
@@ -191,6 +191,11 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.defer_to_holder(mixed=True)
 
     def test_pr_deferred_during_fix_keeps_its_own_lease_and_release(self):
+        self.enterContext(mock.patch.object(pr_subscriptions, "STATE", self.tmp / "subscriptions.json"))
+        sid = "aabbccdd"
+        with pr_subscriptions.locked() as state:
+            state["subs"][sid] = dict(id=sid, repo="r", status="new", bind={"job": "abcdef"}, note="",
+                                      pr=None, seen=None, shas=[], pushes=[], events=[], jobs=[])
         holder = {"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
                   "pr_number": 193, "lease": ["f.txt"]}
         dev_jobs.save_job(holder)
@@ -203,6 +208,14 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual((ended["verdict"], ended["pr_number"], ended["lease"]),
                          ("waiting for #193", 7, ["c0-0.txt", "c1-0.txt"]))
         self.assertEqual(self.origin_log(ended["branch"])[:2], ["another fix file", "the waiting fix"])
+        events = pr_subscriptions.snapshot()[sid]["events"]
+        self.assertEqual([e["kind"] for e in events], ["dev_completed", "review_completed", "dev_completed"])
+        fix = events[-1]
+        self.assertEqual((fix["job"], fix["pr"], fix["stage"], fix["round"]), (ended["id"], 7, "fix", 1))
+        self.assertEqual(fix["head"], self.sh(self.origin, "rev-parse", ended["branch"]))
+        self.assertEqual(fix["pushes"][0]["commits"], 2)
+        self.assertIn("fix", fix["summary"])
+        self.assertIn("not run", fix["check"])
         (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
         self.assertEqual((child["continues"], child["after"], child["id"]),
                          ({"branch": ended["branch"], "pr": 7}, ["hold01"], ended["continuation_id"]))

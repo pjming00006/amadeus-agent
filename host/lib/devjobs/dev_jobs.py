@@ -338,6 +338,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.unread_patches = []
         self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
+        self.pending_fix = None  # a checked fix may publish through defer_for_pr instead of publish_fix
+        self.pending_review = False  # the last review normally travels with the job result
         self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)
         self.followup_findings = []
         self.first_review_commit = None  # the commit review round 1 read, for the later rounds' prompts
@@ -639,6 +641,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
             if not job.get("review_only"):
                 self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
+                self.report_published_fix()
 
         retained_lease = self.deferred_lease(original_lease, holder)
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
@@ -681,6 +684,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             runner.note(str(e))
             continuation_id, retained_lease = runner.defer_for_pr(
                 holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
+            runner.report_pending_review()  # a waiting job has no result event
         if not continuation_id:
             target = job.get("pr_url") or job.get("compare_url")
             published_approval = (verdict in ("approve", ACCEPTED) and job.get("pr_number") and job.get("pr_url")
@@ -692,6 +696,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
     except NeedsAttention as e:
         runner.finish_needs_attention(e)
     except Cancelled:
+        runner.report_pending_review()
         finish_job(job, "cancelled", "ok", "cancelled")
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
                     emoji="🚫")

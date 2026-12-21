@@ -148,8 +148,11 @@ class ReviewSteps:
         reviews = self.job.get("review_reports", []) if rnd == "merge" else []
         review = {"round": rnd, "head": commit, "verdict": result["verdict"],
                   "findings": finding_texts(result["findings"])}
+        # Verification or publication can fail after the reviewer has finished.
+        self.update(review_published=False, review_commit=commit,
+                    review_reports=[*reviews, dict(review, unpublished=True)])
+        self.pending_review = True
         if self.gh and self.pr_number:
-            self.update(review_published=False, review_commit=commit)
             self.verify_pr("publish")
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
@@ -163,10 +166,6 @@ class ReviewSteps:
                           reason="review_publication")
             self.update(review_published=True, review_reports=[*reviews, review])
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
-        else:
-            # A Subscription by job can end with only a compare link.
-            review["unpublished"] = True
-            self.update(review_published=False, review_commit=commit, review_reports=[*reviews, review])
         if rnd != "merge":
             self.followup_findings.clear()  # full reviews report all still-open follow-ups
         for finding in result["findings"]:

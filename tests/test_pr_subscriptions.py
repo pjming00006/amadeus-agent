@@ -1619,6 +1619,125 @@ class ProgressTest(Base):
                       self.calls[-1]["text"])
         self.assertEqual(self.notes(sid)[-1]["step"], "delivered")
 
+    @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+    def test_failed_second_review_publication_keeps_the_review_in_one_failure_report(self):
+        from test_dev_jobs_checks import FOLLOWUP, PR_BODY, REVIEW_CHANGES, review_reply
+
+        worker, job, sid = self.subscribed_worker()
+        worker.steps = [[worker.commit("initial"), PR_BODY.format(what="initial")], REVIEW_CHANGES,
+                        [worker.commit("fixed"), PR_BODY.format(what="fixed")],
+                        review_reply(FOLLOWUP, verdict="approve")]
+        comment = support.FakeGitHub.comment
+
+        def publish(gh, number, body, *, commit_id=None):
+            if "✅ Approve" in body:
+                raise RuntimeError("502 publishing review")
+            return comment(gh, number, body, commit_id=commit_id)
+
+        with mock.patch.object(support.FakeGitHub, "comment", publish):
+            done = worker.run_job(id=JOB, title=job["title"])
+        self.assertEqual(done["status"], "failed")
+        self.assertFalse(done["review_published"])
+        head = worker.sh(worker.origin, "rev-parse", job["branch"])
+        self.gh.prs[7] = pr(head=head)
+        events = self.record(sid)["events"]
+        self.assertEqual([e["kind"] for e in events], ["dev_completed", "review_completed", "dev_completed", "job"])
+        self.assertNotEqual(events[1]["head"], head)
+        for _ in events[:-1]:
+            self.deliver()
+        self.deliver("The fix passed review, but GitHub rejected the review comment.")
+        final = self.calls[-1]["text"]
+        self.assertIn("Could not publish review round 2", final)
+        self.assertIn(f"Review round 2 (not published to GitHub) · verdict: approve · reviewed head: {head}", final)
+        self.assertIn(FOLLOWUP["issue"], final)
+        self.assertNotIn("Review round 1", final)
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertFalse(self.record(sid)["events"])
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+    def test_approval_survives_deferral_before_the_final_check(self):
+        from test_dev_jobs_checks import FOLLOWUP, PR_BODY, review_reply
+        from test_dev_jobs_sync import edit_f
+
+        worker, job, sid = self.subscribed_worker()
+
+        def hold_file(_):
+            dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
+                               "pr_number": 193, "lease": ["f.txt"]})
+
+        worker.steps = [[edit_f("initial\n", "initial"), PR_BODY.format(what="initial")],
+                        [hold_file, review_reply(FOLLOWUP, verdict="approve")]]
+        with mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)), \
+                mock.patch("devjobs.pr_sync.refresh_dependencies"):
+            done = worker.run_job(id=JOB, title=job["title"], scope=["f.txt"])
+        self.assertEqual(done.get("verdict"), "waiting for #193", done.get("error"))
+        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["dev_completed", "review_completed"])
+        self.gh.prs[7] = pr(head=done["review_commit"])
+        self.deliver()
+        self.deliver()
+        self.assertIn(f"Review round 1 · verdict: approve · reviewed head: {done['review_commit']}",
+                      self.calls[-1]["text"])
+        self.assertIn(FOLLOWUP["issue"], self.calls[-1]["text"])
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+    def test_cancellation_during_final_check_keeps_the_completed_review(self):
+        from test_dev_jobs_checks import PR_BODY, REVIEW_APPROVE
+
+        worker, job, sid = self.subscribed_worker()
+        worker.steps = [[worker.commit("initial"), PR_BODY.format(what="initial")], REVIEW_APPROVE]
+        with mock.patch.object(dev_jobs.Runner, "final_check", side_effect=dev_jobs.Cancelled):
+            done = worker.run_job(id=JOB, title=job["title"])
+        self.assertEqual(done["status"], "cancelled")
+        events = self.record(sid)["events"]
+        self.assertEqual([e["kind"] for e in events], ["dev_completed", "review_completed"])
+        self.assertEqual(events[-1]["report"]["head"], done["review_commit"])
+
+    def check_waiting_branch_pushes(self, first):
+        job = failed_job(status="running", base_sha=HEAD_A, pr_number=7)
+        self.gh = FakeGitHub()
+        sid = self.active(bind={"branch": job["branch"]}, grant=["pr.review"])
+        self.gh.prs[7] = pr(head=HEAD_C, branch=job["branch"])
+        with mock.patch.object(subs, "commit_count", side_effect=[3, 2]) as count, \
+                mock.patch.object(dev_jobs, "git", side_effect=[HEAD_B, HEAD_C]), \
+                mock.patch.object(subs, "branch_head", return_value=HEAD_C):
+            subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="first", check="passed")
+            job.update(verdict="changes", review_reports=[
+                {"round": 1, "head": HEAD_B, "verdict": "changes", "findings": ["issue"]}])
+            subs.job_progress(job, "review_completed")
+            subs.job_progress(job, "dev_completed", dev_dir=self.tmp, fix_round=1, summary="second", check="passed")
+            self.assertIsNone(self.record(sid)["pr"])
+            self.assertNotIn("pin", support.SIGNED_SUBS[sid])
+            if first == "scan":
+                self.rescan()
+            elif first == "delivery":
+                self.deliver()
+            job.update(review_reports=[{"round": 2, "head": HEAD_C, "verdict": "approve", "findings": []}])
+            dev_jobs.finish_job(job, "done", "ok", verdict="approve")
+            self.rescan()
+            self.assertEqual(count.call_args_list, [mock.call("r", HEAD_A, HEAD_B), mock.call("r", HEAD_B, HEAD_C)])
+        for _ in range(3 - len(self.calls)):
+            self.deliver()
+        self.deliver("Approved.")
+        initial, review, fix, final = [call["text"] for call in self.calls]
+        self.assertIn(f"job {JOB}: 3 commits, aaaaaaa -> bbbbbbb", initial)
+        self.assertIn(f"/compare/{HEAD_A}...{HEAD_B}", initial)
+        self.assertIn(f"job {JOB}: 2 commits, bbbbbbb -> ccccccc", fix)
+        self.assertIn(f"/compare/{HEAD_B}...{HEAD_C}", fix)
+        self.assertNotIn("Pushes since", review + final)
+        self.assertIn("Review round 2 · verdict: approve", final)
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertFalse(self.record(sid)["events"])
+        self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+
+    def test_waiting_branch_pushes_survive_delivery_before_scan(self):
+        self.check_waiting_branch_pushes("delivery")
+
+    def test_waiting_branch_pushes_survive_scan_before_delivery(self):
+        self.check_waiting_branch_pushes("scan")
+
+    def test_waiting_branch_pushes_survive_job_end_before_delivery(self):
+        self.check_waiting_branch_pushes("end")
+
     def test_waiting_branch_requires_a_unique_verified_match_even_during_progress(self):
         self.gh = FakeGitHub()
         job = failed_job(status="running")

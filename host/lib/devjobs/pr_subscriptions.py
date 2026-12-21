@@ -289,11 +289,16 @@ def discard(sid, trace_id=None):
 
 def adopt(sub, facts, base=None):
     """Start at the job base when known. Only changed() consumes a merge or close, even on the first lookup."""
-    baseline = base if SHA.fullmatch(base or "") else facts["head"]
     sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title", "created_at")}
-    sub["seen"] = {"head": baseline, "draft": facts["draft"], "state": "open"}
-    if baseline and baseline not in sub["shas"]:
-        sub["shas"].append(baseline)
+    # Only use progress from the matching PR. Leave any newer push for changed().
+    heads = sub.pop("candidate_heads", {}).get(str(facts["number"]), [])
+    if SHA.fullmatch(base or ""):
+        heads.insert(0, base)
+    heads = heads or [facts["head"]]
+    sub["seen"] = {"head": heads[-1], "draft": facts["draft"], "state": "open"}
+    for head in heads:
+        if head and head not in sub["shas"]:
+            sub["shas"].append(head)
 
 
 def public(sub):
@@ -650,16 +655,24 @@ def record_job_head(sub, job, head):
         sub["pr"] = {"number": job_pr(job), "url": job.get("pr_url") or "", "branch": job.get("branch") or "",
                      "author": "", "title": job.get("title") or ""}
         sub["seen"] = {"head": None, "draft": False, "state": "open"}
-    seen = sub.get("seen") or {}
-    old = seen.get("head") or job_base(job) or (head if job.get("continues") else None)
-    if head and head not in sub["shas"]:
-        sub["shas"].append(head)
+    if not sub.get("pr") and "branch" in sub["bind"]:
+        # Keep the candidate's history separate until a lookup confirms this PR. The bridge can
+        # already have taken the previous event for verification when the worker publishes again.
+        shas = sub.setdefault("candidate_heads", {}).setdefault(str(job_pr(job)), [])
+        previous = shas[-1] if shas else None
+        pushes = []
+    else:
+        shas = sub["shas"]
+        previous = (sub.get("seen") or {}).get("head")
+        pushes, sub["pushes"] = sub["pushes"], []
+    old = previous or job_base(job) or (head if job.get("continues") else None)
+    if head and head not in shas:
+        shas.append(head)
         if head != old:
-            sub["pushes"].append({"job": job["id"], "commits": commit_count(sub["repo"], old, head), "old": old,
-                                  "new": head})
+            pushes.append({"job": job["id"], "commits": commit_count(sub["repo"], old, head), "old": old, "new": head})
     if head and sub.get("seen"):
         sub["seen"]["head"] = head
-    return old
+    return old, pushes
 
 
 def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check=None):
@@ -684,15 +697,11 @@ def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check
             for sub in st["subs"].values():
                 if not covers(sub, job, progress=True):
                     continue
-                # An unverified branch hint must not claim the PR, its pushes or its terminal result.
-                waiting = not sub.get("pr") and "branch" in sub["bind"]
-                old = job_base(job) if waiting else record_job_head(sub, job, head)
+                old, pushes = record_job_head(sub, job, head)
                 ev = new_event(kind, "job_step", job.get("trace_id"), sub, job=job["id"], pr=job_pr(job),
-                               head=head, old=old, pushes=[] if waiting else sub["pushes"], **fields)
-                if not waiting:
-                    sub["pushes"] = []
+                               head=head, old=old, pushes=pushes, **fields)
                 sub["events"].append(ev)
-                if not waiting and sub["status"] == "active":
+                if sub.get("pr") and sub["status"] == "active":
                     pr_sub_context.board(sub, ev["trace_id"], ev)
     except Exception as exc:  # noqa: BLE001 (a failed progress update never stops the job)
         trace("progress", "error", type(exc).__name__, job.get("trace_id"), job_id=job["id"], event=kind)
@@ -702,12 +711,11 @@ def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check
 def add_job_event(sub, job, result, head, decision_turn=False):
     if job["id"] in sub["jobs"]:
         return
-    old = record_job_head(sub, job, head)
+    old, pushes = record_job_head(sub, job, head)
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
-                   old=old, pushes=sub["pushes"], last=no_pr, decision_turn=decision_turn,
+                   old=old, pushes=pushes, last=no_pr, decision_turn=decision_turn,
                    **pr_sub_context.job_summary(job))
-    sub["pushes"] = []
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)
     if sub["status"] == "active":

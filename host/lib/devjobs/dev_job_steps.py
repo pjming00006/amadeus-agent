@@ -219,11 +219,16 @@ class JobSteps:
             if rnd == rounds:
                 break
             # A review followed by more work needs its own turn. The last review travels with the result.
-            pr_subscriptions.job_progress(job, "review_completed")
+            self.report_pending_review()
             self.run_review_fix(rnd, summary, result)
             summary = self.summary
         self.phase = None
         return verdict, result
+
+    def report_pending_review(self):
+        if self.pending_review:
+            pr_subscriptions.job_progress(self.job, "review_completed")
+            self.pending_review = False
 
     def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
         """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
@@ -272,7 +277,14 @@ class JobSteps:
         self.update(**fix_turn_fields(job, fix_session, rnd, "review", fix or body or ""))
         self.note(f"dev fix {rnd}:\n{summary}")
         self.turn_check("fix", rnd, head)
+        self.pending_fix = {"fix_round": rnd, "summary": fix or body, "check": self.check_line}
         if self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
-            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, fix_round=rnd,
-                                          summary=fix or body, check=self.check_line)
+            self.report_published_fix()
+        else:
+            self.pending_fix = None
         self.summary = summary
+
+    def report_published_fix(self):
+        if self.pending_fix:
+            pr_subscriptions.job_progress(self.job, "dev_completed", dev_dir=self.dev_dir, **self.pending_fix)
+            self.pending_fix = None

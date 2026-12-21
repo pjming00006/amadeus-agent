@@ -74,15 +74,19 @@ includes repos followed by live Subscriptions. No periodic polling fallback is i
   finished before the PR opened, the Subscription still gets the event even on the same SHA.
 - Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
   commit count when available, and old and new heads. A newly opened PR uses the job base when known,
-  whether the opened scan or job completion arrives first. A continuation uses the branch's initial remote
-  head. The worker saves the final remote head with terminal status so a concurrent scan can attribute it.
+  whether a scan, progress update or job result arrives first. While a branch waits for a match, the
+  worker tracks each candidate PR's pushes separately. Only the matching PR's heads count after binding.
+  A continuation uses the branch's initial remote head. The worker saves the final remote head with
+  terminal status so a concurrent scan can attribute it.
   Beyond twenty pushes the prompt shows the first and last ten and totals for the rest.
 - The worker calls `pr_subscriptions.job_progress` after opening the PR and after each published fix.
   Each `dev_completed` event saves that step's summary, check result and commit. A successful edit to
   the PR description counts even when the commit stays the same. A check fix goes with the step it fixed.
+  If another PR holds a lease, the parent job reports the fix once it pushes to its existing PR.
 - Before the worker starts another fix, `review_completed` saves the independent review's round, verdict,
   reviewed commit and full findings. The final review travels with the job result, including a clean
-  approval and any merge review. Each review keeps its own commit.
+  approval and any merge review. Each review keeps its own commit. If a job stops for a lease or
+  cancellation after review, a separate update carries the review because there is no result event.
 - The worker only queues progress. It never waits for an assessment, delivery or reply. The bridge
   checks the saved job and PR binding before resuming the conversation. It uses the queued step even
   if the next fix has changed the PR description or a later review has replaced the job's report.
@@ -113,9 +117,10 @@ the original conversation. The prompt includes the owner's note, repo, PR, event
 and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
 Subscribed decisions read that context before the decision request.
 
-After posting a review, `dev_job_review.py` saves the round, commit, verdict and every graded finding in the job's
-`review_reports`. The PR Subscription Feed gets the latest full round and any later merge review,
-including suggested fixes and advisory findings even on approval. It includes the job's followup count
+Before posting a review, `dev_job_review.py` saves the round, commit, verdict and every graded finding in
+`review_reports`. A review stays marked unpublished until GitHub accepts it. If publication fails, the
+job's failure report includes that review. The PR Subscription Feed gets the latest full round and any
+later merge review, including suggested fixes and advisory findings even on approval. It includes the job's followup count
 when present. If a job ends with only a compare link, the same review is marked unpublished.
 The agent can advise on each finding without tools. Finding count and length are uncapped.
 Older jobs may have only a shortened digest of blocking findings in `review_history` or `decision.history`.
