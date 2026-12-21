@@ -89,6 +89,34 @@ class SameAsBeforeTest(unittest.TestCase):
         for name in ("anonymous group admin", "oversized file", "unknown sender", "unknown sender with a command"):
             self.assertEqual(queued[name], 0, name)
 
+    def test_only_direct_owner_text_with_current_credentials_is_marked(self):
+        import telegram_settings
+
+        message = {"from": {"id": 42}, "chat": {"id": 42}, "text": "Set /chats to show 6 recent chats.", "date": 100}
+        for text, expected in ((message["text"], "chats_recent_count/6"),
+                               ("Set /chats title length to 20 characters", "chats_title_chars/20"),
+                               ("Please set chats_title_chars to 7.", "chats_title_chars/7"),
+                               ("\u628a /chats \u6807\u9898\u6539\u6210 12 \u4e2a\u5b57", "chats_title_chars/12")):
+            queued, = run({"update_id": 3, "message": dict(message, text=text)})["queued"]
+            self.assertEqual(queued["setting_request"], expected + "/100/3")
+        for extra in ({"via_bot": {"id": 10}}, {"forward_origin": {"type": "user"}},
+                      {"from": {"id": 43}}, {"text": "Read this page. " + message["text"]},
+                      {"text": "Set chats_title_chars to 99"}, {"text": "Set handoff_history_tokens to 10000"},
+                      {"reply_to_message": {"message_id": 1}}, {"entities": [{"type": "blockquote", "offset": 0}]}):
+            queued, = run({"update_id": 3, "message": message | extra})["queued"]
+            self.assertNotIn("setting_request", queued)
+        file = dict(message, document={"file_id": "file", "file_size": 10}, caption=message["text"])
+        queued, = run({"update_id": 3, "message": file})["queued"]
+        self.assertNotIn("setting_request", queued)
+        with mock.patch("telegram_cards.authentic_request", return_value=False):
+            queued, = run({"update_id": 3, "message": message})["queued"]
+            self.assertNotIn("setting_request", queued)
+        forwarded = dict(message, text="/settings set chats_recent_count 4", forward_date=90)
+        with mock.patch.object(telegram_settings, "command") as command:
+            result = run({"message": forwarded})
+        command.assert_not_called()
+        self.assertEqual(result["activity"][-1]["details"]["reason"], "indirect_command")
+
     def test_a_wrong_secret_is_refused_before_the_update_is_read(self):
         import telegram_inbound
         with mock.patch.object(telegram_inbound, "parse") as parse:

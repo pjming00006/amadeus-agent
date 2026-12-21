@@ -542,6 +542,33 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"text": "/chats 9"}, 10 ** 6 + 4)
         self.assertIn("Not changed, still using", self.tg.texts()[-1])
 
+    def test_chats_uses_one_display_snapshot_and_keeps_the_numbers_shown(self):
+        from ra_common.user_settings import Store
+
+        self.say("first conversation")
+        self.new()
+        self.say("second conversation")
+        prefs = {"chats_recent_count": 1, "chats_title_chars": 4}
+        store = Store(None, None, {"timezone": "UTC"})
+        with (mock.patch.object(host_config, "owner_settings_store", return_value=store),
+              mock.patch.object(store, "read", side_effect=lambda: ({"values": prefs.copy()}, None)) as read):
+            self.dispatch({"text": "/chats"}, 10 ** 6)
+            read.assert_called_once()
+            sent = self.tg.sent[-1]
+            self.assertIn("1. seco…", sent["text"])
+            self.assertEqual(len(sent["buttons"]), 1)
+            self.assertEqual(len(self.chat()["recent"]), 1)
+            prefs["chats_recent_count"] = 2
+            self.dispatch({"text": "/chats 2"}, 10 ** 6 + 1)
+            self.assertIn("Not changed", self.tg.sent[-1]["text"])
+            self.dispatch({"text": "/chats"}, 10 ** 6 + 2)
+            self.assertIn("2. firs…", self.tg.sent[-1]["text"])
+            prefs["chats_recent_count"] = 1
+            self.dispatch({"text": "/chats 2"}, 10 ** 6 + 3)
+            self.assertEqual(self.chat()["title"], "first conversation")
+            read.side_effect = OSError
+            self.assertEqual(cv.chat_display(), cv.ChatDisplay(5, 15))
+
     def test_chats_refuses_while_a_reply_runs(self):
         self.say("topic A")
         self.new()

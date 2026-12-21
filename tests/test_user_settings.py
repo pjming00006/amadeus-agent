@@ -1,7 +1,10 @@
 """Offline owner commands, root-signed proposals, and shared timezone readers."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timezone
+import os
+import time
 import io
 import json
 import unittest
@@ -20,7 +23,7 @@ import handler  # noqa: E402
 import host_config  # noqa: E402
 import telegram_bot  # noqa: E402
 from chat import chat_handoff, turn_core  # noqa: E402
-from ra_common import approval, owner_tz, user_settings  # noqa: E402
+from ra_common import approval, owner_tz, turn, user_settings  # noqa: E402
 import settings_runtime  # noqa: E402
 import tasks  # noqa: E402
 import telegram_cards  # noqa: E402
@@ -74,6 +77,8 @@ class SettingsTest(unittest.TestCase):
     def setUp(self):
         self.objects = SettingsObjects()
         self.sent = []
+        self.requests = []
+        self.date = int(time.time())
         self.update_id = 0
         self.patches = [
             mock.patch.object(activity, "BUCKET", "test-settings"),
@@ -104,8 +109,8 @@ class SettingsTest(unittest.TestCase):
         return handler.handler({"rawPath": "/telegram", "body": json.dumps(update),
                                 "headers": {"x-telegram-bot-api-secret-token": secret}}, None)
 
-    def command(self, text, user=42, **fields):
-        result = self.webhook(message={"from": {"id": user}, "chat": {"id": user}, "text": text, "date": 100},
+    def command(self, text, user=42, date=100, **fields):
+        result = self.webhook(message={"from": {"id": user}, "chat": {"id": user}, "text": text, "date": date},
                               **fields)
         self.assertEqual(result["statusCode"], 200)
         return json.loads(result["body"])["text"]
@@ -150,28 +155,217 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(store.effective("gpu_runtime_hours"), (0.5, "default"))
         self.assertEqual(ssm.calls, [("/test/user-settings", {}), ("/test/gpu-model/runtime-default", {})])
 
-    def tool(self, *argv):
+    def tool(self, *argv, receive=None):
         root = support.load_tool("ra-settings")
 
-        def invoke(event, _):
-            result = handler.handler(event, None)
-            if not result.get("ok"):
-                raise root.Refused(result["error"])
-            return result
+        def invoke(FunctionName, Payload):
+            event = json.loads(Payload)
+            self.requests.append(event)
+            result = (receive or handler.handler)(event, None)
+            return {"Payload": io.BytesIO(json.dumps(result).encode())}
+
+        aws = mock.Mock()
+        aws.client.return_value.invoke.side_effect = invoke
 
         with (mock.patch.object(root.os, "geteuid", return_value=0),
               mock.patch.object(root.approval, "load_approval_key", return_value=support.SIGN_KEY),
-              mock.patch.object(root.approval, "invoke_bot", side_effect=invoke),
-              mock.patch.object(root.approval, "aws", return_value=(None, None, None)),
+              mock.patch.object(root.approval, "chat_config", return_value={"function_name": "test"}),
+              mock.patch.object(root.approval, "aws", return_value=(aws, None, None)),
               mock.patch.object(user_settings, "host_store", side_effect=lambda *args: self.store()),
-              mock.patch.object(root.trace, "TRACE", {}),
+              mock.patch.object(root.trace, "TRACE", trace_data := {}),
               mock.patch.object(root.trace, "trace_write") as traced,
               mock.patch.object(root.trace, "current_trace_id", return_value="t_12345678"),
               redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
             code = root.main(list(argv))
+        self.trace = trace_data
         traced.assert_called_once()
         self.assertEqual(traced.call_args.args, ("ra-settings", code))
         return code, out.getvalue(), err.getvalue()
+
+    def test_registry_classifies_every_setting_and_rejects_missing_policy(self):
+        direct = {"chats_recent_count", "chats_title_chars"}
+        self.assertEqual(len(user_settings.REGISTRY.keys() - direct), 40)
+        for key, spec in user_settings.REGISTRY.items():
+            self.assertEqual(user_settings.policy(key), "owner_chat" if key in direct else "owner_approval", key)
+            self.assertTrue(spec.category and spec.effective and spec.default_source, key)
+            if spec.value_type is str:
+                self.assertTrue(spec.choices or spec.validator, key)
+            else:
+                self.assertLess(spec.minimum, spec.maximum, key)
+            user_settings.validate(key, self.store().default(key))
+        with self.assertRaises(ValueError):
+            user_settings.register(user_settings.CHAT_DISPLAY)
+        key = "chats_recent_count"
+        for risk in (None, "", "unclassified"):
+            spec = replace(user_settings.REGISTRY[key], risk=risk)
+            with mock.patch.dict(user_settings.REGISTRY, {key: spec}):
+                self.assertEqual(self.tool("propose", key, "4")[0], 3)
+                self.assertIn("Unknown setting policy", self.command(f"/settings set {key} 4"))
+                with self.assertRaises(ValueError):
+                    self.store().apply_direct(key, 4, [100, 1], "a", 0, None, 100)
+        self.assertIsNone(self.objects.body)
+
+    def test_owner_chat_applies_bounded_preferences_without_a_card(self):
+        with mock.patch.object(turn, "owner_text_order", side_effect=lambda *_: [self.date, len(self.requests) + 1]):
+            for key, default, maximum in (("chats_recent_count", 5, 8), ("chats_title_chars", 15, 40)):
+                self.assertEqual(self.store().effective(key), (default, "default"))
+                for bad in ("0", str(maximum + 1), "1.5", "on"):
+                    self.assertEqual(self.tool("propose", key, bad)[0], 3)
+                for value in (1, maximum, default):
+                    code, out, err = self.tool("propose", key, str(value))
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("Applied", out)
+                    self.assertNotIn("Waiting", out)
+                    self.assertEqual(self.store().effective(key), (value, "stored"))
+                    self.assertEqual(self.trace["action"], "settings.direct")
+                    self.assertNotIn("value", self.trace["meta"])
+        self.assertFalse(self.sent)
+        self.assertFalse(self.store().read()[0].get("pending"))
+        events = [e for e in support.LAMBDA_ACTIVITY if e["action"] == "direct"]
+        self.assertEqual(len(events), 6)
+        for ev in events:
+            self.assertEqual((ev["actor"], ev["outcome"]), ("agent", "done"))
+            self.assertEqual(ev["details"]["trace_id"], "t_12345678")
+            self.assertNotIn("value", ev["details"])
+
+    def test_off_turn_or_background_can_only_stage_even_with_spoofed_environment(self):
+        key = "chats_recent_count"
+        with mock.patch.dict(os.environ, RA_TASK_KIND="owner_text", RA_USER_ID="42", RA_CHAT_ID="42"):
+            self.assertIn("Waiting", self.tool("propose", key, "2")[1])
+            for kind in ("task", "mail", "peer_mail", "decision", "followup"):
+                with support.live_turn(kind):
+                    self.assertIn("Waiting", self.tool("propose", key, "3")[1])
+            self.assertEqual(self.store().effective(key), (5, "default"))
+            self.assertTrue(all("owner_order" not in event["settings_proposal"] for event in self.requests))
+        old = self.sent[-1][1]
+        with mock.patch.object(turn, "owner_text_order", side_effect=lambda *_: [self.date, len(self.requests) + 1]):
+            self.assertIn("Applied", self.tool("propose", key, "4")[1])
+        self.tap(old)
+        self.assertEqual(self.store().effective(key), (4, "stored"))
+        self.assertFalse(self.store().read()[0]["pending"])
+
+    def test_owner_chat_token_changes_wait_in_both_directions_and_back_to_default(self):
+        for key, values in (("chat_compact_at_tokens", (300000, 20000, 200000)),
+                            ("handoff_history_tokens", (10000, 500000, 100000))):
+            current = user_settings.REGISTRY[key].default
+            with mock.patch.object(turn, "owner_text_order", side_effect=lambda *_: [self.date, len(self.requests) + 1]):
+                for value in values:
+                    code, out, err = self.tool("propose", key, str(value))
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("Waiting", out)
+                    self.assertEqual(self.store().effective(key)[0], current)
+                    self.tap(self.sent[-1][1])
+                    self.assertEqual(self.store().effective(key)[0], value)
+                    current = value
+
+    def test_receiver_enforces_policy_even_for_signed_direct_requests(self):
+        import owner_decision
+
+        def submit(key="chats_title_chars", value=25, issued=None, **extra):
+            req = dict(setting=key, value=value, id="b" * 32, issued=issued or time.time_ns(),
+                       trace_id="t_12345678", owner_order=[self.date, 1], base_etag=None, **extra)
+            req["sig"] = owner_decision.sign("settings_request", support.SIGN_KEY, req)
+            return handler.handler({"settings_proposal": req}, None)
+
+        for key in user_settings.REGISTRY.keys() - user_settings.CHAT_DISPLAY.keys():
+            self.assertFalse(submit(key, self.store().default(key))["ok"], key)
+        for bad in (True, 0, 41, None, "5"):
+            self.assertFalse(submit(value=bad)["ok"])
+        self.assertFalse(submit("unknown")["ok"])
+        self.assertFalse(submit(risk="owner_chat")["ok"])
+        self.assertFalse(submit(issued=time.time_ns() - 301 * 10**9)["ok"])
+        self.assertIsNone(self.objects.body)
+        self.assertFalse(self.sent)
+        self.assertEqual(submit()["status"], "applied")
+
+    def test_receiver_rejects_tampering_before_accepting_the_original_direct_request(self):
+        key = "chats_title_chars"
+        self.store().set(key, 20, (self.date - 1, 1))
+        original_etag = self.objects.etag
+
+        def tamper(event, context):
+            changed = dict(event["settings_proposal"], value=26)
+            return handler.handler({"settings_proposal": changed}, context)
+
+        with mock.patch.object(turn, "owner_text_order", return_value=[self.date, 2]):
+            code, out, err = self.tool("propose", key, "25", receive=tamper)
+        self.assertEqual(code, 3)
+        self.assertFalse(out)
+        self.assertIn("could not be verified", err)
+        self.assertEqual(self.objects.etag, original_etag)
+        self.assertFalse(self.sent)
+
+        result = handler.handler(self.requests[-1], None)
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(self.store().effective(key), (25, "stored"))
+        self.assertFalse(self.sent)
+
+    def test_direct_request_rejects_a_revision_changed_between_signing_and_receipt(self):
+        key = "chats_title_chars"
+        self.store().set(key, 20, (self.date - 2, 1))
+        original_etag = self.objects.etag
+
+        def competing_write(event, context):
+            # The command predates the owner message and leaves proposal order untouched.
+            self.store().set(key, 23, (self.date - 1, 2))
+            return handler.handler(event, context)
+
+        with mock.patch.object(turn, "owner_text_order", return_value=[self.date, 3]):
+            code, out, err = self.tool("propose", key, "22", receive=competing_write)
+        self.assertEqual(self.requests[-1]["settings_proposal"]["base_etag"], original_etag)
+        self.assertNotEqual(self.objects.etag, original_etag)
+        self.assertEqual(code, 3)
+        self.assertFalse(out)
+        self.assertIn("Settings changed", err)
+        self.assertEqual(self.store().effective(key), (23, "stored"))
+        self.assertFalse(self.sent)
+
+    def test_direct_failures_stale_writes_and_replay_never_report_applied(self):
+        key = "chats_title_chars"
+        with mock.patch.object(turn, "owner_text_order", side_effect=lambda *_: [self.date, len(self.requests) + 1]):
+            self.objects.before_put = lambda: self.store().set(key, 23, (100, 1))
+            code, out, err = self.tool("propose", key, "22")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("Applied", out)
+            self.assertIn("Settings changed", err)
+            self.assertEqual(self.store().effective(key)[0], 23)
+            with mock.patch.object(self.objects, "put_object", side_effect=OSError):
+                code, out, err = self.tool("propose", key, "24")
+            self.assertEqual(code, 1)
+            self.assertFalse(out)
+            self.assertIn("unavailable", err)
+            self.assertEqual(support.LAMBDA_ACTIVITY[-1]["outcome"], "failed")
+            failed_request = self.requests[-1]
+            self.assertIn("Applied", self.tool("propose", key, "25")[1])
+            request = self.requests[-1]
+            for event in (failed_request, request):
+                self.assertFalse(handler.handler(event, None)["ok"])
+            self.assertEqual(self.store().effective(key)[0], 25)
+        self.assertFalse(self.sent)
+
+    def test_fresh_signature_cannot_revive_old_owner_text(self):
+        with mock.patch.object(turn, "owner_text_order", return_value=[self.date - 301, 1]):
+            code, out, err = self.tool("propose", "chats_recent_count", "7")
+        self.assertEqual(code, 3)
+        self.assertFalse(out)
+        self.assertIn("out of date", err)
+        self.assertIsNone(self.objects.body)
+
+    def test_only_a_matching_persistence_receipt_reports_success(self):
+        with (mock.patch.object(turn, "owner_text_order", return_value=[200, 1]),
+              mock.patch.object(handler, "handler", return_value={"ok": True})):
+            code, out, err = self.tool("propose", "chats_recent_count", "7")
+            self.assertEqual(code, 1)
+            self.assertFalse(out)
+            self.assertIn("Could not confirm", err)
+
+    def test_reissued_tool_call_cannot_override_a_later_owner_command(self):
+        with mock.patch.object(turn, "owner_text_order", return_value=[self.date, 1]):
+            self.assertIn("Applied", self.tool("propose", "chats_recent_count", "7")[1])
+            self.assertIn("set to 3", self.command("/settings set chats_recent_count 3", date=self.date, update_id=2))
+            self.assertEqual(self.tool("propose", "chats_recent_count", "7")[0], 3)
+            self.assertEqual(self.store().effective("chats_recent_count")[0], 3)
+        self.assertFalse(self.sent)
 
     def test_read_only_turn_can_show_but_cannot_propose(self):
         root = support.load_tool("ra-settings")
@@ -209,7 +403,13 @@ class SettingsTest(unittest.TestCase):
                             secret=secret)
 
     def test_signed_proposal_requires_the_owner_and_matching_card(self):
-        self.assertFalse(handler.handler({"settings_proposal": {"setting": "timezone", "value": "Asia/Tokyo"}}, None)["ok"])
+        unsigned = {"setting": "timezone", "value": "Asia/Tokyo", "id": "a" * 32,
+                    "issued": time.time_ns(), "trace_id": "t_12345678"}
+        result = handler.handler({"settings_proposal": unsigned}, None)
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("could not be verified", result["error"])
+        self.assertIsNone(self.objects.body)
+        self.assertFalse(self.sent)
         self.assertEqual(self.tool("show")[1].splitlines()[0], "Time zone: America/Los_Angeles (default)")
         card = self.proposal("Asia/Tokyo")
         self.assertIn("Current: America/Los_Angeles\nProposed: Asia/Tokyo", card["text"])

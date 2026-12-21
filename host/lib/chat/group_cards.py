@@ -39,8 +39,8 @@ def order(body):
     return [body.get("event_date") or body.get("date") or 0, body.get("update_id") or 0]
 
 
-def menu_context(chat):
-    return chat.get("conv_id"), [c["conv_id"] for c in conversations.recent(chat)]
+def menu_context(chat, count):
+    return chat.get("conv_id"), [c["conv_id"] for c in conversations.recent(chat, count)]
 
 
 class TodoNotSent(Exception):
@@ -313,6 +313,7 @@ class GroupCards:
         self.permissions[key] = allowed
         return allowed
 
+    @host_config.turn_settings()
     def render(self, st, chat, key=None):
         now = time.time()
         view = st.get("view", "main")
@@ -320,7 +321,7 @@ class GroupCards:
         agent = chat_selection.chat_agent(chat, default)
         account = chat_selection.chat_account(chat, default)
         zone = self.bridge.tb.timezone_name()
-        context = menu_context(chat)
+        display = conversations.chat_display() if view == "conversations" else None
         items = self.todos.open_in(key) if key is not None else []
         if view == "todo" and st.get("todo") not in [oid for oid, _ in items]:
             view = "todos"  # cleared elsewhere: back to the list
@@ -333,7 +334,8 @@ class GroupCards:
         model = chat_selection.chat_model(chat, agent) or chat_selection.default_model(agent)
         profile_id = chat_selection.profile_id(chat, default)
         profile = chat_selection.name(profile_id)
-        signature = [context[0], context[1] if view == "conversations" else [], profile_id, profile, todo_context, model]
+        context = menu_context(chat, display.count) if display else (chat.get("conv_id"), [])
+        signature = [*context, profile_id, profile, todo_context, model]
         if signature != st.get("context") or not st.get("revision"):
             st.update(context=signature, revision=secrets.token_hex(6))
 
@@ -355,7 +357,7 @@ class GroupCards:
             return (todos.card_text(dict(items)[oid], zone),
                     [[button("Clear", f"clear:{oid}"), button("Resend", f"resend:{oid}")], [button("Back", "back")]])
         if view == "conversations":
-            text, choices = conversations.chats_report(chat, zone, default, menu=True)
+            text, choices = conversations.chats_report(chat, zone, default, menu=True, display=display)
             buttons = [[button(label, f"go:{data.rsplit(':', 1)[-1]}") for label, data in choices]] if choices else []
             return text, buttons + [[button("Back", "back")]]
         tz = host_config.zone(zone)

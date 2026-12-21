@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from datetime import datetime
 from contextlib import nullcontext
 from collections.abc import Callable
@@ -20,41 +21,113 @@ CARD_TTL = 86400
 NEVER = "never"  # the value of a setting with a `never` text that means "no limit" (e.g. never expire)
 
 
+APPROVAL = "owner_approval"
+DIRECT = "owner_chat"
+
+
 @dataclass(frozen=True)
 class Setting:
     label: str
     value_type: type
-    validator: Callable[[object], bool]
-    default_source: str | None
+    category: str
     risk: str
+    effective: str
     invalid_message: str
     default: object = None
+    default_source: str = "registry"  # otherwise the install descriptor key, with default as fallback
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+    choices: tuple = ()
+    validator: Callable[[object], bool] | None = None  # open sets such as installed IANA zones
     scope: str = ""
     commitment: str = ""
     never: str = ""  # set: the setting also takes NEVER, shown as "never (<this text>)"
 
 
-REGISTRY = {
-    "timezone": Setting("Time zone", str, owner_tz.valid, "timezone", "owner_approval",
-                        "Use an IANA time zone such as Asia/Tokyo."),
-}
+REGISTRY = {}
 
 
-def quota(label, default, minimum, maximum, scope, *, source=None, commitment=""):
+def register(settings):
+    """Register a domain's keys once, in this module shared by the host and Lambda."""
+    if REGISTRY.keys() & settings.keys():
+        raise ValueError("Duplicate setting.")
+    REGISTRY.update(settings)
+
+
+def quota(label, default, minimum, maximum, scope, *, source="registry", commitment="",
+          category="quota", effective="next admission"):
     value_type = type(default)
-    return Setting(label, value_type, lambda n: minimum <= n <= maximum, source, "owner_approval",
+    return Setting(label, value_type, category, APPROVAL, effective,
                    f"Use {'a whole number' if value_type is int else 'a number'} from {minimum} to {maximum}.",
-                   default, scope, commitment)
+                   default, source, minimum, maximum, scope=scope, commitment=commitment)
 
 
 def on_off(label):
-    return Setting(label, str, lambda value: value in ("on", "off"), None, "owner_approval", "Use on or off.", "on")
+    return Setting(label, str, "exposure", APPROVAL, "next chat turn", "Use on or off.", "on",
+                   choices=("on", "off"))
 
 
 def days_or_never(label, default, minimum, maximum, scope, never):
     """A whole number of days, or NEVER (stored as the string). default: an int or NEVER."""
-    return Setting(label, int, lambda n: minimum <= n <= maximum, None, "owner_approval",
-                   f"Use a whole number from {minimum} to {maximum}, or {NEVER}.", default, scope, never=never)
+    return Setting(label, int, "retention", APPROVAL, "next board read",
+                   f"Use a whole number from {minimum} to {maximum}, or {NEVER}.", default,
+                   minimum=minimum, maximum=maximum, scope=scope, never=never)
+
+
+def display_count(label, default, minimum, maximum):
+    return Setting(label, int, "display", DIRECT, "next conversation list",
+                   f"Use a whole number from {minimum} to {maximum}.", default,
+                   minimum=minimum, maximum=maximum)
+
+
+register({
+    "timezone": Setting("Time zone", str, "scheduling", APPROVAL, "next turn, tool or new schedule",
+                        "Use an IANA time zone such as Asia/Tokyo.", default_source="timezone",
+                        validator=owner_tz.valid),
+})
+
+# One row of number buttons. Titles are already capped at 40 characters when recorded.
+CHAT_DISPLAY = {
+    "chats_recent_count": display_count("Recent conversations", 5, 1, 8),
+    "chats_title_chars": display_count("Conversation title characters", 15, 1, 40),
+}
+register(CHAT_DISPLAY)
+
+
+def policy(key):
+    """Only audited display preferences can skip a tap. Unknown policy never permits a write."""
+    spec = REGISTRY.get(key) if isinstance(key, str) else None
+    if not spec:
+        raise ValueError("Unknown setting.")
+    risk = getattr(spec, "risk", None)
+    if risk == APPROVAL or (risk == DIRECT and key in CHAT_DISPLAY and spec.category == "display"):
+        return risk
+    raise ValueError("Unknown setting policy.")
+
+
+# Whole messages only. Keep the agent free to propose other wording for an owner tap.
+DISPLAY_REQUESTS = {
+    "chats_recent_count": r"(?:set /chats to show ([0-9]+) (?:recent )?(?:chats|conversations)"
+                          r"|\u8bf7?\u628a\s*/chats\s*\u6539\u6210\u663e\u793a(?:\u6700\u8fd1)?\s*([0-9]+)\s*\u4e2a(?:\u5bf9\u8bdd|\u804a\u5929))",
+    "chats_title_chars": r"(?:set /chats title length to ([0-9]+)(?: characters)?"
+                         r"|\u8bf7?\u628a\s*/chats\s*\u6807\u9898(?:\u957f\u5ea6)?\s*(?:\u8bbe\u4e3a|\u6539\u6210)\s*([0-9]+)\s*\u4e2a?\u5b57(?:\u7b26)?)",
+}
+
+
+def owner_request(text, date, order):
+    """Bind an explicit request to its key, value and place among owner commands."""
+    if type(date) is not int or type(order) is not int or date <= 0 or order < 0:
+        return None
+    for key, phrase in DISPLAY_REQUESTS.items():
+        match = re.fullmatch(rf"(?:please )?(?:set {key} to ([0-9]+)|{phrase})[.\u3002]?", text, re.IGNORECASE)
+        if match:
+            try:
+                value = parse(key, match[match.lastindex])
+                if policy(key) == DIRECT:
+                    return f"{key}/{value}/{date}/{order}"
+            except ValueError:
+                return None
+    return None
 
 
 for tool, label, pending, daily in (
@@ -66,25 +139,28 @@ for tool, label, pending, daily in (
     ("home_line", "Home line requests", 5, 10),
     ("repo", "Repo creation requests", 5, None),
 ):
-    REGISTRY[f"{tool}_pending"] = quota(label, pending, 0, 100, "waiting at once", commitment=tool)
+    register({f"{tool}_pending": quota(label, pending, 0, 100, "waiting at once", commitment=tool)})
     if daily is not None:
-        REGISTRY[f"{tool}_proposals"] = quota(label, daily, 0, 500, "proposals per rolling 24 h")
+        register({f"{tool}_proposals": quota(label, daily, 0, 500, "proposals per rolling 24 h")})
 
 
 HOSTED_ALIASES = ("luna", "deepseek-flash", "deepseek-pro")
 for alias in HOSTED_ALIASES:
     key = f"model_gateway_daily_usd_{alias}"
-    REGISTRY[key] = quota(alias, 2.0, 0, 1000, "USD per calendar day in the installed time zone, per alias", source=key)
+    register({key: quota(alias, 2.0, 0, 1000, "USD per calendar day in the installed time zone, per alias",
+                         source=key, category="cost", effective="next model request")})
 # host/lib/gateway/gateway_budget.py keeps the same default and range (DEFAULT_MAX_INFLIGHT, MAX_INFLIGHT_RANGE).
-REGISTRY["model_gateway_max_inflight"] = quota("Hosted model calls", 4, 1, 16,
-                                               "in flight at once per alias; more wait up to 2 min")
-
-REGISTRY.update({
+register({
+    "model_gateway_max_inflight": quota("Hosted model calls", 4, 1, 16,
+                                       "in flight at once per alias; more wait up to 2 min",
+                                       category="resources", effective="next model request"),
     "telegram_streaming": on_off("Telegram streaming"),
-    "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)", source="gpu_runtime_hours"),
+    "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)",
+                               source="gpu_runtime_hours", category="cost", effective="next GPU boot"),
     "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
     "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
-    "dev_review_rounds": quota("Dev review rounds", 3, 1, 10, "per new dev job; review-only jobs get one"),
+    "dev_review_rounds": quota("Dev review rounds", 3, 1, 10, "per new dev job; review-only jobs get one",
+                               effective="next dev job"),
     "tasks_max": quota("Tasks and to-dos", 20, 0, 500, "live, including those awaiting confirmation",
                        source="tasks_max", commitment="schedules"),
     "tasks_min_interval": quota("Recurring schedules", 15, 1, 1440, "minutes between scheduled runs, minimum",
@@ -98,16 +174,20 @@ REGISTRY.update({
     "decision_wakes": quota("Decision wakes", 6, 0, 100, "per rolling 24 h, at least 10 minutes per conversation"),
     # Chat turns only; host/lib/model_capabilities.py caps it at 2/3 of the profile's observed window.
     "chat_compact_at_tokens": quota("Chat compaction", 200_000, 20_000, 1_000_000,
-                                    "target tokens per call for compaction, at most 2/3 of a known window"),
+                                    "target tokens per call for compaction, at most 2/3 of a known window",
+                                    category="tokens", effective="next chat turn"),
     "handoff_history_tokens": quota("Handoff history", 100_000, 10_000, 1_000_000,
-                                    "tokens of earlier turns carried to a new profile (chars / 4)"),
+                                    "tokens of earlier turns carried to a new profile (chars / 4)",
+                                    category="tokens", effective="next handoff"),
     # lib/raw_log_retention.py (nightly timer); the transcript store keeps its own 90 days.
     "raw_log_retention_days": quota("Raw CLI logs", 30, 7, 365,
-                                    "days each agent CLI's session logs are kept after their last change"),
+                                    "days each agent CLI's session logs are kept after their last change",
+                                    category="retention", effective="next nightly cleanup"),
     "feed_private": on_off("Feed in private chats"),
     "feed_non_private": on_off("Feed in non-private chats"),
     # The open-loops board (host/lib/board/, docs/architecture/open-loops.md).
-    "board_items_per_turn": quota("Open-loops board", 8, 0, 50, "items shown in each owner turn (0 turns it off)"),
+    "board_items_per_turn": quota("Open-loops board", 8, 0, 50, "items shown in each owner turn (0 turns it off)",
+                                  category="tokens", effective="next owner turn"),
     "board_owner_ttl_days": days_or_never("Open loops from the owner", NEVER, 1, 365,
                                           "days an owner item is kept after its last update",
                                           "kept until closed"),
@@ -173,10 +253,11 @@ def limit_lines(snapshot):
 
 
 def parse(key, raw):
-    spec = REGISTRY.get(key)
-    if spec is None:
-        raise ValueError("Unknown setting.")
-    if spec.never and isinstance(raw, str) and raw.strip().lower() == NEVER:
+    policy(key)
+    spec = REGISTRY[key]
+    if not isinstance(raw, str):
+        raise ValueError(spec.invalid_message)
+    if spec.never and raw.strip().lower() == NEVER:
         return NEVER
     try:
         value = spec.value_type(raw)
@@ -218,13 +299,14 @@ class Conflict(ValueError):
 
 
 def validate(key, value):
-    spec = REGISTRY.get(key) if isinstance(key, str) else None
-    if not spec:
-        raise ValueError("Unknown setting.")
+    policy(key)
+    spec = REGISTRY[key]
     if spec.never and value == NEVER:
         return value
     if (type(value) is not spec.value_type and not (spec.value_type is float and type(value) is int)
-            or not spec.validator(value)):
+            or (spec.minimum is not None and not spec.minimum <= value <= spec.maximum)
+            or (spec.choices and value not in spec.choices)
+            or (spec.validator and not spec.validator(value))):
         raise ValueError(spec.invalid_message)
     return value
 
@@ -309,6 +391,8 @@ class Store:
             installed = self.gpu_default()
             if installed is not None:
                 return installed
+        if spec.default_source == "registry":
+            return validate(key, spec.default)
         value = self.defaults.get(spec.default_source, spec.default)
         if spec.never and value == NEVER:
             return value
@@ -356,13 +440,33 @@ class Store:
     def write(self, state, etag):
         if not self.bucket or self.put_versioned is None:
             raise OSError("Settings storage is unavailable.")
-        if self.put_versioned(STATE_KEY, state, etag) is None:
+        if not self.put_versioned(STATE_KEY, state, etag):
             raise Conflict()
 
     def set(self, key, value, order):
+        self._set(key, value, order)
+
+    def apply_direct(self, key, value, order, request_id, issued, base_etag, now):
+        """Only the verified root request can carry an authenticated owner's original order."""
+        if policy(key) != DIRECT:
+            raise ValueError("This setting requires approval.")
+        if not (isinstance(order, list) and len(order) == 2 and all(type(n) is int for n in order)
+                and order[0] > 0 and order[1] >= 0):
+            raise ValueError("Invalid settings request.")
+        if not -30 <= now - order[0] < REQUEST_TTL:
+            raise ValueError("This owner message is out of date. Send the request again.")
+        self._set(key, value, tuple(order), proposal_order=(issued, request_id), base_etag=base_etag)
+
+    def _set(self, key, value, order, *, proposal_order=None, base_etag=None):
         validate(key, value)
         with self.guard(key):
             state, etag = self.read()
+            if proposal_order is not None:
+                # A tap has only second precision. Refuse an ambiguous tie with the message.
+                if (etag != base_etag or proposal_order <= tuple(state.get("proposal_order", ()))
+                        or order[0] == state.get("last_applied_at")):
+                    raise Conflict()
+                state["proposal_order"] = proposal_order
             if order <= tuple(state.get("command_order", ())) or order[0] < state.get("last_applied_at", 0):
                 raise ValueError("This settings command is out of date.")
             self.check_change(key, value, state)

@@ -290,6 +290,26 @@ class GroupCardTest(unittest.TestCase):
         self.event("tap", chat, user, message_id=mid or self.card(chat)["mid"],
                    revision=revision or self.card(chat)["revision"], action=action, target=target or None)
 
+    def test_conversation_menu_shares_the_display_preferences_and_checks_stale_numbers(self):
+        from ra_common.user_settings import Store
+
+        old = conv("bbbbbb", "Earlier conversation")
+        self.bridge.state[str(FIRST)] = dict(conv("aaaaaa", "Current conversation"), convs={old["conv_id"]: old})
+        prefs = {"chats_recent_count": 1, "chats_title_chars": 4}
+        store = Store(None, None, {"timezone": "UTC"})
+        with mock.patch.object(group_cards.host_config, "owner_settings_snapshot", return_value=(store, {"values": prefs})):
+            self.promote()
+            self.tap("conversations")
+            self.assertIn("1. Curr…", self.message()["text"])
+            self.assertNotIn("2.", self.message()["text"])
+            self.assertEqual(self.card()["context"][1], ["aaaaaa"])
+            prefs["chats_recent_count"] = 2
+            self.flush()
+            self.assertIn("2. Earl…", self.message()["text"])
+            prefs["chats_recent_count"] = 1
+            self.tap("go:bbbbbb")
+            self.assertEqual(self.bridge.state[str(FIRST)]["conv_id"], "aaaaaa")
+
     def test_menu_back_scopes_targets_and_rejects_stale_taps(self):
         old = conv("bbbbbb", "Only in the first group", "claude")
         self.bridge.state[str(FIRST)] = dict(conv("aaaaaa", "First current"), convs={old["conv_id"]: old})

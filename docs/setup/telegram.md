@@ -27,8 +27,8 @@ queue, the host wakes, and the answer arrives a minute or two later.
   `/new pro -- summarize this` to send the first message in the same command.
 - When replying, `/here` keeps the quoted message as context for this conversation. `/new` uses the quote in
   the new conversation. If you omit the message, the next one carries the quote.
-- `/where` shows the current conversation. `/chats` lists the five most recent conversations. Tap a number
-  or send `/chats 2` to switch.
+- `/where` shows the current conversation. `/chats` lists your most recent conversations
+  ([five by default](user-settings.md#recent-conversations)). Tap a number or send `/chats 2` to switch.
 - `/agent` shows the current profile, the chat fallback order and readiness. Tap **View Capabilities** for
   the current profile's details. `/profiles` lists profiles and lets you request a create or rename.
 - `/host` shows host status. `/usage` shows quota and reset times. Groups only show usage for the current login.

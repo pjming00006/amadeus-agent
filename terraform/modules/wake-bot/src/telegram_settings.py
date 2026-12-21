@@ -109,16 +109,20 @@ def button(signing_key, action, key, proposal, chat):
 
 
 def propose(request):
-    """Direct invocation from the root tool can only stage a request."""
+    """Verify the root attestation, then enforce the local registry before any write."""
     key = request.get("setting") if isinstance(request, dict) else None
     key = key if isinstance(key, str) and key in REGISTRY else None
     trace_id = valid_trace_id(request.get("trace_id")) if isinstance(request, dict) else None
     request_id = request.get("id") if isinstance(request, dict) else None
     request_id = request_id if isinstance(request_id, str) and NONCE.fullmatch(request_id) else None
 
+    action = "propose"
+
     def finish(outcome, reason=None, error=None):
-        record("propose", outcome, "agent", setting=key, request_id=request_id, trace_id=trace_id, reason=reason)
-        return {"ok": error is None, "error": error}
+        record(action, outcome, "agent", setting=key, request_id=request_id, trace_id=trace_id, reason=reason)
+        if error is not None:
+            return {"ok": False, "error": error, "status": outcome}
+        return {"ok": True, "status": "applied" if outcome == "done" else "waiting", "id": request_id}
 
     try:
         signing_key, now = approval.approval_key(), int(time.time())
@@ -128,6 +132,16 @@ def propose(request):
         age = (time.time_ns() - issued) / 10**9 if type(issued) is int else None
         if not (request_id and age is not None and -30 <= age < user_settings.REQUEST_TTL):
             return finish("refused", "expired", "The settings request is out of date.")
+        if not approval.owner_id():
+            return finish("refused", "no_owner", "The owner is unavailable.")
+        fields = {"setting", "value", "id", "issued", "trace_id", "sig"}
+        if set(request) == fields | {"owner_order", "base_etag"}:
+            action = "direct"
+            settings_runtime.store().apply_direct(
+                key, request["value"], request["owner_order"], request_id, issued, request["base_etag"], now)
+            return finish("done")
+        if set(request) != fields:
+            return finish("refused", "invalid_request", "Invalid settings request.")
         chat = approval.owner_chat()
         if not chat:
             return finish("refused", "no_owner", "The owner's private chat is unavailable.")

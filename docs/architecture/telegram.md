@@ -407,8 +407,9 @@ switched turn's prompt is ready (its file still downloading) sets `stay` on the 
 goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
 file couldn't be received; a later tap on such a switch, `no_turn`, also just goes back). `/here <text>` is
 queued like a chat message flagged `here` (never switches; also as a file's caption, the one caption that is a
-command); `/where` is answered inline. `/chats` lists the 5 most recently active conversations
-(current + parked) and remembers the numbering; `/chats <n>` or a number button (`chat:go:<conv_id>`) makes that
+command); `/where` is answered inline. `/chats` lists the most recently active conversations
+(current + parked) and remembers the numbering. The [display preferences](user-settings.md#agent-requests)
+default to five conversations and 15 title characters. `/chats <n>` or a number button (`chat:go:<conv_id>`) makes that
 one current, refused while a chat turn of that chat runs or waits.
 
 ### Idle-conversation notice

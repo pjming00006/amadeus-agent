@@ -11,7 +11,7 @@ buttons and the idle notice.
   /where                the current conversation: title, agent/account, started, last active
   /devchat [here|off]   where dev-job messages go (lib/chat/dev_chat.py): shows it, sets this group, or clears it
   /overview [on|off]    the pinned overview in the owner's private chat (lib/chat/overview.py): status, on, off
-  /chats [n]            the 5 most recent conversations, numbered, with a button each; /chats <n> or a
+  /chats [n]            recent conversations, numbered, with a button each; /chats <n> or a
                         tap (chat:go:<conv_id>) makes that one current. Refused while a chat turn of
                         this chat runs or waits: its reply would land in the wrong conversation
   chat:stay:<id>        the reply-switch notice's "stay" button (lib/chat/conversations.py): stops the
@@ -347,16 +347,18 @@ class Controls:
         report = conversations.where_report(self.chat_copy(body["chat_id"]), self.tb.timezone_name(), self.tb.default_agent())
         self.post_report(body, "where", report)
 
+    @host_config.turn_settings()
     def cmd_chats(self, body, text):
         """/chats: the recent list; /chats <n>: switch to number n of it."""
         chat_id = body["chat_id"]
         arg = text.split()[1] if len(text.split()) > 1 else ""
+        display = conversations.chat_display()
         if not arg:
             tz_name = self.tb.timezone_name()
             with self.lock:
                 chat = self.state.get(str(chat_id))
                 text, buttons = conversations.chats_report(chat if chat is not None else {}, tz_name,
-                                                           self.tb.default_agent())
+                                                           self.tb.default_agent(), display=display)
                 if chat is not None:
                     self.tb.save_state(self.state)
             self.post_report(body, "chats", text, buttons)
@@ -364,7 +366,7 @@ class Controls:
         with self.lock:
             chat = self.state.get(str(chat_id)) or {}
             try:
-                cid = conversations.pick_recent(chat, int(arg)) if arg.isdigit() else None
+                cid = conversations.pick_recent(chat, int(arg), display.count) if arg.isdigit() else None
             except ValueError:
                 cid = None
         if not cid:
@@ -382,7 +384,7 @@ class Controls:
             busy = self.waiting(key, before=change.sent if change else None)
         chat = deepcopy(previous)
         prev = conversations.current(chat)
-        if menu is not None and tuple(menu) != group_cards.menu_context(chat):
+        if menu is not None and tuple(menu) != group_cards.menu_context(chat, conversations.chat_display().count):
             target, why = None, "the conversation list changed; open it again"
         elif busy and cid != chat.get("conv_id"):
             target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
