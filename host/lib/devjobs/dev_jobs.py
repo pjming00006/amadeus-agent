@@ -580,17 +580,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
 
-    def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
-        """After a dev fix turn: push new commits, if any, and update the PR description either way
-        (a finding may be about the description alone)."""
-        pushed = git(dev_dir, "rev-parse", "HEAD") != head
-        if not pushed:
-            self.note("dev agent made no new commits")
-        else:
-            self.lease_check("push")
-            self.push_branch(dev_dir, branch, "fix")
-        return self.refresh_pr_body(gh, pr_number, reply) or pushed
-
     def refresh_pr_body(self, gh, pr_number, reply):
         """PATCH the PR description with the PR body at the end of a dev fix reply. Never fails the job."""
         if not (gh and pr_number):

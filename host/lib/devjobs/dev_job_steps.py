@@ -322,6 +322,17 @@ class JobSteps:
             self.pending_fix = None
         self.summary = summary
 
+    def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
+        """After a dev fix turn: push new commits, if any, and update the PR description either way
+        (a finding may be about the description alone)."""
+        pushed = self._git(dev_dir, "rev-parse", "HEAD") != head
+        if not pushed:
+            self.note("dev agent made no new commits")
+        else:
+            self.lease_check("push")
+            self.push_branch(dev_dir, branch, "fix")
+        return self.refresh_pr_body(gh, pr_number, reply) or pushed
+
     def report_published_fix(self):
         if self.pending_fix:
             pr_subscriptions.job_progress(self.job, "dev_completed", dev_dir=self.dev_dir, **self.pending_fix)
