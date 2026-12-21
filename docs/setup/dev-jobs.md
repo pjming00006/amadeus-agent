@@ -27,7 +27,7 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
    The default is **3 review rounds**, with a **120 minute** time limit per job.
-   Set the default in `/settings limits`. Jobs use at most 5 rounds per request.
+   Ask in chat to [change the defaults](user-settings.md#dev-jobs). Each run gets at most 5 rounds.
    If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
    agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
    PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
@@ -99,7 +99,7 @@ The result links to the PR and reports any remaining findings.
 
 - Check `/jobs` or `/job ID` for remaining rounds.
 - Ask in chat to replace the remaining count. `agent-dev rounds ID 2` gives that job two rounds
-  from the next step. A review already in progress finishes before the new count applies.
+  from the next step, up to five total. A review in progress finishes before the new count applies.
 - Use `/stopjob ID` or ask the agent to run `agent-dev cancel ID`. A queued job stops immediately.
   A running job finishes the current step. Its PR stays open.
 - To resume later, start a continuation with a new budget. Put guidance in `--task`.
@@ -184,8 +184,8 @@ the new id. If it's gone (group deleted, bot removed) or you left it, messages f
 job's chat) with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
 (the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
-**Two jobs at once.** Up to two jobs run at the same time. Sync jobs go first, then `--continue` jobs, then
-new jobs. Each group runs oldest first. Jobs in **different repos** can always run together. Jobs in the **same repo** run
+**Parallel jobs.** By default, up to two jobs run at once. Sync jobs go first, then `--continue` jobs, then
+new jobs. Each group runs oldest first. Jobs in **different repos** have separate leases. Jobs in the **same repo** run
 together only when their scopes don't overlap: `agent-dev start ... --scope GLOB` (repeatable, relative to the
 repo root, e.g. `--scope 'host/lib/devjobs/**' --scope docs/setup/dev-jobs.md`; a plain path covers what's under
 it). Without `--scope`, a continuation uses its PR's held lease and other jobs default to the whole repo.
@@ -241,10 +241,10 @@ when the job can start. A failed check leaves the job waiting. GitHub rate limit
 The worker checks each waiting PR once per pass. With no PRs to wait for, it makes no GitHub requests.
 These checks don't wake the host, keep it awake, scan the repo for conflicts or run pre-merge checks.
 
-Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
-job at a time, as before), `dev_jobs_min_free_mb` (default `1200`) and `dev_jobs_auto_release_minutes` (default
-`60`, `0` = never, see "Auto-release" above). The 1.2 GB default isn't measured yet on
-the host: two jobs plus two chat turns is the worst case on a t4g.medium. Jobs run at lower CPU priority than
+Set the installation defaults for parallel jobs and hold duration in `agent_settings` in
+`terraform.tfvars`. [User settings](user-settings.md#dev-jobs) override them without a deploy.
+The memory gate stays in `agent_settings.dev_jobs_min_free_mb` (default `1200`).
+The 1.2 GB threshold is an estimate for two jobs plus two chat turns on a t4g.medium. Jobs run at lower CPU priority than
 chat, and `agentctl install` adds a 2 GB swapfile on top of the 4 GB RAM for peaks.
 A deploy doesn't interrupt running jobs: the worker restarts once none runs
 ([what restarts](../architecture/shipping.md#6-shipping-changes)). While a job runs, idle auto-stop counts the

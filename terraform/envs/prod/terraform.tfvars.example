@@ -29,10 +29,10 @@ agent_provider = "claude"
 #                     (README: "Conversations: reply-to-switch and the idle notice")
 #   chat_context_nudge_tokens = ignored: the size nudge follows the chat_compact_at_tokens user setting
 #                     (docs/architecture/chat-compaction.md)
-#   dev_jobs_parallel = background dev jobs at once (default "2"; "1" = one at a time). Same-repo jobs run
-#                     together only with disjoint --scope leases (docs/setup/dev-jobs.md "Two jobs at once")
+#   dev_jobs_parallel = 1 to 4 background jobs at once (default "2"). Same-repo jobs run
+#                     together only with disjoint --scope leases (docs/setup/dev-jobs.md "Parallel jobs")
 #   dev_jobs_min_free_mb = MemAvailable needed to start a job while another runs (default "1200")
-#   dev_jobs_auto_release_minutes = release a held PR lease after this long
+#   dev_jobs_auto_release_minutes = release a held PR lease after 1 to 1440 minutes
 #                     (default "60", "0" = never; docs/setup/dev-jobs.md "Auto-release")
 #   tool_trace      = on (default) | off: one trace event per tool call (Claude hooks, Codex's event
 #                     stream) in /srv/agent/traces/tools/ (README: "Reading traces")

@@ -101,7 +101,7 @@ def keep_awake(stop=None):
             dj.log(f"keep-awake holds: {e!r}")
         try:
             if jobs is not None:
-                reasons, until = dj.dev_job_gates.awake_wanted(jobs, dj.leases.auto_release_minutes())
+                reasons, until = dj.dev_job_gates.awake_wanted(jobs, dj.leases.legacy_hold_minutes())
                 awake_holds.sync(dj.dev_job_gates.AWAKE_SOURCE, reasons, until=until)
         except Exception as e:  # noqa: BLE001
             dj.log(f"keep-awake holds for lease auto-release: {e!r}")
@@ -158,10 +158,10 @@ class DependencyPoll:
 
 
 def auto_release(jobs):
-    """Release PR leases after agent_settings.dev_jobs_auto_release_minutes (main() holds
+    """Release each PR lease after its own hold window (main() holds
     job_claim_lock). -> [(job, minutes)] to announce once the lock is let go."""
     dj = _dj()
-    minutes = dj.leases.auto_release_minutes()
+    minutes = dj.leases.legacy_hold_minutes()
     try:
         released = dj.dev_job_gates.auto_release(jobs, minutes)
     except (OSError, ValueError) as e:
@@ -169,7 +169,7 @@ def auto_release(jobs):
         dj.tracing.write_action("dev_job", "dev_job.release", "error", "state_write_failed", dj.tracing.new_trace_id(),
                                 kind="lease", actor="auto")
         return []
-    return [(job, minutes) for job in released]
+    return [(job, dj.dev_job_gates.hold_minutes(job, minutes)) for job in released]
 
 
 def announce(released, tg, default_chat):
@@ -253,7 +253,7 @@ def main():
             return 0
         settled = time.monotonic() - last_start >= dj.leases.START_GAP
         mem_mb = dj.leases.mem_available_mb() if settled else None
-        with dj.leases.LOCK, job_claim_lock():
+        with dj.host_config.turn_settings(), dj.leases.LOCK, job_claim_lock():
             jobs = dj.list_jobs(rejected=rejected)
             released = auto_release(jobs)
             # A result can be visible while its worker is still removing the checkout.

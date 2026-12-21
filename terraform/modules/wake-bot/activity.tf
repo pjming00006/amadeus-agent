@@ -121,5 +121,5 @@ resource "aws_ssm_parameter" "user_settings" {
     tasks_max                     = var.max_tasks
     gpu_runtime_hours             = var.gpu_runtime_default
     gpu_runtime_default_parameter = var.gpu_instance_id == null ? "" : "${var.host_parameter_prefix}/gpu-model/runtime-default"
-  }, var.hosted_budget_defaults))
+  }, var.hosted_budget_defaults, var.dev_job_defaults))
 }

@@ -61,7 +61,7 @@ def command(text, chat, user, date, update_id, headers):
         try:
             store = settings_runtime.store()
             if show_limits:
-                quotas = user_settings.limit_lines(store.snapshot())
+                quotas = user_settings.limit_lines(store.snapshot(), compact=True)
                 summary = notice("⚙️ Operational limits", ("Editable quotas", len(quotas)),
                                  "Edit a quota with /settings set SETTING VALUE.",
                                  "See details for current values, setting names and read-only ceilings.")
@@ -97,9 +97,10 @@ def preview(key, proposal):
     if proposal.get("reset"):
         return notice("⚙️ Restore default?", ("Setting", key if spec.scope else spec.label),
                       ("Scope", spec.scope), ("Current", proposal["current"]), ("Default", proposal["value"]),
-                      "Remove the saved value and follow future defaults.")
+                      ("Takes effect", spec.effective), "Remove the saved value and follow future defaults.")
     return notice("⚙️ Apply setting change?", ("Setting", key if spec.scope else spec.label),
-                  ("Scope", spec.scope), ("Current", proposal["current"]), ("Proposed", proposal["value"]))
+                  ("Scope", spec.scope), ("Current", proposal["current"]), ("Proposed", proposal["value"]),
+                  ("Takes effect", spec.effective))
 
 
 def button_token(action, key, proposal, chat):

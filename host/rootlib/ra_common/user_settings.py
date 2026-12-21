@@ -21,6 +21,7 @@ CARD_TTL = 86400
 NEVER = "never"  # the value of a setting with a `never` text that means "no limit" (e.g. never expire)
 
 
+MAX_DEV_ROUNDS = 5
 APPROVAL = "owner_approval"
 DIRECT = "owner_chat"
 RESET = object()  # Internal only. Signed requests use a reset flag instead of a value.
@@ -76,8 +77,8 @@ def days_or_never(label, default, minimum, maximum, scope, never):
                    minimum=minimum, maximum=maximum, scope=scope, never=never)
 
 
-def display_count(label, default, minimum, maximum, purpose=""):
-    return Setting(label, int, "display", DIRECT, "next conversation list",
+def display_count(label, default, minimum, maximum, purpose="", *, effective="next conversation list"):
+    return Setting(label, int, "display", DIRECT, effective,
                    f"Use a whole number from {minimum} to {maximum}.", default,
                    minimum=minimum, maximum=maximum, purpose=purpose)
 
@@ -88,8 +89,11 @@ register({
                         validator=owner_tz.valid, purpose="Local time for turns, tools and new schedules"),
 })
 
-# One row of number buttons. Titles are already capped at 40 characters when recorded.
+# Conversation lists have one row of number buttons. Recorded titles have at most 40 characters.
 CHAT_DISPLAY = {
+    "dev_jobs_recent_count": display_count("Finished dev jobs", 5, 1, 20,
+                                          "Number of finished jobs shown after all running and queued jobs",
+                                          effective="next job list"),
     "chats_recent_count": display_count("Recent conversations", 5, 1, 8,
                                         "Number of recent conversations shown across chats"),
     "chats_title_chars": display_count("Conversation title characters", 15, 1, 40,
@@ -111,6 +115,7 @@ def policy(key):
 
 # Whole messages only. Keep the agent free to propose other wording for an owner tap.
 DISPLAY_REQUESTS = {
+    "dev_jobs_recent_count": r"set /jobs to show ([0-9]+) (?:finished|completed) jobs",
     "chats_recent_count": r"(?:set /chats to show ([0-9]+) (?:recent )?(?:chats|conversations)"
                           r"|\u8bf7?\u628a\s*/chats\s*\u6539\u6210\u663e\u793a(?:\u6700\u8fd1)?\s*([0-9]+)\s*\u4e2a(?:\u5bf9\u8bdd|\u804a\u5929))",
     "chats_title_chars": r"(?:set /chats title length to ([0-9]+)(?: characters)?"
@@ -180,8 +185,18 @@ register({
                                source="gpu_runtime_hours", category="cost", effective="next GPU boot"),
     "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
     "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
-    "dev_review_rounds": quota("Dev review rounds", 3, 1, 10, "per new dev job; review-only jobs get one",
-                               effective="next dev job"),
+    "dev_review_rounds": quota("Dev review rounds", 3, 1, MAX_DEV_ROUNDS,
+                               "per job unless specified at start. Review-only jobs get one",
+                               effective="next job queued"),
+    "dev_jobs_parallel": quota("Parallel dev jobs", 2, 1, 4, "at once, subject to memory and file leases",
+                               source="dev_jobs_parallel", category="resources",
+                               effective="next queue check. Running jobs continue"),
+    "dev_job_timeout_minutes": quota("Dev job timeout", 120, 1, 240, "minutes across all rounds",
+                                     category="resources", effective="next job started"),
+    "dev_jobs_auto_release_minutes": quota("Dev job file hold", 60, 0, 1440,
+                                           "minutes after a run (0 disables expiry)",
+                                           source="dev_jobs_auto_release_minutes", category="resources",
+                                           effective="next job started. Existing holds keep their deadlines"),
     "tasks_max": quota("Tasks and to-dos", 20, 0, 500, "live, including those awaiting confirmation",
                        source="tasks_max", commitment="schedules"),
     "tasks_min_interval": quota("Recurring schedules", 15, 1, 1440, "minutes between scheduled runs, minimum",
@@ -264,12 +279,14 @@ def limit_text(key, value):
     return f"{display_value(value)} {spec.scope}"
 
 
-def limit_lines(snapshot):
+def limit_lines(snapshot, *, compact=False):
     lines = []
     for key, (value, source) in snapshot.items():
         spec = REGISTRY[key]
         if spec.scope:
-            lines.append(f"{spec.label} · {limit_text(key, value)} ({source})\n{key}")
+            title = key if compact else spec.label
+            suffix = "" if compact else f"\n{key}"
+            lines.append(f"{title} · {limit_text(key, value)} ({source}){suffix}")
     return lines
 
 
@@ -298,10 +315,11 @@ def local_reset(epoch, zone):
     return datetime.fromtimestamp(epoch, zone).strftime("%a %b %d %H:%M %Z") if epoch is not None else None
 
 
-def host_value(key, loader, fallback=None):
+def host_value(key, snapshot, fallback=None):
     """Read an operational setting. Supply a fallback only where offline operation is intentional."""
     try:
-        return loader().effective(key)[0]
+        store, state = snapshot()
+        return store.effective(key, state)[0]
     except Exception:  # noqa: BLE001 (both SDK and configuration failures)
         if fallback is not None:
             return fallback
@@ -330,6 +348,16 @@ def validate(key, value):
             or (spec.validator and not spec.validator(value))):
         raise ValueError(spec.invalid_message)
     return value
+
+
+def dev_install_default(key, settings):
+    """Bound the original agent_settings strings the same way on the host and wake bot."""
+    spec = REGISTRY[key]
+    try:
+        value = int(str(settings.get(key, "")))
+    except ValueError:
+        return spec.default
+    return validate(key, max(spec.minimum, min(spec.maximum, value)))
 
 
 def host_config(ssm, name):
@@ -414,6 +442,8 @@ class Store:
                 return installed
         if spec.default_source == "registry":
             return validate(key, spec.default)
+        if key in ("dev_jobs_parallel", "dev_jobs_auto_release_minutes"):
+            return dev_install_default(key, self.defaults)
         value = self.defaults.get(spec.default_source, spec.default)
         if spec.never and value == NEVER:
             return value
@@ -430,7 +460,11 @@ class Store:
             state, _ = self.read()
         values = state.get("values", {})
         if key in values:
-            return validate(key, values[key]), "stored"
+            value = values[key]
+            # The old registry allowed up to ten. Bound reads only, never new writes.
+            if key == "dev_review_rounds" and type(value) is int:
+                value = min(value, MAX_DEV_ROUNDS)
+            return validate(key, value), "stored"
         return self.default(key), "default"
 
     def preferences(self):

@@ -146,6 +146,12 @@ variable "github_webhook_repos" {
   }
 }
 
+variable "dev_job_defaults" {
+  type        = map(string)
+  description = "Installed parallel job and post-job file hold defaults."
+  default     = {}
+}
+
 variable "hosted_budget_defaults" {
   type        = map(number)
   description = "Installed hosted model USD budgets, keyed by setting name."

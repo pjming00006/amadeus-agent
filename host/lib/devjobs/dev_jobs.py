@@ -36,7 +36,7 @@ It never merges, never pushes the default branch and never deploys: the owner me
 Mergeable: lib/devjobs/dev_job_sync.py (sync turns against the fresh default branch, "needs attention"). Open agent/* PRs
 that start to conflict later are lib/devjobs/pr_sync.py's (GitHub webhook + bridge start), not the job's.
 
-Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). A timeout or usage limit in
+Deadline: one timeout for the whole job (dev + every review and fix round). A timeout or usage limit in
 an agent turn is salvaged before cleanup (Runner.salvage()), and agent-dev --continue starts a job on
 an existing agent/* branch at review round 1, reusing its open PR or opening one when credentials are
 available. Recovery helpers are in lib/devjobs/dev_job_recovery.py; --review-only is dev_job_steps.py's.
@@ -74,7 +74,7 @@ from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: 
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, job_action, job_claim_lock, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
-from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
+from devjobs.dev_job_cards import job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.notice_format import Detailed
 from ra_common.text import clip_units
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
@@ -97,6 +97,7 @@ from devjobs.dev_job_steps import JobSteps
 from devjobs.dev_job_routing import RouteSteps, SafeStartFailure, route_fields
 from devjobs import dev_job_worker
 from ra_common.signed import job_branch
+from ra_common import user_settings
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 HOME = pathlib.Path.home()
@@ -105,8 +106,6 @@ JOBS_DIR = HOME / ".local/state/remote-agent/jobs"
 # deploy restarts), ra-sleep and /host read them.
 WORKTREES = HOME / ".local/state/remote-agent/worktrees"
 WORKSPACE = HOME / "workspace"
-MAX_ROUNDS = dev_job_cards.MAX_ROUNDS  # review rounds per job
-JOB_TIMEOUT = 120 * 60  # whole job: dev + all review/fix rounds
 ID_RE = re.compile(r"^[a-z0-9]{6}$")
 # Stubs that stand in for the other agent CLIs in dev-job sessions (RA_CLI_GUARD, lib/cli_guard.py).
 CLI_GUARD_DIR = HOME / ".local/state/remote-agent/cli-guard"
@@ -218,6 +217,7 @@ def telegram_command(text, tz_name=None, *, on_outcome=None):
         return f"❓ Job not found\nJob: {parts[1]}\nSee /jobs."
 
 
+@host_config.turn_settings()
 def jobs_summary(tz_name=None, now=None):
     """/jobs and agent-dev list: running, queued (with their place in line), the last few finished (newest
     finish first)."""
@@ -226,8 +226,10 @@ def jobs_summary(tz_name=None, now=None):
         return "🛠 Dev jobs\nNo jobs yet."
     running = running_jobs(jobs)
     queued = queue_order(jobs)
+    key = "dev_jobs_recent_count"
+    count = host_config.operational_limit(key, user_settings.REGISTRY[key].default)
     finished = sorted((j for j in jobs if j not in running and j not in queued),
-                      key=lambda j: j.get("finished") or j.get("created") or "", reverse=True)[:RECENT_FINISHED]
+                      key=lambda j: j.get("finished") or j.get("created") or "", reverse=True)[:count]
     try:
         _, waits = startable(jobs, leases.mem_available_mb())
     except Exception:  # noqa: BLE001  (a settings or /proc problem mustn't break /jobs)
@@ -336,7 +338,8 @@ def load_rules(path, **values):
 class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
-        self.deadline = time.monotonic() + JOB_TIMEOUT
+        self.timeout_minutes = job.get("timeout_minutes", user_settings.REGISTRY["dev_job_timeout_minutes"].default)
+        self.deadline = time.monotonic() + self.timeout_minutes * 60
         self.logf = (JOBS_DIR / f"{job['id']}.log").open("a")
         # Where the job is, for salvage(): phase ("dev" | "review" | "fix" | "sync", round), the dev worktree,
         # the PR client, the last PR description and review result.
@@ -454,7 +457,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                     p.communicate()
                 if time.monotonic() <= self.deadline:
                     return None
-                raise JobError(f"job took longer than {JOB_TIMEOUT // 60} min", reason="timeout")
+                raise JobError(f"job took longer than {self.timeout_minutes} min", reason="timeout")
 
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent

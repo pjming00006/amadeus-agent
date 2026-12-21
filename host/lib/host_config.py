@@ -321,11 +321,11 @@ def owner_settings_store():
 def operational_limit(key, fallback=None):
     from ra_common import user_settings
 
-    return user_settings.host_value(key, owner_settings_store, fallback)
+    return user_settings.host_value(key, owner_settings_snapshot, fallback)
 
 
 def owner_settings_snapshot():
-    """Share one runtime settings read across the time header, Feed and Open loops in a turn."""
+    """Share one runtime settings read across a turn or job admission."""
     def read():
         store = owner_settings_store()
         return store, store.read()[0]

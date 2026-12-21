@@ -4,6 +4,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 import os
+from pathlib import Path
+import subprocess
+import tempfile
 import time
 import io
 import json
@@ -23,6 +26,7 @@ import handler  # noqa: E402
 import host_config  # noqa: E402
 import telegram_bot  # noqa: E402
 from chat import chat_handoff, turn_core  # noqa: E402
+from devjobs import dev_job_cards, dev_job_gates, dev_job_worker, dev_jobs  # noqa: E402
 from ra_common import approval, owner_tz, turn, user_settings  # noqa: E402
 import settings_runtime  # noqa: E402
 import tasks  # noqa: E402
@@ -321,8 +325,8 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
 
     def test_registry_classifies_every_setting_and_rejects_missing_policy(self):
-        direct = {"chats_recent_count", "chats_title_chars"}
-        self.assertEqual(len(user_settings.REGISTRY.keys() - direct), 40)
+        direct = {"chats_recent_count", "chats_title_chars", "dev_jobs_recent_count"}
+        self.assertEqual(len(user_settings.REGISTRY.keys() - direct), 43)
         for key, spec in user_settings.REGISTRY.items():
             self.assertEqual(user_settings.policy(key), "owner_chat" if key in direct else "owner_approval", key)
             self.assertTrue(spec.category and spec.effective and spec.default_source, key)
@@ -711,6 +715,7 @@ class SettingsTest(unittest.TestCase):
         result = self.webhook(message={"from": {"id": 42}, "chat": {"id": 42}, "text": "/settings limits", "date": 100})
         payload = json.loads(result["body"])
         chat = payload["text"]
+        self.assertLessEqual(len(chat.encode("utf-16-le")) // 2, user_settings.CHAT_MESSAGE)
         fold = payload["entities"][-1]
         self.assertEqual(fold["type"], "expandable_blockquote")
         visible = chat.encode("utf-16-le")[:2 * fold["offset"]].decode("utf-16-le")
@@ -755,6 +760,167 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(self.store().snapshot()["timezone"], ("Pacific/Auckland", "stored"))
         self.assertFalse(any(e["outcome"] == "approved" for e in support.LAMBDA_ACTIVITY))
 
+    def dev_settings(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", directory))
+        self.enterContext(mock.patch.object(host_config, "owner_settings_store", side_effect=self.store))
+        self.enterContext(mock.patch.object(host_config, "operational_limit", support.real_operational_limit))
+        self.enterContext(mock.patch.object(host_config, "load", return_value={}))
+
+    def approve_limit(self, key, value=None):
+        before = self.store().effective(key)
+        args = ("reset", key) if value is None else ("set", key, str(value))
+        code, out, err = self.tool(*args)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Waiting", out)
+        self.assertNotIn("value", self.trace["meta"])
+        card = self.sent[-1][1]
+        self.assertIn("Takes effect: " + user_settings.REGISTRY[key].effective, card["text"])
+        self.tap(card, user=99)
+        self.assertEqual(self.store().effective(key), before)
+        self.tap(card)
+        event = support.LAMBDA_ACTIVITY[-1]
+        self.assertEqual((event["action"], event["outcome"]), ("apply_reset" if value is None else "apply", "approved"))
+        self.assertNotIn("value", event["details"])
+        self.assertEqual(event["details"]["origin_trace_id"], "t_12345678")
+        current = f"{self.store().default(key)} (default)" if value is None else f"{value} (stored)"
+        self.assertIn("Current: " + current, self.tool("get", key)[1])
+
+    def test_dev_limits_and_old_rounds_are_consistent_across_settings_and_jobs(self):
+        self.dev_settings()
+        for key, low, high, default in (("dev_review_rounds", 1, 5, 3), ("dev_jobs_parallel", 1, 4, 2),
+                                        ("dev_job_timeout_minutes", 1, 240, 120),
+                                        ("dev_jobs_auto_release_minutes", 0, 1440, 60)):
+            detail = self.tool("get", key)[1]
+            for field in (f"Default: {default}", f"from {low} to {high}", "Owner must tap Apply"):
+                self.assertIn(field, detail)
+            self.assertEqual(user_settings.parse(key, str(low)), low)
+            self.assertEqual(user_settings.parse(key, str(high)), high)
+            for bad in (low - 1, high + 1, 1.5):
+                self.assertEqual(self.tool("set", key, str(bad))[0], 3)
+        self.assertFalse(self.requests)
+        key = "dev_review_rounds"
+        self.store().write({"values": {key: 9}}, None)
+        self.assertIn("Current: 5 (stored)", self.tool("get", key)[1])
+        self.assertIn("Dev review rounds · 5 per job", self.tool("show", "limits")[1])
+        self.assertIn("dev_review_rounds · 5 per job", self.command("/settings limits"))
+        self.assertEqual(dev_job_cards.default_rounds(), 5)
+        self.assertIn("Quota changed", self.command("/settings set tasks_max 30"))
+        self.approve_limit(key, 2)
+        self.assertEqual(dev_job_cards.default_rounds(), 2)
+        queued = dict(id="signed", status="queued", repo="r", max_rounds=dev_job_cards.default_rounds())
+        dev_jobs.queue_job(queued)
+        self.approve_limit(key)
+        self.assertEqual(dev_job_cards.default_rounds(), 3)
+        self.assertTrue(dev_jobs.root_checked(queued, None, None))
+        for job, count in ((queued, 2), (dict(id="choose", status="queued", max_rounds=4), 4),
+                           (dict(id="review", status="queued", review_only=True), 1)):
+            self.assertTrue(dev_jobs.claim(job))
+            self.assertEqual(dev_job_cards.review_rounds(job), count)
+
+    def test_dev_admission_keeps_running_jobs_and_holds_on_their_original_limits(self):
+        self.dev_settings()
+        parallel, timeout, hold = "dev_jobs_parallel", "dev_job_timeout_minutes", "dev_jobs_auto_release_minutes"
+        first, second, third = [dict(id=jid, repo="r", status="queued", scope=[jid], max_rounds=3)
+                                for jid in ("first1", "second", "third3")]
+        jobs = [first, second, third]
+        self.assertEqual(dev_jobs.startable(jobs, mem_mb=4000)[0], jobs[:2])
+        self.assertTrue(dev_jobs.claim(first))
+        self.assertEqual((first["timeout_minutes"], first["hold_minutes"]), (120, 60))
+        self.approve_limit(parallel, 1)
+        self.approve_limit(timeout, 45)
+        self.approve_limit(hold, 15)
+        self.assertFalse(dev_jobs.startable(jobs, mem_mb=4000)[0])
+        self.assertTrue(dev_jobs.claim(first))  # run_job repeats the worker's claim
+        self.assertEqual((first["timeout_minutes"], first["hold_minutes"]), (120, 60))
+        self.approve_limit(parallel)
+        self.assertIn("memory", dev_jobs.startable(jobs, mem_mb=100)[1]["second"])
+        count = self.objects.gets
+        with host_config.turn_settings():
+            self.assertEqual(dev_jobs.startable(jobs, mem_mb=4000)[0], [second])
+            self.assertTrue(dev_jobs.claim(second))
+        self.assertEqual(self.objects.gets, count + 1)
+        self.assertEqual((second["timeout_minutes"], second["hold_minutes"]), (45, 15))
+        with mock.patch.object(time, "monotonic", return_value=10):
+            runner = dev_jobs.Runner(second, None, None)
+        self.addCleanup(runner.logf.close)
+        self.assertEqual(runner.deadline, 10 + 45 * 60)
+        self.assertIn("Timeout: 45 min", dev_jobs.describe(second, verbose=True))
+        self.approve_limit(timeout)
+        proc = mock.Mock()
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("agent", 1), ("", "")]
+        with (mock.patch.object(time, "monotonic", return_value=runner.deadline + 1),
+              mock.patch.object(os, "killpg"), self.assertRaisesRegex(dev_jobs.JobError, "45 min")):
+            runner.wait_killable(proc)
+        for n, job in enumerate((first, second), 1):
+            dev_jobs.finish_job(job, "done", "ok", pr_number=n, verdict="approve")
+        self.approve_limit(hold)
+        self.assertTrue(dev_jobs.claim(third))
+        self.assertEqual((third["timeout_minutes"], third["hold_minutes"]), (120, 60))
+        at = dev_job_cards.parse_time(second["finished"]).timestamp()
+        waiter = dict(id="waiter", repo="r", status="queued", scope=["second"])
+        after = dict(waiter, id="after1", after=["second"])
+        jobs = [*dev_jobs.list_jobs(), waiter, after]
+        self.assertIn("held lease", dev_jobs.startable(jobs, mem_mb=4000)[1]["waiter"])
+        self.assertEqual(dev_job_gates.awake_wanted(jobs, 60, now=at)[1],
+                         {"pr-2-r": at + 900 + dev_job_gates.AWAKE_GRACE})
+        with mock.patch.object(time, "time", return_value=at):
+            self.assertIn("Auto-release: in 15m", dev_jobs.describe(second, verbose=True))
+        with mock.patch.object(time, "time", return_value=at + 900):
+            self.assertEqual(dev_job_worker.auto_release(jobs), [(second, 15)])
+        start, waits = dev_jobs.startable(jobs, mem_mb=4000)
+        self.assertEqual(start, [waiter])
+        self.assertIn("not merged", waits["after1"])
+
+    def test_dev_install_defaults_and_reset_match_host_and_bot(self):
+        self.dev_settings()
+        defaults = {"dev_jobs_parallel": "3", "dev_jobs_auto_release_minutes": "0"}
+        self.enterContext(mock.patch.dict(os.environ, DEV_JOB_DEFAULTS=json.dumps(defaults)))
+        self.enterContext(mock.patch.object(host_config, "settings", return_value=defaults))
+        for key, value in defaults.items():
+            self.assertEqual(self.store().default(key), int(value))
+            self.approve_limit(key, 1)
+            self.approve_limit(key)
+        ssm = support.FakeSSM({"/test/user-settings": json.dumps({"bucket": "test-settings", **defaults})})
+        aws = mock.Mock()
+        aws.client.side_effect = lambda service, **kw: {"ssm": ssm, "s3": self.objects}[service]
+        host = user_settings.host_store(aws, "us-west-2", "test")
+        self.enterContext(mock.patch.object(host_config, "owner_settings_store", return_value=host))
+        self.assertEqual(dev_jobs.leases.max_parallel(), 3)
+        job = dict(id="custom", repo="r", status="queued")
+        dev_jobs.claim(job)
+        self.assertEqual(job["hold_minutes"], 0)
+        for key, high in (("dev_jobs_parallel", 4), ("dev_jobs_auto_release_minutes", 1440)):
+            self.assertEqual(user_settings.Store(None, None, {key: "99999"}).default(key), high)
+        legacy = dict(id="legacy", repo="r", status="done", pr_number=2, finished=dev_jobs.now_iso())
+        self.approve_limit("dev_jobs_auto_release_minutes", 10)
+        self.assertEqual(dev_jobs.leases.auto_release_minutes(), 10)
+        self.assertEqual(dev_job_gates.auto_release_line(legacy, [legacy], {}), "Auto-release: off")
+        defaults["dev_jobs_auto_release_minutes"] = "1500"
+        self.assertEqual(dev_jobs.leases.legacy_hold_minutes(), 1500)
+        self.assertEqual(dev_job_gates.hold_minutes({"hold_minutes": "bad"}, 60), 60)
+        self.assertEqual(dev_job_gates.auto_release_due([dict(legacy, hold_minutes=10, keep_hold=True)],
+                                                       {}, 10), [])
+
+    def test_finished_job_display_request_and_reset_only_limit_history(self):
+        self.dev_settings()
+        for i in range(7):
+            dev_jobs.save_job(dict(id=f"done0{i}", repo="r", status="done", finished=f"2026-01-01T00:0{i}:00Z"))
+        for status in ("queued", "running"):
+            dev_jobs.save_job(dict(id=status[:6], repo="r", status=status))
+        key = "dev_jobs_recent_count"
+        self.assertEqual(dev_jobs.jobs_summary().count("✅"), 5)
+        for invalid in ("0", "21", "2.5"):
+            self.assertEqual(self.tool("set", key, invalid)[0], 3)
+        self.assertIn("Applied", self.owner_tool("Set /jobs to show 2 finished jobs.", "set", key, "2")[1])
+        text = dev_jobs.jobs_summary()
+        self.assertEqual(text.count("✅"), 2)
+        for jid in ("runnin", "queued", "done06", "done05"):
+            self.assertIn(jid, text)
+        self.assertIn("Applied", self.owner_tool(f"Reset {key}", "reset", key)[1])
+        self.assertEqual(dev_jobs.jobs_summary().count("✅"), 5)
+        self.assertFalse(self.sent)
+
     def test_handoff_history_setting_is_registered_and_read_by_the_handoff(self):
         spec = user_settings.REGISTRY["handoff_history_tokens"]
         self.assertEqual((spec.label, spec.default), ("Handoff history", 100_000))
@@ -764,8 +930,8 @@ class SettingsTest(unittest.TestCase):
         for bad in ("9999", "1000001", "1.5e5"):
             with self.assertRaises(ValueError):
                 user_settings.parse("handoff_history_tokens", bad)
-        real = lambda loader: lambda key, fallback=None: user_settings.host_value(key, loader, fallback)  # noqa: E731
-        with mock.patch.object(host_config, "operational_limit", real(self.store)):
+        self.enterContext(mock.patch.object(host_config, "operational_limit", support.real_operational_limit))
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=self.store):
             self.assertEqual(chat_handoff.cap_setting(), 100_000, "the default")
             changed = self.command("/settings set handoff_history_tokens 150000")
             self.assertIn("Limit: 150000 tokens of earlier turns", changed)
@@ -775,7 +941,7 @@ class SettingsTest(unittest.TestCase):
         def unreadable():
             raise OSError("store down")
 
-        with mock.patch.object(host_config, "operational_limit", real(unreadable)):
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=unreadable):
             self.assertEqual(chat_handoff.cap_setting(), 100_000, "an unreadable store gives the default")
         for odd in (0, -5, "150000", None, True):
             with mock.patch.object(host_config, "operational_limit", lambda key, fallback=None, v=odd: v):
@@ -814,7 +980,7 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("Limit: 0 items shown", self.command("/settings set board_items_per_turn 0"))
         self.assertEqual(board_store.settings(self.store), board_store.Settings(0, 30, "never", True))
         limits = self.command("/settings limits")
-        self.assertIn("Open loops from the agent · never (kept until closed) (stored)", limits)
+        self.assertIn("board_agent_ttl_days · never (kept until closed) (stored)", limits)
         # The agent asks in chat; the owner's Apply makes it so.
         code, out, err = self.tool("propose", "board_agent_ttl_days", "5")
         self.assertEqual(code, 0, err)

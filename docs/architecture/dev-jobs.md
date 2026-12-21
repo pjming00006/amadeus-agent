@@ -114,10 +114,9 @@ put `~/.local/bin` back in front. Gaps: an absolute path that dodges the pattern
 past the stubs; Codex's sandbox then only limits what that CLI can write. Telegram chats and scheduled tasks
 get the rule only (`lib/prompts/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
-**Parallel jobs on file-scope leases** (`lib/devjobs/dev_job_leases.py`). Up to `agent_settings.dev_jobs_parallel`
-jobs (default 2; `1` = one at a time, exactly the old behaviour) run at once, each in its own thread of the
-worker, at `Nice=10`. Worst case on the t4g.medium (4 GB, plus the 2 GB swapfile `agentctl install` creates):
-two jobs plus two chat turns, hence the memory gate below.
+**Parallel jobs on file-scope leases** (`lib/devjobs/dev_job_leases.py`). Each admission reads
+[dev job settings](../setup/user-settings.md#dev-jobs) once. `dev_jobs_parallel` (default 2) limits
+new starts. Jobs run in separate worker threads at `Nice=10`. The memory gate below still applies.
 
 - **Declare.** `agent-dev start --scope GLOB` (repeatable) -> `job["scope"]`, a list of globs relative to the
   repo root, signed by root with the rest of the record (`ra-turn sign job` signs every field but `status`).
@@ -140,8 +139,9 @@ two jobs plus two chat turns, hence the memory gate below.
 - **Auto-release** (`dev_job_gates.auto_release`, each worker pass under the claim lock, before scheduling).
   A held lease is released like a Release tap (`released_leases[id] = "auto"`: lease only, `--after` merge
   dependencies stay; a salvage continuation keeps waiting for the merge instead of showing `Blocked`) once
-  `agent_settings.dev_jobs_auto_release_minutes` (default 60, 0 = never) passed since the window began. The
-  window begins at the holder's stored `finished` time. A continuation or Sync queued before expiry
+  the hold expires. The worker saves `dev_jobs_auto_release_minutes` (default 60, 0 disables expiry)
+  as `hold_minutes` at claim. Older holds use the installation value. The window begins at the
+  holder's stored `finished` time. A continuation or Sync queued before expiry
   pauses the timer until it finishes. Later jobs acquire normally. A new hold has a new `finished`, so a new
   window. The stored times make the first pass after a host stop release overdue leases. A job queued with
   `agent-dev start --keep-hold` (signed field `keep_hold`; continuations, Sync jobs and Retry inherit it) is
@@ -182,7 +182,7 @@ two jobs plus two chat turns, hence the memory gate below.
   (job log + event). Outside and held by another running job: the job pauses after the current step
   (`job["waiting"]` = {for, reason, since}; status stays `running`, the card shows ⏸️ and "Paused: …"; the worktree
   stays), until that job is no longer running; then it syncs with the fresh default branch (a sync turn only if
-  the branch now conflicts) and checks again. The job deadline (`JOB_TIMEOUT`) stops while it waits. Check and
+  the branch now conflicts) and checks again. The job deadline stops while it waits. Check and
   widen run under one lock, so two jobs never take the same file at once. A job never waits for a job that waits
   for it (directly or through others): it takes the files and the paused one syncs when it resumes. The wait
   (`job["waiting"]`) is saved inside the same locked step as that cycle check, so two jobs that each hold the
@@ -252,8 +252,9 @@ attempt, exit code, duration; metadata only) plus a job log line. Motivation (me
 #225): one full run took ~11 min and dev agents ran it 1-3 times inside a turn, after self-review fixes too (job
 mx3cu3: 64.7 min in one turn); a continuation's first review has no dev turn, so no runner check line.
 
-**Deadline and salvage.** `JOB_TIMEOUT` (120 min) covers the whole job: the first dev turn and every
-review and fix round. A big change can need most of it (PR #49: dev 28 min, review/fix round 1 24 min,
+**Deadline and salvage.** The worker saves `dev_job_timeout_minutes` (default 120) at claim.
+One deadline covers the first dev turn and every review and fix round. A big change can need most of it
+(PR #49: dev 28 min, review/fix round 1 24 min,
 review 2 until minute 57). When a dev or fix turn hits the deadline, or the usage limit, `run_job` calls
 `Runner.salvage()` before cleanup: commits since the last push go to the job branch (deploy key, as after
 a fix round); uncommitted files are only counted ("N uncommitted file(s) discarded"), never committed for
@@ -520,10 +521,10 @@ flowchart LR
 
 **Round limits and owner controls.** `agent-dev start` and `start --continue` sign `max_rounds` with the
 job. `--rounds` accepts 1 to 5. The default comes from `dev_review_rounds` (3, capped at 5).
-Root checks the range at signing and execution. Review-only gets exactly one review. A completed review
-uses one round. Approval, exhaustion, failure or an owner stop ends the run.
+Older stored defaults above 5 read as 5. Root checks the range at signing and execution.
+Review-only gets exactly one review. A completed review uses one round. Approval, exhaustion, failure or an owner stop ends the run.
 
-- `agent-dev rounds ID N` replaces the remaining count. `agent-dev cancel ID` requests a stop.
+- `agent-dev rounds ID N` replaces the remaining count up to five rounds total. `agent-dev cancel ID` requests a stop.
   `ra-turn control job` requires the owner's interactive bridge turn. The bridge itself can also
   request a stop for `/stopjob`. Root matches the job ID and trace to its signed copy and records the
   request in activity. Stopping a queued job retires its signature.

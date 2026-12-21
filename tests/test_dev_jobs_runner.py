@@ -115,6 +115,11 @@ class OwnerControlTest(unittest.TestCase):
         self.assertEqual(self.job["review_rounds"], 5)
         job_queue.apply_control(self.job)
         self.assertEqual(self.job["review_rounds"], 1)
+        self.job.update(completed_rounds=4)
+        self.assertIsNone(job_queue.request_control("abcdef", 5)[1])
+        job_queue.apply_control(self.job)
+        self.assertEqual(self.job["review_rounds"], 5)
+        self.assertEqual(dev_jobs.dev_job_cards.remaining(self.job), 1)
         self.assertIsNone(job_queue.request_control("abcdef", "stop")[1])
         (path / "abcdef.cancel").unlink()
         with self.assertRaises(self.rt.Refused):
@@ -173,6 +178,9 @@ class OwnerControlTest(unittest.TestCase):
                 signed.sign_job(key, dict(self.job, max_rounds=n), None, 1)
         with self.assertRaises(self.rt.Refused):
             signed.sign_job(key, dict(self.job, review_only=True), None, 1)
+        for field in ("timeout_minutes", "hold_minutes"):
+            with self.assertRaises(self.rt.Refused):
+                signed.sign_job(key, dict(self.job, **{field: 10}), None, 1)
         # A valid stamp from an older signer cannot bypass the execution limit.
         invalid = dict(self.job, max_rounds=6)
         with mock.patch.object(signed, "check_rounds"):

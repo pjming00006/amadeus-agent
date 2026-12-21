@@ -28,8 +28,9 @@ Host install refreshes the snapshot.
 
 ## Agent requests
 
-Only the [two conversation list preferences](../setup/user-settings.md#recent-conversations) currently
-declare `DIRECT`. The registry's risk field controls both set and reset. Unknown policies fail closed.
+Only the [conversation list preferences](../setup/user-settings.md#recent-conversations) and the
+[finished job count](../setup/user-settings.md#dev-jobs) declare `DIRECT`. The registry's risk field
+controls both set and reset. Unknown policies fail closed.
 Time zones affect schedules and quota windows. Feed and streaming
 switches affect what appears in chats or prompts. Quotas, resources, costs, retention, board
 context, compaction and handoff history all require a tap, including changes back to defaults.

@@ -15,8 +15,8 @@ opens a PR, and a reviewer agent reviews it (3 rounds by default). Progress and 
 result go to the owner on Telegram. Jobs never merge or deploy.
 
 --scope GLOB (repeatable) declares the files the job expects to change, relative to the repo root
-(`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). Jobs run up to two at a
-time: jobs in different repos always can, jobs in the same repo only when their scopes don't overlap.
+(`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). By default, up to two jobs
+run at once. Jobs in the same repo need disjoint scopes to run together.
 Without --scope, a continuation uses the PR's held lease if it has one. The fallback is the whole repo.
 An explicit scope adds to the held lease. Use --scope '**' for the whole repo. The runner
 widens a lease to files outside it that no other running job holds, and pauses the job when another one holds them; a wrong guess
@@ -37,7 +37,7 @@ PR doesn't inherit it.
 --after JOB_ID (repeatable) waits for each named job's PR to merge.
 
 --keep-hold keeps the PR's files until merge, close or Release. The default hold lasts 60 minutes
-(agent_settings.dev_jobs_auto_release_minutes). A continuation inherits the choice unless overridden.
+(`dev_jobs_auto_release_minutes` in ra-settings). A continuation inherits the choice unless overridden.
 
 --subscribe: this conversation follows the PR the new job opens (lib/devjobs/pr_subscriptions.py, as `pr-sub
 subscribe --job <new id>`): its pushes, ready for review, merge or close, and the job's own result come back here.
@@ -47,7 +47,7 @@ or ready transition may request one review-only job per SHA. The bridge queues t
 the verified head. The worker uses the default dev route at launch.
 
 --rounds N sets a budget of 1 to 5 rounds. Only on the owner's request in chat, use rounds ID N
-to replace the remaining count or cancel ID to stop after the current step.
+to replace the remaining count (up to five rounds total) or cancel ID to stop after the current step.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.

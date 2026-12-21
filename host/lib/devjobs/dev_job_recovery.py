@@ -1,6 +1,6 @@
 """Dev jobs (lib/devjobs/dev_jobs.py) that stop early or pick up where another left off.
 
-Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). When a dev or fix turn
+Deadline: one timeout for the whole job (dev + every review and fix round). When a dev or fix turn
 hits it, or the usage limit (provider_chat "limited"), run_job calls Runner.salvage() before cleanup:
 commits the agent made since the last push are pushed to the job branch (uncommitted files are never
 committed for it, only counted as discarded), the PR gets a comment (what was pushed, the last review
