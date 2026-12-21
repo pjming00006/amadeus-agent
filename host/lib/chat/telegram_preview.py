@@ -214,7 +214,9 @@ class Preview:
             if kind == "answer":
                 if message != self.message:
                     self.answer = ""
-                self.answer = clip_units(self.answer + text, telegram_api.TG_LIMIT)
+                # The reader bounds the candidate. Only the display copy below
+                # may have an ellipsis that isn't part of the final answer.
+                self.answer += text
                 text = self.answer
             # Numbered messages have no phase until we see the parsed final.
             # Keep the time of the first fragment as the candidate grows.

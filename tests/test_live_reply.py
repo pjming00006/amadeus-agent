@@ -68,6 +68,9 @@ FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
 
 MARKDOWN_SECRETS = (md_escape("xapp-1-TEST-hidden"), md_escape("ghp_" + "A" * 36),
                     "[report](<https://reader:hidden words@example.invalid/report>)",
+                    "[report](https://reader:hidden words@example.invalid/report)",
+                    "[report](https://reader:hidden (words)@example.invalid/report)",
+                    r"[report](https://reader:hidden \)words@example.invalid/report)",
                     "_Password_: hidden", "__Password__ = hidden", "*Password*: hidden",
                     "[_Password_](https://example.invalid): hidden",
                     "~~Password~~: hidden", "_API" + md_escape("_key") + "_: hidden")
@@ -380,6 +383,58 @@ done
         self.assertEqual(final["text"].count("One two."), 1)
         self.assertNotIn("One One", str(self.client.calls))
 
+    def test_claude_rejected_block_stays_out_of_completed_progress_and_recovery(self):
+        self.use_claude()
+        self.begin(42)
+        first = [start_message("msg"), start_block(0), chunk("Checking. ")]
+        self.emit(*first)
+        self.visible("Checking. ")
+        rest = [completed("msg", type="text", text="Checking. "), stream("content_block_stop", index=0),
+                start_block(1), chunk("Debug: hidden", 1), *finish_message("msg", "Debug: hidden", 1)]
+        self.emit(*rest, result("Public answer."), end=True)
+        self.wait(lambda: not self.bridge.running)
+        final, = [p["text"] for m, p, _ in self.client.calls if m == "sendMessage"]
+        self.assertIn("Public answer.", final)
+        self.assertNotIn("Earlier messages", final)
+        self.assertNotIn("hidden", str((self.client.calls, self.events, self.record.call_args)))
+        parsed = provider_call("claude", "claude_chat_json", jsonl(*first, *rest, result("")),
+                               dict(RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1"))
+        self.assertEqual(parsed["texts"], [])
+        self.assertNotIn("recovery", parsed)
+
+    def test_claude_waits_for_markdown_destination_before_previewing_it(self):
+        self.use_claude()
+        self.begin(42)
+        bad = "[report](https://reader:hidden words@example.invalid/report)"
+        self.emit(start_message("msg"), start_block(0), chunk("Checking. "))
+        self.visible("Checking. ")
+        self.emit(chunk(bad[:-1]))
+        time.sleep(0.12)  # Pause for several draft intervals before closing the destination.
+        self.assertNotIn("hidden", str(self.client.calls))
+        link = "See [report](https://example.invalid/public report)."
+        self.emit(chunk(")"), *finish_message("msg", "Checking. " + bad),
+                  start_message("next"), start_block(0), chunk(link[:-2]), chunk(")."))
+        self.visible(link)
+        self.emit(*finish_message("next", link), result(link), end=True)
+        self.wait(lambda: not self.bridge.running)
+        self.assertNotIn("hidden", str((self.client.calls, self.events, self.record.call_args)))
+
+    def test_claude_long_answer_keeps_first_fragment_time_after_display_clipping(self):
+        self.use_claude()
+        self.begin(42)
+        first = "Here is the answer. "
+        self.emit(start_message("msg"), start_block(0), chunk(first))
+        self.visible(first)
+        observed = self.bridge.running["42"].preview.last[1]
+        tail = "🌍" * 2010 + " Done."
+        self.emit(chunk(tail))
+        self.visible(telegram_preview.clip_units(first + tail, telegram_api.TG_LIMIT))
+        self.emit(*finish_message("msg", first + tail), result(first + tail), end=True)
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertEqual(stats["first_answer_ms"], observed)
+        self.assertNotIn("first_progress_ms", stats)
+
     def test_claude_partial_failure_never_retries_or_changes_result(self):
         self.use_claude()
         self.begin(42)
@@ -538,6 +593,7 @@ done
                 shown = "".join(c.args[0] for c in preview.answer_delta.call_args_list)
                 self.assertTrue(any(start.startswith(shown) for start in ("_https://", "//", "```json\n")), shown)
         for text in ("_https://example.invalid/path_", "//example.invalid/path",
+                     r"See [report](https://example.invalid/public \(report).",
                      '```json\n{"example":{"value":"}"},"ok":true}\n```'):
             preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
             preview.progress.assert_any_call(text)
@@ -1804,6 +1860,12 @@ class ClaudePartialsTest(unittest.TestCase):
 
     def test_private_malformed_or_stale_fragments_never_release_a_suffix(self):
         start = start_message("msg")
+        self.assertEqual(self.frames(
+            start, start_block(0), chunk("Checking. "), completed("msg", type="text", text="Checking. "),
+            stream("content_block_stop", index=0), start_block(1), chunk("Debug: hidden", 1),
+            completed("msg", type="text", text="Debug: hidden"), stream("content_block_stop", index=1),
+            start_block(2), chunk("hidden suffix", 2), *finish_message("msg", "hidden suffix", 2)),
+            ["partial 1 Checking. ", "progress Checking. "])
         for events in (
             [start | {"parent_tool_use_id": "agent"}], [start | {"is_api_error_message": True}],
             [start | {"isMeta": True}], [start | {"error": "server_error"}],

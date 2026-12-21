@@ -39,8 +39,10 @@ def progress(event):
     if not all(isinstance(text, str) for text in texts):
         return key, None, None
     text = "".join(texts)
-    # Joining neighboring words can erase a boundary recognized by the shared check.
-    if len(texts) > 1 and any(public_text.blocked(block) for block in texts):
+    # Even a single block can follow another event with the same ID. Screen it
+    # before joining erases a line start or word boundary. A private block also
+    # leaves the ordered answer short of the event count required for recovery.
+    if any(public_text.blocked(block) for block in texts):
         if any(public_text.private_block(block) for block in texts):
             return key, None, None
         return key, None, text

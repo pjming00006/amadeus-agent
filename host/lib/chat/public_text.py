@@ -41,15 +41,20 @@ PARTIAL_STARTS = sorted({re.escape(token[:i]) for token in TOKEN_STARTS for i in
 PENDING = re.compile(
     rf"(?:<[^>]*|(?<![a-z0-9])(?:{'|'.join(PARTIAL_STARTS)})"
     rf"|(?:{'|'.join(map(re.escape, TOKEN_STARTS))})[\w-]*"
-    r"|\[[^\]\n]*|\{\s*|\]\(\s*<[^)\n]*|//[^/\s?#]*|&(?:#?\w*)|\\"
+    r"|\[[^\]\n]*|\{\s*|//[^/\s?#]*|&(?:#?\w*)|\\"
     r"|\d[ -]?|\d{6,16}:[\w-]*|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
+
+
+def markdown_sources(text):
+    source = text.replace("\x00", "")
+    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(source), flags=re.I)
+    return source, plain
 
 
 def candidates(text):
     # Screen both literal and rendered spellings, including prefixes split at
     # a Markdown escape. Keep the original for code spans and plain retries.
-    source = text.replace("\x00", "")
-    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(source), flags=re.I)
+    source, plain = markdown_sources(text)
     values = {text, plain}
     for value in {source, plain}:
         values.add(markdown_inline.unmarked(value))
@@ -142,6 +147,11 @@ def recoverable(text):
 
 def ready(text, *, partial=False):
     """Incomplete structures stay private even when a stream ends early."""
+    # Spaces can be part of Markdown userinfo. Wait for a whole link before
+    # trusting the URL. Parse before unescaping parentheses, as the renderer does.
+    if partial and any("](" in v and "](" in re.sub(markdown_inline.LINK, "", v)
+                       for v in set(markdown_sources(text))):
+        return False
     # Parse the original JSON only. Stripping Markdown escapes can invalidate quoted strings.
     return not incomplete_object(text) and (not partial or not any(PENDING.search(v) for v in candidates(text)))
 
