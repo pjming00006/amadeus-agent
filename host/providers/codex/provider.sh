@@ -389,7 +389,12 @@ codex_chat() {
   err=$(mktemp)
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
   local run=("$bin")
-  [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "$bin")
+  if [ -n "${RA_PROGRESS_FD:-}" ] && [ "${RA_REPLY_TEXTS:-}" = 1 ] && [ "${RA_ORDERED_ROUTE:-}" = 1 ] &&
+      [ -z "${RA_TASK_KIND:-}" ] && [ "${RA_UNATTENDED_ROUTE:-}" != 1 ] && [ "${RA_READONLY:-}" != 1 ] &&
+      [ "${CODEX_NO_TOOLS:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]; then
+    run=(python3 -I "$(dirname "${BASH_SOURCE[0]}")/app_server.py" "$bin")
+  fi
+  [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "${run[@]}")
   out=$(PATH=$(cli_guard_path) provider_live "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
   CODEX_RC=$rc
   if chat_compaction_turn; then
@@ -523,5 +528,11 @@ codex_parse() {
             del(.limited, .resets)
             | . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
           else . end
+      else . end
+    # Never return raw App Server failures (including provider diagnostics) to the bridge.
+    | if ($ev[-1].app_server == true and .error != null and .model_refused != true) then
+        .error = "The model could not complete the turn."
+        | if (.resets // "" | test("^(at ([A-Z][a-z]{2} [0-9]{1,2}(st|nd|rd|th), [0-9]{4} )?[0-9]{1,2}:[0-9]{2} [AP]M|in [0-9]+ (seconds?|minutes?|hours?))$"))
+          then . else del(.resets) end
       else . end'
 }

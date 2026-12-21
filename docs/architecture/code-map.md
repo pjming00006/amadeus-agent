@@ -162,7 +162,8 @@ host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
 host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results
 host/providers/claude/progress.py  public Claude text from partial and completed assistant blocks
-host/providers/codex/progress.py   public messages from Codex exec events, including gateway runs
+host/providers/codex/app_server.py one interactive Codex App Server turn over stdio, including gateway runs
+host/providers/codex/progress.py   public messages from Codex exec and App Server events
 host/lib/chat/provider_progress.py  pass CLI output to the final parser and copy public progress to the turn
 host/lib/chat/public_text.py    shared screening for previews and Earlier messages
 host/lib/chat/live_reply.py     interactive preview lifetime and provider event reader

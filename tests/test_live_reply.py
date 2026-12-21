@@ -1978,6 +1978,7 @@ class WrapperTest(GatewayChatHarness):
         self.events(events)
         (self.tmp / "final").write_text("".join(json.dumps(e) + "\n" for e in final))
         self.fake("claude" if provider == "claude" else "codex",
+                  '[[ " $* " != *" app-server "* ]] || exit 2\n'  # exec-only installation
                   'cat >/dev/null\ntest -z "${RA_PROGRESS_FD:-}" || exit 9\n'
                   'cat "$HOME/events"\nread -r _ <"$HOME/release"\ncat "$HOME/final"\n')
         os.mkfifo(self.tmp / "release")
@@ -1990,7 +1991,8 @@ class WrapperTest(GatewayChatHarness):
             env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work),
                        RA_LAUNCH_SETTINGS='{"tool_trace":"off"}', RA_ACCOUNT_DIR=str(self.tmp / self.ACCOUNT_DIR),
                        RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"), RA_GPU_TOOL=str(self.gpu),
-                       RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_PROGRESS_FD=str(tx.fileno()), RA_MODEL=model)
+                       RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_PROGRESS_FD=str(tx.fileno()), RA_MODEL=model,
+                       RA_TRACES=str(self.tmp / "traces"))
             with subprocess.Popen(["bash", "-euo", "pipefail", "-c", script], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(tx.fileno(),),
                                   start_new_session=True) as proc:

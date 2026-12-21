@@ -1,0 +1,298 @@
+"""One interactive Codex turn over v2 stdio. Feed the usual exec pipeline, plus live text deltas."""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+HOST = HERE.parents[1]
+sys.path[:0] = [str(HERE), str(HOST / "lib"), str(HOST / "rootlib")]
+import progress  # noqa: E402
+from tracing import tracing  # noqa: E402
+
+
+def launch(argv):
+    """Translate only codex_chat's interactive flags. Unknown options keep the original exec command."""
+    binary, *args = argv
+    if args[:3] != ["exec", "--json", "--skip-git-repo-check"] or args[-1] != "-":
+        raise ValueError
+    options = iter(args[3:-1])
+    command = [binary]
+    thread = {"approvalPolicy": "never"}
+    turn = {"input": [], "approvalPolicy": "never"}
+    roots = []
+    for arg in options:
+        if arg == "-c":
+            setting = next(options)
+            command.extend(["-c", setting])
+            key, _, value = setting.partition("=")
+            if key == "model_provider":
+                thread["modelProvider"] = json.loads(value)
+            elif key == "model_reasoning_effort":
+                turn["effort"] = json.loads(value)
+            elif key == "developer_instructions":
+                thread["developerInstructions"] = json.loads(value)
+        elif arg == "-C":
+            thread["cwd"] = next(options)
+        elif arg == "--sandbox":
+            thread["sandbox"] = next(options)
+        elif arg == "--add-dir":
+            roots.append(next(options))
+        elif arg == "-m":
+            thread["model"] = next(options)
+        elif arg == "resume":
+            thread.update(threadId=next(options), excludeTurns=True)
+        elif arg.startswith("--image="):
+            turn["input"].append({"type": "localImage", "path": arg.partition("=")[2]})
+        else:
+            raise ValueError
+    if roots:
+        command.extend(["-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)])
+    return [*command, "app-server", "--listen", "stdio://"], thread, turn, roots
+
+
+def emit(kind, **fields):
+    print(json.dumps(dict(type=kind, **fields), ensure_ascii=False), flush=True)
+
+
+def identifier(value):
+    if not isinstance(value, str) or not 0 < len(value) <= 256:
+        raise ValueError
+    return value
+
+
+TOOLS = {"commandExecution": "command_execution", "fileChange": "file_change",
+         "mcpToolCall": "mcp_tool_call", "webSearch": "web_search"}
+
+
+def excluded(item):
+    moderation = item.get("moderation")
+    return (not progress.public(item, "agentMessage") or item.get("delivery") or item.get("questions")
+            or item.get("role", "assistant") != "assistant"
+            or item.get("agentId") or item.get("parentToolUseId") or item.get("isSynthetic")
+            or (moderation and (moderation.get("moderated") is not False or moderation.get("display"))))
+
+
+def item_event(kind, item):
+    """Only copy fields used by the reply selector and the existing tool tracer."""
+    name, key = item["type"], identifier(item["id"])
+    if name == "agentMessage":
+        mapped = dict(type="agent_message", id=key, text=item["text"], phase=item.get("phase"))
+    elif name in TOOLS:
+        mapped = dict(type=TOOLS[name], id=key, status=item.get("status"))
+        if name == "commandExecution":
+            mapped.update(command=item["command"], exit_code=item.get("exitCode"),
+                          aggregated_output=item.get("aggregatedOutput"))
+        elif name == "fileChange":
+            mapped["changes"] = [dict(path=c["path"], kind=c["kind"]["type"]) for c in item["changes"]]
+        elif name == "mcpToolCall":
+            mapped.update({k: item.get(k) for k in ("server", "tool", "arguments", "result", "error")})
+    else:
+        return
+    emit(kind, item=mapped)
+
+
+class Client:
+    def __init__(self):
+        self.process = None
+        self.thread = self.turn = None
+        self.dispatched = self.active = False
+        self.pending = []
+        self.usage = None
+        self.closed_items = set()
+        self.failure = None
+
+    def send(self, **message):
+        self.process.stdin.write(json.dumps(message).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def read(self):
+        while True:
+            event = json.loads(self.process.stdout.readline())
+            if event.get("method") == "configWarning" and event["params"]["summary"].startswith(
+                    ("Error parsing rules", "Invalid configuration")):
+                # exec fails closed on broken rules. App Server can continue with defaults.
+                raise ValueError
+            if "id" not in event or "method" not in event:
+                return event
+            # Same noninteractive policy as exec. Configured tools run normally.
+            # A server request is never a notification or authorization to grant more access.
+            self.active = True
+            if event["method"] == "mcpServer/elicitation/request":
+                self.send(id=event["id"], result={"action": "cancel"})
+            else:
+                self.send(id=event["id"], error={"code": -32601, "message": "Unsupported request"})
+
+    def request(self, number, method, params):
+        self.send(id=number, method=method, params=params)
+        while True:
+            event = self.read()
+            if "id" in event:
+                if event["id"] != number or "error" in event:
+                    raise ValueError
+                return event["result"]
+            # A fast turn can start emitting before its response identifies it.
+            if self.dispatched:
+                self.pending.append(event)
+
+    def start(self, command, params, roots):
+        env = dict(os.environ, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, env=env)
+        signal.alarm(8)
+        init = self.request(1, "initialize", {"clientInfo": {"name": "remote_agent", "version": "1"}})
+        if not os.path.samefile(init["codexHome"], os.environ["RA_ACCOUNT_DIR"]):
+            raise ValueError
+        self.send(method="initialized")
+        signal.alarm(30)
+        resume = params.get("threadId")
+        # On 0.173.0 explicitly setting cwd on thread/start can persist project
+        # trust. Inherit codex_chat's chdir, as exec does. Resume needs -C.
+        cwd = params["cwd"]
+        if not resume:
+            del params["cwd"]
+        result = self.request(2, "thread/resume" if resume else "thread/start", params)
+        signal.alarm(0)
+        self.thread = identifier(result["thread"]["id"])
+        sandbox = result["sandbox"]
+        mode = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+                "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
+        if ((resume and self.thread != resume) or result["approvalPolicy"] != "never"
+                or not os.path.samefile(result["cwd"], cwd) or sandbox["type"] != mode
+                or any(result[k] != params[k] for k in ("model", "modelProvider") if k in params)
+                or (mode == "workspaceWrite" and (not sandbox.get("networkAccess")
+                                                 or not set(roots) <= set(sandbox.get("writableRoots", []))))):
+            raise ValueError
+
+    def run(self, params):
+        # No transport fallback beyond this point, even when the write or acknowledgement fails.
+        self.dispatched = True
+        params["threadId"] = self.thread
+        params["input"].append({"type": "text", "text": sys.stdin.read(), "text_elements": []})
+        emit("thread.started", thread_id=self.thread)
+        result = self.request(3, "turn/start", params)
+        self.turn = identifier(result["turn"]["id"])
+        emit("turn.started")
+        events = iter(self.pending)
+        while True:
+            event = next(events, None) or self.read()
+            method, data = event["method"], event.get("params") or {}
+            if data.get("threadId") != self.thread:
+                continue
+            if method == "turn/completed" and data["turn"]["id"] == self.turn:
+                self.turn = None
+                return self.finish(data["turn"])
+            if data.get("turnId") != self.turn:
+                continue
+            if method in ("item/started", "item/completed"):
+                self.item(data["item"], method == "item/completed")
+            elif method == "item/agentMessage/delta":
+                self.active = True
+                if data["itemId"] in self.closed_items:
+                    continue
+                # The pinned notification has exactly four fields. If its shape
+                # changes, retire this item rather than releasing a disjoint suffix.
+                delta = data.get("delta") if set(data) == {"threadId", "turnId", "itemId", "delta"} else None
+                emit("item.delta", id=data["itemId"], delta=delta)
+            elif method == "thread/tokenUsage/updated":
+                total = data["tokenUsage"]["total"]
+                self.usage = dict(input_tokens=total["inputTokens"], output_tokens=total["outputTokens"],
+                                  cached_input_tokens=total["cachedInputTokens"])
+            elif method == "error":
+                message = data["error"]["message"]
+                if data["willRetry"] or self.failure not in (None, message):
+                    self.active = True
+                self.failure = message
+            elif method.startswith(("item/", "hook/")):
+                self.active = True
+
+    def item(self, item, done):
+        if item["type"] == "userMessage":
+            return
+        self.active = True
+        key = identifier(item["id"])
+        if key in self.closed_items:
+            return
+        if item["type"] == "agentMessage" and excluded(item):
+            # Keep this ID private even if the completion drops the exclusion.
+            self.closed_items.add(key)
+            return
+        if done:
+            self.closed_items.add(key)
+        item_event("item.completed" if done else "item.started", item)
+
+    def finish(self, turn):
+        for item in turn["items"]:
+            self.item(item, True)
+        if turn["status"] == "completed":
+            emit("turn.completed", usage=self.usage)
+            return 0
+        message = (turn.get("error") or {}).get("message")
+        if (self.active or turn["status"] != "failed" or not isinstance(message, str)
+                or self.failure not in (None, message)):
+            emit("turn.failed", error={"message": "The model stopped before finishing."})
+        else:
+            # Only an explicit terminal refusal before activity can reach the ordered
+            # retry classifier. Its raw diagnostics stay inside the parser.
+            emit("turn.failed", error={"message": message}, app_server=True)
+        return 1
+
+    def close(self):
+        if not self.process:
+            return
+        if self.turn:
+            with contextlib.suppress(OSError):
+                self.send(id=4, method="turn/interrupt", params={"threadId": self.thread, "turnId": self.turn})
+        with contextlib.suppress(OSError):
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+
+class Cancelled(Exception):
+    pass
+
+
+def interrupt(signum, frame):
+    if signum == signal.SIGALRM:
+        raise TimeoutError
+    raise Cancelled
+
+
+def main(argv):
+    started = time.monotonic()
+    client = Client()
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGALRM, interrupt)
+    reason, rc = None, 1
+    try:
+        command, thread, turn, roots = launch(argv)
+        client.start(command, thread, roots)
+        rc = client.run(turn)
+        if rc:
+            reason = "turn_failed"
+    except Cancelled:
+        reason = "cancelled"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration, RecursionError):
+        reason = "transport" if client.dispatched else "startup"
+    finally:
+        signal.alarm(0)
+        client.close()
+        tracing.write_action("bridge", "bridge.app_server", "error" if reason else "ok", reason,
+                             duration_ms=int((time.monotonic() - started) * 1000))
+    if reason == "startup":
+        os.execvp(argv[0], argv)  # original stdin, flags and account, no turn sent
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
