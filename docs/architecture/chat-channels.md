@@ -350,8 +350,17 @@ decisions. Its live tap and ordered reply parser use the same provider selectors
 `chat.public_text` checks. The parser collects Earlier messages even with previews off. It keeps the
 provider's final answer separate. A dropped preview never authorizes another provider run.
 
-Claude events can share a message ID. The selector joins text blocks for that ID before the lossy
-write. An excluded or oversized message stays excluded, including later continuations. Events with
+For interactive previews Claude adds `--include-partial-messages` to `--output-format stream-json --verbose`.
+The relay follows [Claude Code's streaming events](https://code.claude.com/docs/en/headless#stream-responses)
+and [block order](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
+It accepts `text_delta` only inside an open main-session assistant text block. It checks the session,
+message ID (including `api_message_id` when present) and block index. A new message starts a fresh
+preview. Thinking, tool input, child sessions and synthetic messages stay out. A `result` closes the tap.
+A plain stream ping can precede a safe refusal. Other partial events block automatic replay.
+
+Claude can emit a completed assistant block before its `content_block_stop`. Only completed blocks
+feed Earlier messages and answer repair. The selector joins blocks with the same message ID before
+the lossy write. An excluded or oversized message stays excluded, including later continuations. Events with
 no usable ID cannot supply Claude progress. A broken line invalidates open IDs. Claude progress
 resumes with a fresh ID after a top-level tool result. Codex supplies completed message items.
 Each attempt tracks up to 256 progress messages of 16,384 characters each. Live snapshots are
@@ -373,11 +382,12 @@ A delayed `/new` may move a newer prompt before dispatch or after a confirmed sa
 Record the refusal under the chat lock before waiting on preview cleanup. Stop and unsafe
 refusals never authorize replay.
 
-`RA_PROGRESS_FD` carries a nonblocking local datagram per public snapshot, `progress ` followed by
-UTF-8 text. A future incremental adapter can send `delta <sequence> <text>` starting at zero.
-The reader screens the accumulated answer and holds uncertain prefixes. A gap retires that answer
-stream. Only the offline fake sends deltas today. If the relay loses raw events, the wrapper marks
-the stream incomplete to block automatic replay.
+`RA_PROGRESS_FD` carries nonblocking local datagrams. Completed snapshots use `progress <text>`.
+For each public Claude fragment the relay sends `partial <number> <text>` with the screened prefix
+so far. The number identifies a message within this attempt. The reader can catch up after a dropped
+datagram. It forwards only new text to `answer_delta` and skips the matching completed copy.
+The existing `delta <sequence> <text>` form starts at zero for a single answer. A gap retires that
+stream. If the relay loses raw events, the wrapper marks the stream incomplete to block automatic replay.
 
 The host chat bridge runs the relay as the agent user. It can read the installed `lib/chat`,
 `rootlib/ra_common` and provider modules. Claude calls it from `claude_chat_command`. Codex and
@@ -460,16 +470,18 @@ The wake bot records the request or refusal. The bridge traces queued taps at di
 refusals and queue failures from the activity log with the original trace ID.
 `bridge.preview` counts updates, rate limits and failures. It distinguishes owner cancellation from a
 superseded attempt. It measures first progress and first answer text in milliseconds from turn start.
-The bridge compares completed messages with the parsed final so a lone answer counts only as an answer.
+The bridge matches the parsed final to the preview, keeping the time of its first public fragment.
+A note before a tool counts as progress. A lone answer counts only as an answer.
 Failure notices do not count as answers. Traces store no text.
 
 **Real-client smoke check after deployment**
 
 1. Send `/settings` and confirm streaming is on. The first webhook invocation schedules a registration
    check. It adds the stop update without dropping pending updates.
-2. Ask for a slow read-only check in a private chat and a group. Look for a public progress note while
-   work continues. Let one reply finish in each. Check the collapsed earlier messages, formatting,
-   one persistent answer and the normal buttons on its last part.
+2. With a Claude profile, ask for a brief progress note, a read-only check and a long answer in both
+   a private chat and a group. Watch the answer grow before it finishes. Check that no tool arguments
+   or thinking appear. Expect one formatted answer, collapsed earlier messages and buttons on the last part.
+   Check `bridge.preview` for early `first_answer_ms` and counts without text.
 3. Repeat and tap **Stop** during work. Check that updates end, no final follows, the other chat
    finishes and a follow-up resumes the same conversation. Leave an approval open and check it still works.
 4. On an install with a cold model, tap **Stop** on **Working** before readiness. Check that no provider

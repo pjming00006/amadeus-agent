@@ -269,6 +269,11 @@ provider_chat() {
   # turn; only the event stream has the earlier ones (claude_chat_json reads both formats).
   if [ "${RA_REPLY_TEXTS:-}" = 1 ] || [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
     args=(-p --output-format stream-json --verbose)
+    # Only the interactive bridge opens a preview writer, once per attempt.
+    if [ -n "${RA_PROGRESS_FD:-}" ] && [ "${RA_REPLY_TEXTS:-}" = 1 ] &&
+      [ "${RA_ORDERED_ROUTE:-}" = 1 ] && [ "${RA_UNATTENDED_ROUTE:-}" != 1 ]; then
+      args+=(--include-partial-messages)
+    fi
   fi
   if [ "${CLAUDE_NO_TOOLS:-}" = 1 ]; then
     args+=("${CLAUDE_NO_TOOL_ARGS[@]}")
@@ -479,7 +484,14 @@ claude_parse() {
       ([.uuid, .session_id] | all(.[]; . == null or status_token)) and
       (envelope | del(.state) == {});
     def status_only:
-      if .type == "rate_limit_event" then
+      # A keepalive can precede a refusal. Other stream events may be the only
+      # evidence of interrupted output or tools, even without a completed block.
+      if .type == "stream_event" then
+        ($ENV.RA_PROGRESS_FD // "") != "" and $ENV.RA_REPLY_TEXTS == "1" and $ENV.RA_UNATTENDED_ROUTE != "1" and
+        .event == {type:"ping"} and has("parent_tool_use_id") and .parent_tool_use_id == null and
+        ([.uuid, .session_id] | all(.[]; status_token)) and
+        (del(.type, .uuid, .session_id, .event, .parent_tool_use_id) == {})
+      elif .type == "rate_limit_event" then
         (.rate_limit_info | type == "object" and (.status | type == "string"))
         and (envelope | del(.rate_limit_info) == {})
       elif .type == "auth_status" then

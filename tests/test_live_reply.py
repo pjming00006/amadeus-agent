@@ -18,10 +18,11 @@ from unittest.mock import Mock, patch
 
 import support
 import test_wake_bot_telegram_replay as webhook
-from test_chat_fallback import provider_call
+from test_chat_fallback import CLAUDE_LIMIT, jsonl, provider_call
 from test_telegram_bridge import FakeSQS
 from test_local_provider import GatewayChatHarness
-from chat import chat_bridge, chat_turn, live_reply, owner_notice, telegram_api, telegram_preview, turn_core as tb
+from chat import chat_bridge, chat_turn, live_reply, owner_notice, provider_progress, turn_core as tb
+from chat import telegram_api, telegram_preview
 from ra_common.user_settings import Store
 from chat.turn_channel import Process, poll_thread
 from chat.notice_format import md_escape
@@ -67,6 +68,9 @@ FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
 
 MARKDOWN_SECRETS = (md_escape("xapp-1-TEST-hidden"), md_escape("ghp_" + "A" * 36),
                     "[report](<https://reader:hidden words@example.invalid/report>)",
+                    "[report](https://reader:hidden words@example.invalid/report)",
+                    "[report](https://reader:hidden (words)@example.invalid/report)",
+                    r"[report](https://reader:hidden \)words@example.invalid/report)",
                     "_Password_: hidden", "__Password__ = hidden", "*Password*: hidden",
                     "[_Password_](https://example.invalid): hidden",
                     "~~Password~~: hidden", "_API" + md_escape("_key") + "_: hidden")
@@ -116,6 +120,47 @@ class Client(telegram_api.Telegram):
         return {"ok": True, "result": {"message_id": params.get("message_id", len(self.calls) + 90)}}
 
 
+def stream(tag, **fields):
+    return dict(type="stream_event", session_id="claude-thread", parent_tool_use_id=None,
+                uuid="event-id", event=dict(type=tag, **fields))
+
+
+def message(key, content=()):
+    return dict(type="message", role="assistant", id=key, model="model", content=list(content),
+                stop_reason=None, stop_sequence=None, usage=dict(input_tokens=10, output_tokens=1))
+
+
+def start_message(key):
+    return stream("message_start", message=message(key)) | {"api_message_id": key, "ttft_ms": 123}
+
+
+def start_block(index, kind="text", **fields):
+    if kind == "text":
+        fields["text"] = ""
+    return stream("content_block_start", index=index, content_block=dict(type=kind, **fields))
+
+
+def chunk(text, index=0):
+    return stream("content_block_delta", index=index, delta=dict(type="text_delta", text=text))
+
+
+def completed(key, **block):
+    return dict(type="assistant", session_id="claude-thread", parent_tool_use_id=None,
+                uuid="assistant-id", message=message(key, [block]))
+
+
+def finish_message(key, text, index=0):
+    return [completed(key, type="text", text=text), stream("content_block_stop", index=index),
+            stream("message_delta", delta=dict(stop_reason="end_turn", stop_sequence=None), usage=dict(output_tokens=5)),
+            stream("message_stop")]
+
+
+def result(text):
+    return dict(type="result", subtype="success", session_id="claude-thread", is_error=False,
+                result=text, num_turns=2, usage=dict(input_tokens=10, output_tokens=5),
+                modelUsage={"model": {"contextWindow": 200000}}, duration_ms=420, total_cost_usd=0.01)
+
+
 class LiveTest(unittest.TestCase):
     def setUp(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -156,11 +201,13 @@ class LiveTest(unittest.TestCase):
         self.sessions.append(session)
         self.launches.append((agent, extra.get("RA_PROGRESS_FD"), pass_fds))
         reader, writer = os.pipe()
+        env = {k: v for k, v in extra.items() if v is not None}
         with os.fdopen(reader, "rb"):
-            proc = subprocess.Popen([sys.executable, "-c", FAKE, str(reader), self.note], text=True,
-                                    pass_fds=(*pass_fds, reader), start_new_session=True,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    env={k: v for k, v in extra.items() if v is not None})
+            command = [sys.executable, "-c", FAKE, str(reader), self.note]
+            if agent == "claude" and hasattr(self, "cli_home"):
+                command = self.wrapper_command(reader, session, env)
+            proc = subprocess.Popen(command, text=True, pass_fds=(*pass_fds, reader), start_new_session=True,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         communicate = proc.communicate
 
         def capture(data, **options):
@@ -204,6 +251,216 @@ class LiveTest(unittest.TestCase):
         self.assertNotIn("Checking now.", str(self.events))
         return final
 
+    def use_claude(self):
+        self.enable_fallback()
+        self.cli_home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cli = self.cli_home / "claude"
+        cli.write_text("""#!/bin/bash
+set -eu
+test -z "${RA_PROGRESS_FD:-}"
+printf '%s\\n' "$@" >"$HOME/argv"
+cat >/dev/null
+while IFS= read -r event <&"$CONTROL"; do
+    [ "$event" != end ] || break
+    printf '%s\\n' "$event"
+done
+""")
+        cli.chmod(0o755)
+
+    def wrapper_command(self, reader, session, env):
+        env.update(HOME=str(self.cli_home), RA_TRACES=str(self.cli_home / "traces"), CONTROL=str(reader),
+                   RA_MODEL="model", RA_LAUNCH_SETTINGS='{"tool_trace":"off"}',
+                   PATH=f"{self.cli_home}:{os.environ['PATH']}")
+        script = (f". '{support.ROOT}/host/lib/common.sh'; . '{support.ROOT}/host/providers/claude/provider.sh'; "
+                  'provider_chat "$1"')
+        return ["bash", "-euo", "pipefail", "-c", script, "fixture", session or ""]
+
+    def emit(self, *events, end=False):
+        os.write(self.runs[-1][1], (jsonl(*events) + ("end\n" if end else "")).encode())
+
+    def visible(self, text):
+        self.wait(lambda: any(p.get("text") == text for p in self.client.delivered))
+        self.assertIsNone(self.runs[-1][0].poll())
+        return next(p for p in self.client.delivered if p.get("text") == text)
+
+    def test_claude_partial_before_block_end_then_tool_and_final(self):
+        self.use_claude()
+        self.begin(42)
+        self.emit(dict(type="system", subtype="init", session_id="claude-thread"),
+                  start_message("msg_1"), start_block(0), chunk("Checking "))
+        draft = self.visible("Checking ")
+        self.assertTrue(draft["can_stop"])
+        self.assertIn("--output-format stream-json --verbose --include-partial-messages",
+                      " ".join((self.cli_home / "argv").read_text().splitlines()))
+        self.emit(chunk("now."), completed("msg_1", type="text", text="Checking now."),
+                  stream("content_block_stop", index=0), start_block(1, "tool_use", id="tool", name="Read", input={}),
+                  stream("content_block_delta", index=1, delta=dict(type="input_json_delta", partial_json="hidden")),
+                  completed("msg_1", type="tool_use", id="tool", name="Read", input={"file_path": "hidden"}),
+                  stream("content_block_stop", index=1), stream("message_delta", delta=dict(stop_reason="tool_use")),
+                  stream("message_stop"))
+        self.visible("Checking now.")
+        self.emit(dict(type="user", parent_tool_use_id=None, message=dict(role="user", content=[
+                      dict(type="tool_result", tool_use_id="tool", content="hidden")])),
+                  start_message("msg_2"), start_block(0, "thinking", thinking=""),
+                  stream("content_block_delta", index=0, delta=dict(type="thinking_delta", thinking="hidden")),
+                  completed("msg_2", type="thinking", thinking="hidden"), stream("content_block_stop", index=0),
+                  start_block(1), chunk("The answer ", 1))
+        self.visible("The answer ")
+        preview = self.bridge.running["42"].preview
+        observed = preview.last[1]
+        self.emit(chunk("is **ready**.", 1))
+        self.visible("The answer is **ready**.")
+        self.emit(*finish_message("msg_2", "The answer is **ready**.", 1), result("The answer is **ready**."),
+                  start_message("late"), start_block(0), chunk("hidden"), end=True)
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertLess(stats["first_progress_ms"], observed)
+        self.assertEqual(stats["first_answer_ms"], observed)
+        finals = [p for m, p, _ in self.client.calls if m == "sendMessage"]
+        final, = finals
+        self.assertIn("Earlier messages", final["text"])
+        self.assertEqual(final["text"].count("Checking now."), 1)
+        self.assertEqual(final["text"].count("The answer is <b>ready</b>."), 1)
+        self.assertIn("claude", final["text"])
+        self.assertNotIn("hidden", str((self.client.calls, self.events, self.record.call_args)))
+        self.assertNotIn("The answer", str(self.events))
+        self.assertEqual(len(self.runs), 1)
+
+    def test_claude_group_stop_and_new_discard_unfinished_text(self):
+        self.use_claude()
+        for chat in (-100, 42):
+            proc, _ = self.begin(chat)
+            self.emit(start_message("msg_1"), start_block(0), chunk("Still writing."))
+            partial = self.visible("Still writing.")
+            if chat < 0:
+                self.stop(chat, self.client.calls[0][1])
+            else:
+                self.assertTrue(partial["can_stop"])
+                self.queue.send("/new", chat_id=chat)
+                self.bridge.poll(wait=0)
+            self.wait(lambda: not self.bridge.running)
+            self.assertLess(proc.returncode, 0)
+            self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+            self.assertNotIn("Still writing.", str(self.record.call_args))
+            self.client.delivered.clear()
+            self.client.calls.clear()
+
+    def test_claude_off_no_partials_and_resume(self):
+        self.use_claude()
+        for enabled in (False, True):
+            self.settings["telegram_streaming"] = "on" if enabled else "off"
+            self.begin(42)
+            self.emit(completed("msg", type="text", text="Only result."), result("Only result."), end=True)
+            self.wait(lambda: not self.bridge.running)
+            argv = (self.cli_home / "argv").read_text().splitlines()
+            self.assertEqual("--include-partial-messages" in argv, enabled)
+            if enabled:
+                self.assertEqual(argv[argv.index("--resume") + 1], "claude-thread")
+            else:
+                self.assertEqual([m for m, _, _ in self.client.calls], ["sendMessage"])
+            self.assertEqual(sum(m == "sendMessage" and "Only result." in p["text"]
+                                 for m, p, _ in self.client.calls), 1)
+            self.client.calls.clear()
+
+    def test_claude_group_answer_spans_blocks_and_replaces_preview(self):
+        self.use_claude()
+        self.begin(-100)
+        self.emit(start_message("msg"), start_block(0), chunk("One "))
+        self.visible("One ")
+        observed = self.bridge.running["-100"].preview.last[1]
+        self.emit(completed("msg", type="text", text="One "), stream("content_block_stop", index=0),
+                  start_block(1), chunk("two.", 1))
+        self.visible("One two.")
+        self.emit(*finish_message("msg", "two.", 1), result("One two."), end=True)
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertEqual(stats["first_answer_ms"], observed)
+        self.assertNotIn("first_progress_ms", stats)
+        self.assertEqual([m for m, _, _ in self.client.calls].count("sendMessage"), 1)
+        method, final, _ = self.client.calls[-1]
+        self.assertEqual((method, final["message_id"]), ("editMessageText", 91))
+        self.assertNotIn("Earlier messages", final["text"])
+        self.assertEqual(final["text"].count("One two."), 1)
+        self.assertNotIn("One One", str(self.client.calls))
+
+    def test_claude_rejected_block_stays_out_of_completed_progress_and_recovery(self):
+        self.use_claude()
+        self.begin(42)
+        first = [start_message("msg"), start_block(0), chunk("Checking. ")]
+        self.emit(*first)
+        self.visible("Checking. ")
+        rest = [completed("msg", type="text", text="Checking. "), stream("content_block_stop", index=0),
+                start_block(1), chunk("Debug: hidden", 1), *finish_message("msg", "Debug: hidden", 1)]
+        self.emit(*rest, result("Public answer."), end=True)
+        self.wait(lambda: not self.bridge.running)
+        final, = [p["text"] for m, p, _ in self.client.calls if m == "sendMessage"]
+        self.assertIn("Public answer.", final)
+        self.assertNotIn("Earlier messages", final)
+        self.assertNotIn("hidden", str((self.client.calls, self.events, self.record.call_args)))
+        parsed = provider_call("claude", "claude_chat_json", jsonl(*first, *rest, result("")),
+                               dict(RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1"))
+        self.assertEqual(parsed["texts"], [])
+        self.assertNotIn("recovery", parsed)
+
+    def test_claude_waits_for_markdown_destination_before_previewing_it(self):
+        self.use_claude()
+        self.begin(42)
+        bad = "[report](https://reader:hidden words@example.invalid/report)"
+        self.emit(start_message("msg"), start_block(0), chunk("Checking. "))
+        self.visible("Checking. ")
+        self.emit(chunk(bad[:-1]))
+        time.sleep(0.12)  # Pause for several draft intervals before closing the destination.
+        self.assertNotIn("hidden", str(self.client.calls))
+        link = "See [report](https://example.invalid/public report)."
+        self.emit(chunk(")"), *finish_message("msg", "Checking. " + bad),
+                  start_message("next"), start_block(0), chunk(link[:-2]), chunk(")."))
+        self.visible(link)
+        self.emit(*finish_message("next", link), result(link), end=True)
+        self.wait(lambda: not self.bridge.running)
+        self.assertNotIn("hidden", str((self.client.calls, self.events, self.record.call_args)))
+
+    def test_claude_long_answer_keeps_first_fragment_time_after_display_clipping(self):
+        self.use_claude()
+        self.begin(42)
+        first = "Here is the answer. "
+        self.emit(start_message("msg"), start_block(0), chunk(first))
+        self.visible(first)
+        observed = self.bridge.running["42"].preview.last[1]
+        tail = "🌍" * 2010 + " Done."
+        self.emit(chunk(tail))
+        self.visible(telegram_preview.clip_units(first + tail, telegram_api.TG_LIMIT))
+        self.emit(*finish_message("msg", first + tail), result(first + tail), end=True)
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertEqual(stats["first_answer_ms"], observed)
+        self.assertNotIn("first_progress_ms", stats)
+
+    def test_claude_partial_failure_never_retries_or_changes_result(self):
+        self.use_claude()
+        self.begin(42)
+        self.emit(start_message("msg"), start_block(0), chunk("Initial "))
+        self.visible("Initial ")
+        self.client.fail = True
+        self.emit(chunk("words."))
+        self.wait(lambda: any(p.get("text") == "Initial words." for _, p, _ in self.client.calls))
+        self.emit(stream("content_block_delta", index=0, delta=None), chunk("hidden"),
+                  result("Corrected result."), end=True)
+        self.wait(lambda: not self.bridge.running)
+        self.assertEqual(len(self.runs), 1)
+        self.assertIn("Corrected result.", self.record.call_args.kwargs["reply_text"])
+        self.assertNotIn("Initial words.", str((self.client.delivered, self.events, self.record.call_args)))
+        self.assertNotIn("hidden", str((self.client.calls, self.events, self.record.call_args)))
+
+    def test_claude_keepalive_then_safe_switch(self):
+        self.use_claude()
+        self.begin(42)
+        self.emit(stream("ping"), CLAUDE_LIMIT, end=True)
+        self.wait(lambda: len(self.runs) == 2)
+        self.progress()
+        self.complete()
+        self.assertEqual([a for a, _, _ in self.launches], ["claude", "codex"])
+        self.assertTrue(self.stats()[0]["superseded"])
+
     def test_private_draft_deltas_then_one_persistent_answer(self):
         _, control = self.begin(42)
         draft = self.progress()
@@ -238,6 +495,15 @@ class LiveTest(unittest.TestCase):
             finally:
                 timer.cancel()
         return preview
+
+    def test_partial_snapshots_catch_up_without_repeating_or_reopening_an_old_message(self):
+        preview = self.filtered([b"partial 1 First ", b"partial 1 First two words.",
+                                 b"progress First two words.", b"partial 2 First again.",
+                                 b"partial 1 First two words. stale", b"partial 2 First again.",
+                                 b"partial 2 First again. token=hidden", b"partial 3 <analysis>hidden"])
+        self.assertEqual([(c.args[0], c.kwargs["message"]) for c in preview.answer_delta.call_args_list],
+                         [("First ", 1), ("two words.", 1), ("First again.", 2)])
+        preview.progress.assert_called_once_with("Visible note.")
 
     def test_filter_never_offers_control_frames_to_the_adapter(self):
         preview = self.filtered([b"reasoning hidden", b"progress NO_UPDATE", b"progress [Now: hidden]",
@@ -327,6 +593,7 @@ class LiveTest(unittest.TestCase):
                 shown = "".join(c.args[0] for c in preview.answer_delta.call_args_list)
                 self.assertTrue(any(start.startswith(shown) for start in ("_https://", "//", "```json\n")), shown)
         for text in ("_https://example.invalid/path_", "//example.invalid/path",
+                     r"See [report](https://example.invalid/public \(report).",
                      '```json\n{"example":{"value":"}"},"ok":true}\n```'):
             preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
             preview.progress.assert_any_call(text)
@@ -1570,6 +1837,89 @@ class LiveTest(unittest.TestCase):
         self.check_stop(-100)
 
 
+class ClaudePartialsTest(unittest.TestCase):
+    def frames(self, *events):
+        messages = provider_progress.Messages(str(support.ROOT / "host/providers/claude/progress.py"))
+        return [frame for event in events if (frame := messages.accept(json.dumps(event)))]
+
+    def test_only_main_text_for_the_active_message_and_block(self):
+        child = {"parent_tool_use_id": "tool"}
+        self.assertEqual(self.frames(
+            chunk("hidden"), start_message("msg"), start_block(0, "thinking", thinking=""),
+            chunk("hidden"), stream("content_block_stop", index=0),
+            start_block(1, "tool_use", name="Read", input={}), chunk("hidden", 1),
+            stream("content_block_stop", index=1), start_block(2),
+            start_message("child") | child, start_block(0) | child, chunk("hidden", 2) | child,
+            chunk("hidden", 2) | {"agent_id": "child"},
+            chunk("A public ", 2) | {"api_message_id": "msg"}, chunk("answer.", 2),
+            stream("content_block_stop", index=2), chunk("hidden", 2), stream("message_stop"),
+            start_message("msg"), start_block(0), chunk("hidden"),
+            start_message("next"), start_block(0), chunk("Next."), result("Next."),
+            chunk("hidden"), completed("late", type="text", text="hidden")),
+            ["partial 1 A public ", "partial 1 A public answer.", "partial 2 Next."])
+
+    def test_private_malformed_or_stale_fragments_never_release_a_suffix(self):
+        start = start_message("msg")
+        self.assertEqual(self.frames(
+            start, start_block(0), chunk("Checking. "), completed("msg", type="text", text="Checking. "),
+            stream("content_block_stop", index=0), start_block(1), chunk("Debug: hidden", 1),
+            completed("msg", type="text", text="Debug: hidden"), stream("content_block_stop", index=1),
+            start_block(2), chunk("hidden suffix", 2), *finish_message("msg", "hidden suffix", 2)),
+            ["partial 1 Checking. ", "progress Checking. "])
+        for events in (
+            [start | {"parent_tool_use_id": "agent"}], [start | {"is_api_error_message": True}],
+            [start | {"isMeta": True}], [start | {"error": "server_error"}],
+            [stream("message_start", message=message("msg") | {"model": "<synthetic>"})],
+            [stream("message_start", message=message("msg") | {"role": "user"})],
+            [start, start_block(0), chunk("hidden", 1)],
+            [start, start_block(0), chunk("hidden") | {"session_id": "other"}],
+            [start, start_block(0), chunk("hidden") | {"api_message_id": "other"}],
+            [start, start_block(0), stream("message_stop")],
+            [start, start_block(0), stream("content_block_delta", index=0, delta={})],
+            [start, start_block(0), stream("content_block_delta", index=0, delta=dict(type="thinking_delta"))],
+            [start, start_block(0), dict(type="system", subtype="api_retry")],
+            [start, start_block(0), dict(type="system", subtype="compact_boundary")],
+            [start, start_block(0), chunk("x" * 4097)],
+        ):
+            with self.subTest(kind=events[-1]["type"]):
+                self.assertFalse(self.frames(*events, chunk("hidden"), start_block(0), chunk("hidden")))
+        for first, second in (("<thi", "nk>hidden"), ("[Now", ": hidden]"), ("ghp_", "a" * 36),
+                              ("NO_UP", "DATE"), ("[DE", "BUG] hidden"),
+                              ('{"input":{"prompt":"hidden"}', ',"type":"tool_use"}')):
+            with self.subTest(prefix=first):
+                self.assertFalse(self.frames(start, start_block(0), chunk(first), chunk(second), chunk("hidden")))
+                self.assertFalse(self.frames(start, start_block(0), chunk(first),
+                                             completed("msg", type="text", text=first),
+                                             stream("content_block_stop", index=0), start_block(1),
+                                             chunk(second, 1), chunk("hidden", 1)))
+
+    def test_partial_activity_or_unknown_stream_shape_blocks_replay(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        env = dict(RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_TRACES=tmp, RA_PROGRESS_FD="9")
+        for event in (chunk("hidden"), start_block(0, "tool_use", name="Read", input={"prompt": "hidden"}),
+                      stream("ping", content="hidden"), stream("unknown"), stream("ping") | {"agent_id": "child"},
+                      stream("ping") | {"subtype": "tool_progress"}):
+            with self.subTest(event=event):
+                parsed = provider_call("claude", "claude_chat_json", jsonl(event, CLAUDE_LIMIT), env)
+                self.assertTrue(parsed["limited"])
+                self.assertNotIn("safe_retry", parsed)
+        traces = [p.read_text() for p in Path(tmp).rglob("*.jsonl")]
+        self.assertIn("route.claude_rejection", str(traces))
+        self.assertNotIn("hidden", str(traces))
+
+    def test_partials_leave_completed_reply_accounting_and_recovery_unchanged(self):
+        env = dict(RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1")
+        final = result("")
+        ordinary = [completed("msg", type="text", text="Public."), final]
+        streamed = [start_message("msg"), start_block(0), chunk("Public."), *finish_message("msg", "Public."), final]
+        parsed = provider_call("claude", "claude_chat_json", jsonl(*streamed), env)
+        self.assertEqual(parsed, provider_call("claude", "claude_chat_json", jsonl(*ordinary), env))
+        self.assertEqual(parsed["metrics"]["context_window"], 200000)
+        self.assertEqual(parsed["metrics"]["usage"]["output_tokens"], 5)
+        self.assertEqual(parsed["texts"], ["Public."])
+        self.assertEqual(tb.parse_reply("claude", 0, json.dumps(parsed), ""), ("claude-thread", "Public.", None))
+
+
 class WrapperTest(GatewayChatHarness):
     """Exercise real shell pipelines, with the CLI replaced by a paused local fixture."""
 
@@ -1686,8 +2036,6 @@ class WrapperTest(GatewayChatHarness):
             self.assertNotIn(forbidden, str((out, err, client.delivered, transcript)))
 
     def test_lost_datagram_and_malformed_input_cannot_publish_continuations(self):
-        from chat import provider_progress
-
         def block(key, text):
             return json.dumps({"type": "assistant", "parent_tool_use_id": None,
                                "message": {"role": "assistant", "id": key,

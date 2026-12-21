@@ -55,7 +55,8 @@ def interactive(turn, channel, msg):
 
 def receive(reader, done, preview):
     """One datagram per public event. No backpressure on the provider or reads of its stderr."""
-    answer = ""
+    answer = partial = ""
+    message = 0
     sent = sequence = 0
     with reader:
         reader.settimeout(0.2)
@@ -72,8 +73,20 @@ def receive(reader, done, preview):
                 kind, _, data = frame.partition(b" ")
                 if kind == b"progress":
                     text = data.decode()
-                    if text.strip() and len(text) <= 4096 and public_text.allowed(text):
+                    if text != partial and text.strip() and len(text) <= 4096 and public_text.allowed(text):
                         preview.progress(text)
+                elif kind == b"partial":
+                    # Snapshots survive a lost datagram. A fresh message starts a new
+                    # answer candidate, even if it shares a prefix with the last one.
+                    number, _, payload = data.partition(b" ")
+                    if not number.isdigit() or len(number) > 3 or int(number) < message:
+                        continue
+                    text = payload.decode()
+                    prefix = partial if int(number) == message else ""
+                    if (text.strip() and len(text) <= 4096 and text.startswith(prefix) and text != prefix
+                            and public_text.allowed(text, partial=True)):
+                        message, partial = int(number), text
+                        preview.answer_delta(text[len(prefix):], message=message)
                 elif kind == b"delta" and answer is not None:
                     # A gap permanently retires this answer stream. Independent completed
                     # progress messages are still useful.

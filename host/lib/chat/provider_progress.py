@@ -21,6 +21,7 @@ class Messages:
     def __init__(self, path):
         adapter = runpy.run_path(path)
         self.extract = adapter["progress"]
+        self.partials = adapter["Partials"](MAX_MESSAGES) if "Partials" in adapter else None
         self.boundary = adapter.get("boundary")
         self.messages = {}
         self.final = None
@@ -41,6 +42,13 @@ class Messages:
             if self.gap and self.boundary and self.boundary(event):
                 self.gap = False
             selected = self.extract(event)
+            if preview and self.partials:
+                snapshot = self.partials.update(event, selected, self.messages)
+                if self.partials.finished:
+                    return None
+                if snapshot and not self.gap:
+                    number, text = snapshot
+                    return f"partial {number} {text}"
             if selected is None:
                 return None
             key, text, final = selected  # identity, optional progress, final candidate
@@ -80,7 +88,7 @@ class Messages:
             self.messages[key] = value
             if preview and len(value) <= 4096 and value.strip():
                 if public_text.ready(value, partial=isinstance(key, str)):
-                    return value
+                    return "progress " + value
         except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
             self.missing()
         return None
@@ -114,8 +122,8 @@ def relay(path):
                 messages.missing()
             continue
         try:
-            if text := messages.accept(line):
-                os.write(fd, b"progress " + text.encode())
+            if frame := messages.accept(line):
+                os.write(fd, frame.encode())
         except (OSError, UnicodeError):
             pass  # lossy, even for the first block of a message
 

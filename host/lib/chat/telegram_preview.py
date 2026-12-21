@@ -175,7 +175,7 @@ class Preview:
         self.closed = self.finished = self.cancelled = False
         self.paused = self.sending = False
         self.text = self.answer = ""
-        self.first = self.last = None
+        self.first = self.last = self.message = None
         self.stats = dict(updates=0, failures=0)
         self.worker = None
 
@@ -203,21 +203,33 @@ class Preview:
     def progress(self, text):
         self.publish("progress", text)
 
-    def answer_delta(self, text):
-        self.publish("answer", text)
+    def answer_delta(self, text, *, message=None):
+        self.publish("answer", text, message)
 
-    def publish(self, kind, text):
+    def publish(self, kind, text, message=None):
         with self.condition:
             if self.closed or self.paused:
                 return
             elapsed = int((time.monotonic() - self.started) * 1000)
-            self.stats.setdefault(f"first_{kind}_ms", elapsed)
             if kind == "answer":
-                self.answer = clip_units(self.answer + text, telegram_api.TG_LIMIT)
+                if message != self.message:
+                    self.answer = ""
+                # The reader bounds the candidate. Only the display copy below
+                # may have an ellipsis that isn't part of the final answer.
+                self.answer += text
                 text = self.answer
+            # Numbered messages have no phase until we see the parsed final.
+            # Keep the time of the first fragment as the candidate grows.
+            continuing = message is not None and message == self.message
+            self.message = message
+            if kind == "progress" or message is not None:
+                first = self.first is None or (continuing and self.first is self.last)
+                self.last = (" ".join(text.split()), self.last[1] if continuing else elapsed)
+                if first:
+                    self.first = self.last
+                self.stats.setdefault("first_progress_ms", elapsed)
             else:
-                self.last = (" ".join(text.split()), elapsed)
-                self.first = self.first or self.last
+                self.stats.setdefault("first_answer_ms", elapsed)
             self.text = clip_units(text, telegram_api.TG_LIMIT)
             self.condition.notify()
 
@@ -228,8 +240,10 @@ class Preview:
         final = " ".join(reply.split())
         with self.condition:
             elapsed = int((time.monotonic() - self.started) * 1000)
-            if self.last and self.last[0] == final:
+            if self.last and (self.last[0] == final or (self.message and final.startswith(self.last[0]))):
                 elapsed = self.last[1]
+                if self.first is self.last:
+                    self.stats.pop("first_progress_ms", None)
             if self.first and self.first[0] == final:
                 self.stats.pop("first_progress_ms", None)
                 elapsed = self.first[1]
