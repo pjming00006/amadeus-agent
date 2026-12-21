@@ -7,6 +7,8 @@
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
+  agent-dev stop ID now
+  agent-dev stop ID after-round
   agent-dev rounds ID N
 
 NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
@@ -47,7 +49,9 @@ or ready transition may request one review-only job per SHA. The bridge queues t
 the verified head. The worker uses the default dev route at launch.
 
 --rounds N sets a budget of 1 to 5 rounds. Only on the owner's request in chat, use rounds ID N
-to replace the remaining count (up to five rounds total) or cancel ID to stop after the current step.
+to replace the remaining count (up to five rounds total). For a running development job, prefer
+stop ID after-round to finish this round and its review. Use stop ID now for an explicit immediate
+stop. Both cancel a queued job. cancel ID still stops after the current step.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
@@ -254,10 +258,16 @@ def main():
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")
+    stop = sub.add_parser("stop", help="interrupt a job or finish just the current round")
+    stop.add_argument("id")
+    stop.add_argument("timing", metavar="{now,after-round}")
     d = sub.add_parser("rounds", help="replace the remaining rounds at the next step")
     d.add_argument("id")
     d.add_argument("rounds", metavar="N")
     a = ap.parse_args()
+    if a.cmd == "stop" and a.timing not in ("now", "after-round"):
+        dj.job_action({"id": a.id}, "cancel", "refused", "invalid_timing")
+        stop.error("choose now or after-round")
     if getattr(a, "rounds", None) is not None:
         if a.rounds not in ("1", "2", "3", "4", "5"):
             dj.job_action({"id": getattr(a, "id", None)}, a.cmd, "refused", "invalid_rounds")
@@ -268,9 +278,9 @@ def main():
     # A PR subscription's event turn may ask for one review-only job on its PR; root decides (pr.review grant).
     review_grant = (a.cmd == "start" and a.review_only and bool(a.continue_ref) and not a.subscribe
                     and turn_record.current() == subs.KIND)
-    if a.cmd in ("start", "cancel", "rounds") and not review_grant and (
+    if a.cmd in ("start", "cancel", "stop", "rounds") and not review_grant and (
             turn_record.read_only() or os.environ.get("RA_TASK_KIND") in ("jobfail", subs.KIND)):
-        if a.cmd == "cancel":
+        if a.cmd in ("cancel", "stop"):
             dj.trace_cancel_refusal(a.id)
         elif a.cmd == "rounds":
             dj.job_action({"id": a.id}, "rounds", "refused", "read_only")
@@ -286,8 +296,9 @@ def main():
             print(dj.jobs_summary(dj.local_tz_name()))
         elif a.cmd == "show":
             print(dj.describe(dj.load_job(a.id), verbose=True, tz_name=dj.local_tz_name()))
-        elif a.cmd in ("cancel", "rounds"):
-            message, problem = job_queue.request_control(a.id, "stop" if a.cmd == "cancel" else a.rounds)
+        elif a.cmd in ("cancel", "stop", "rounds"):
+            control = a.rounds if a.cmd == "rounds" else getattr(a, "timing", "stop")
+            message, problem = job_queue.request_control(a.id, control)
             if problem:
                 sys.exit(f"agent-dev: refused: {problem}")
             print(message)

@@ -233,12 +233,14 @@ def check_job(job, run=None, trace_id=None, *, inspect_only=False):
     return (True, None, False) if problem is None else (None, problem, refused)
 
 
-def control_job(job, rounds=None, *, take=False, stop_only=False, trace_id=None):
+def control_job(job, rounds=None, *, take=False, stop_only=False, now_only=False, trace_id=None):
     req = {"id": job["id"], "trace_id": job.get("trace_id"), "rounds": rounds}
     if not take and job.get("status") == "queued":
         req["queued"] = job
     if stop_only:
         req["stop_only"] = True
+    if now_only:
+        req["now_only"] = True
     return _json_answer(*_root(["take" if take else "control", "job"], req, trace_id=trace_id))
 
 

@@ -201,6 +201,7 @@ class SyncSteps:
         except Exception as e:  # noqa: BLE001  (e.g. lib/devjobs/pr_sync.py fetching the same clone just now)
             self.note(f"fetch failed, trying once more: {str(e)[:200]}")
             time.sleep(FETCH_RETRY)
+            self.check_cancel()
             self._git(self.repo_dir, "fetch", "--quiet", "origin")
         sha = self._git(self.repo_dir, "rev-parse", self.base_ref)
         if sha and sha != self.job.get("base_sha"):
@@ -395,7 +396,7 @@ class SyncSteps:
         started = time.monotonic()
         code, reason, out = None, None, ""
 
-        def record(word):  # passed / failed / stopped (by the job deadline)
+        def record(word):  # passed / failed / stopped (by the owner or job deadline)
             secs = int(time.monotonic() - started)
             self.note(f"{stage} turn: repo check (`{shown}`, run {attempt}): {word} in {secs // 60} min {secs % 60} s"
                       + (f" ({reason})" if word == "stopped" else "")
@@ -478,6 +479,9 @@ class SyncSteps:
         conflicts = self.sync_conflicts()
         if not conflicts:
             return False
+        self.check_cancel()
+        if self.job.get("stop_after_round"):
+            raise NeedsAttention(f"{self.base} moved during review. The branch now has conflicts.", conflicts)
         self.note(f"final check: {self.base} moved; conflicts in {', '.join(conflicts)}")
         sync = self.sync_turn(conflicts, "final")
         result = self.merge_review(sync)

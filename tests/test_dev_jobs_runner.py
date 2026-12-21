@@ -58,9 +58,9 @@ class OwnerControlTest(unittest.TestCase):
         return json.loads(out.call_args.args[0])["rounds"]
 
     def test_only_owner_chat_and_matching_signed_job_can_replace_or_stop(self):
-        for kind in ("jobfail", "pr_sub", "mail", "task", "quiet"):
+        for kind in ("jobfail", "prsub", "mail", "task", "quiet"):
             self.kind.return_value = kind
-            for n in (1, "stop"):
+            for n in (1, "stop", "now", "after-round"):
                 with self.assertRaises(self.rt.Refused):
                     self.control(n)
         self.kind.return_value = None
@@ -71,8 +71,9 @@ class OwnerControlTest(unittest.TestCase):
         for bad in (None, True, 0, 6, "3"):
             with self.assertRaises(self.rt.Refused):
                 self.control(bad)
-        with self.assertRaises(self.rt.Refused):
-            self.control(1, trace_id="t_0000000000000002")
+        for n in (1, "now", "after-round"):
+            with self.assertRaises(self.rt.Refused):
+                self.control(n, trace_id="t_0000000000000002")
         for key in ("sync", "review_only"):
             self.rt.keep_job(dict(self.job, **{key: True}), 1)
             with self.assertRaises(self.rt.Refused):
@@ -82,6 +83,33 @@ class OwnerControlTest(unittest.TestCase):
         self.assertEqual(self.record.call_args.args[:5], ("job", "control", "started", "abcdef", "owner"))
         self.trace.assert_any_call("turn.control_job")
         self.assertNotIn("Private task", str(self.trace.mock_calls))
+
+    def test_live_poll_never_spends_a_round_or_weakens_a_stop(self):
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        for request in (2, "after-round"):
+            self.control(request)
+            self.assertIsNone(self.control(None, "take", now_only=True))
+            self.assertIsNone(self.control(None, "take", stop_only=True))
+            self.assertEqual(self.control(None, "take"), request)
+        with self.assertRaises(self.rt.Refused):
+            self.control(5)
+        self.control("now")
+        for request in (1, "after-round", "stop"):
+            with self.assertRaises(self.rt.Refused):
+                self.control(request)
+        self.assertEqual(self.control(None, "take", now_only=True), "now")
+        self.assertEqual(self.control(None, "take", stop_only=True), "now")
+        self.assertEqual([call.args[6]["rounds"] for call in self.record.call_args_list], [2, "after-round", "now"])
+        self.trace.assert_any_call(rounds="now")
+        self.assertNotIn("Private task", str(self.record.mock_calls))
+
+    def test_immediate_stop_overrides_a_pending_round_stop(self):
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        self.control("after-round")
+        self.control("now")
+        with mock.patch.object(self.rt.turn, "unit_main_pid", return_value=202), self.assertRaises(self.rt.Refused):
+            self.control(None, "take", now_only=True)
+        self.assertEqual(self.control(None, "take", now_only=True), "now")
 
     def test_only_the_worker_can_take_latest_once_for_a_checked_job(self):
         self.control(5)
@@ -146,13 +174,22 @@ class OwnerControlTest(unittest.TestCase):
         job = dict(self.job, signed=rt.signed.sign_job(support.SIGN_KEY, self.job, None, 1))
         pathlib.Path(rt.KEPT_DIR, "abcdef.json").unlink()
         with mock.patch.object(rt.turn, "bridge_main_pid", return_value=101), mock.patch.object(rt, "in_bridge_turn", return_value=False):
-            with self.assertRaises(rt.Refused):
-                self.control(5, queued=job)
+            for control in (5, "now", "after-round"):
+                with self.assertRaises(rt.Refused):
+                    self.control(control, queued=job)
             with self.assertRaises(rt.Refused):
                 self.control("stop", queued=dict(job, max_rounds=5))
             self.assertEqual(self.control("stop", queued=job), "stop")
         with self.assertRaisesRegex(rt.Refused, "already ran"):
             rt.signed.check_job(support.SIGN_KEY, job, 123, rt.checked_jobs())
+
+    def test_both_timings_retire_the_queued_signature(self):
+        for jid, timing in (("abc001", "now"), ("abc002", "after-round")):
+            job = dict(self.job, id=jid)
+            job["signed"] = self.rt.signed.sign_job(support.SIGN_KEY, job, None, 1)
+            self.assertEqual(self.control(timing, id=jid, queued=job), timing)
+            with self.assertRaisesRegex(self.rt.Refused, "already ran"):
+                self.rt.signed.check_job(support.SIGN_KEY, job, 123, self.rt.checked_jobs())
 
     def test_only_worker_can_attest_a_checked_jobs_latest_review(self):
         def review(record, digest):
@@ -178,7 +215,7 @@ class OwnerControlTest(unittest.TestCase):
                 signed.sign_job(key, dict(self.job, max_rounds=n), None, 1)
         with self.assertRaises(self.rt.Refused):
             signed.sign_job(key, dict(self.job, review_only=True), None, 1)
-        for field in ("timeout_minutes", "hold_minutes"):
+        for field in ("timeout_minutes", "hold_minutes", "stop_after_round"):
             with self.assertRaises(self.rt.Refused):
                 signed.sign_job(key, dict(self.job, **{field: 10}), None, 1)
         # A valid stamp from an older signer cannot bypass the execution limit.

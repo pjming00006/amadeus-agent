@@ -355,7 +355,9 @@ def _worker_root(argv, data, run=None, trace_id=None):
         key = data["id"], data["trace_id"]
         if argv[0] == "control":
             rounds = JOB_CONTROLS[key] = data["rounds"]
-        elif data.get("stop_only") and JOB_CONTROLS.get(key) != "stop":
+        elif data.get("now_only"):
+            rounds = "now" if JOB_CONTROLS.get(key) == "now" else None
+        elif data.get("stop_only") and JOB_CONTROLS.get(key) not in ("stop", "now"):
             rounds = None
         else:
             rounds = JOB_CONTROLS.pop(key, None)

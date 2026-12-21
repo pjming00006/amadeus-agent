@@ -502,19 +502,24 @@ def cmd_control_job(stdin, now, *, take):
             if jid not in seen:
                 raise Refused("this job never ran")
             rounds = control.get("rounds") if control.get("pending") else None
-            if req.get("stop_only") and rounds != "stop":
+            if req.get("now_only") and rounds != "now":
                 rounds = None
-            if rounds is not None:
+            elif req.get("stop_only") and rounds not in ("stop", "now"):
+                rounds = None
+            if rounds is not None and not req.get("now_only"):
                 # Retain the allocation for a possible signed conflict continuation.
                 files.write_private(path, json.dumps(dict(control, pending=False)))
         else:
-            if control.get("rounds") == "stop":
+            previous = control.get("rounds")
+            if (previous == "now" or (previous == "stop" and rounds != "now")
+                    or (previous == "after-round" and rounds not in ("stop", "now"))):
                 raise Refused("the job is stopping")
-            if rounds != "stop":
+            stopping = rounds in ("stop", "now", "after-round")
+            if not stopping:
                 signed.check_rounds({"max_rounds": rounds})
                 if job.get("review_only") or job.get("sync"):
                     raise Refused("only development jobs can change rounds")
-            if rounds == "stop" and jid not in seen:
+            if stopping and jid not in seen:
                 # Retire the queued stamp so restoring the old queue file cannot restart it.
                 files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: now}), sort_keys=True))
                 if control:
@@ -599,8 +604,11 @@ def cmd_continue_job(stdin, now):
             raise Refused("root has no signed copy of the original job") from None
         _, control = job_control(jid)
         allocation = control.get("rounds") if control.get("trace_id") == source.get("trace_id") else None
-        if allocation == "stop":
+        if allocation in ("stop", "now"):
             raise Refused("the job was stopped")
+        if allocation == "after-round":
+            # A file hold can defer the current round's review, never grant another fix.
+            allocation = None if source.get("sync") or source.get("review_only") else 1
         signed.check_continuation(source, child, allocation=allocation)
         if job_id_of(child) in seen:
             raise Refused("this job already ran (a signature runs once)")

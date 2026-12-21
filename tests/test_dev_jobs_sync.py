@@ -32,7 +32,7 @@ from support import notice_sender
 from support import FakeGitHub
 
 support.stub_boto3()
-from devjobs import dev_job_gates, dev_job_leases, dev_job_worker, dev_jobs, pr_subscriptions, pr_sync  # noqa: E402
+from devjobs import dev_job_gates, dev_job_leases, dev_job_worker, dev_jobs, job_queue, pr_subscriptions, pr_sync  # noqa: E402
 from devjobs.dev_job_recovery import merge_conflicts  # noqa: E402
 from tracing import turn_record  # noqa: E402
 from test_dev_jobs_salvage import GitJobTest  # noqa: E402
@@ -113,11 +113,13 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.sh(self.clone, "commit", "--quiet", "-m", "Add review policy")
         self.sh(self.clone, "push", "--quiet", "origin", "main")
 
-    def defer_to_holder(self, *, running=False, mixed=False, cancel=False):
+    def defer_to_holder(self, *, running=False, mixed=False, cancel=False, stop_after_round=False):
         holder = {"id": "hold01", "status": "running" if running else "done", "verdict": "changes",
                   "repo": "r", "pr_number": 193, "lease": ["f.txt"]}
         dev_jobs.save_job(holder)
         extra = []
+        if stop_after_round:
+            extra.append(lambda _: self.assertIsNone(job_queue.request_control("abcdef", "after-round")[1]))
         if mixed:
             dev_jobs.save_job({"id": "active", "status": "running", "repo": "r", "lease": ["c0-0.txt"]})
             extra.append(self.commit("the second change"))
@@ -163,6 +165,10 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs()),
                          ([], {child["id"]: "after hold01 (#193 not merged)"}))
         return child
+
+    def test_after_round_preserves_the_file_hold_with_only_one_review_left(self):
+        child = self.defer_to_holder(stop_after_round=True)
+        self.assertEqual(child["max_rounds"], 1)
 
     def test_pr_hold_stops_job_and_continues_only_after_merge(self):
         child = self.defer_to_holder()
@@ -397,6 +403,18 @@ class SyncInJobTest(MainMoves, GitJobTest):
         ((_, body),) = self.gh.bodies()
         self.assertIn("## Follow-ups\n", body)
         self.assertTrue(body.endswith("- f.txt:1: A login change can race startup."))
+
+    def test_after_round_keeps_the_safety_check_without_starting_a_merge_review(self):
+        def stop(cwd):
+            self.assertIsNone(job_queue.request_control("abcdef", "after-round")[1])
+        self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],
+                      [stop, self.moves_main(), REVIEW_APPROVE]]
+        job = self.run_job()
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertEqual((job["status"], job["verdict"]), ("done", "needs attention"))
+        self.assertEqual(job["review_reports"][0]["verdict"], "approve")
+        self.assertIn(job["pr_url"], self.tg.texts()[-1])
+        self.assertNotIn("Merge, then /deploy.", self.tg.texts()[-1])
 
     def test_final_check_syncs_when_main_moves_during_the_last_review(self):
         self.install_review_policy()

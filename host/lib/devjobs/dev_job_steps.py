@@ -250,7 +250,9 @@ class JobSteps:
                 self.tell(f"review {rnd} approved", emoji="✅")
                 self.final_check()
                 break
-            if rnd >= review_rounds(job) and self.finish_steps(exhausted=True):
+            # Decide under the claim lock even with budget left. A stop during this review
+            # ends here, whereas a replacement count buys rounds after this one.
+            if self.finish_steps(after_review=True):
                 break
             # A review followed by more work needs its own turn. The last review travels with the result.
             self.report_pending_review()

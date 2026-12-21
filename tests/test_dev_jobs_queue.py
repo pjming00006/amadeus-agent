@@ -350,6 +350,54 @@ class QueueTraceTest(unittest.TestCase):
                   self.assertRaisesRegex(dev_jobs.JobError, "verify job controls")):
                 dev_jobs.apply_control(queued)
 
+    def test_stop_cli_reports_pending_timing_and_cancels_a_queued_job(self):
+        agent_dev = support.load_tool("agent-dev")
+        running = job("can007", "queued", "")
+        dev_jobs.claim(running)
+        for timing, text in (("after-round", "Stop requested after this round"), ("now", "Immediate stop requested")):
+            with (mock.patch.object(sys, "argv", ["agent-dev", "stop", "can007", timing]),
+                  mock.patch("builtins.print") as out):
+                agent_dev.main()
+            self.assertIn("request", out.call_args.args[0])
+            self.assertIn(text, dev_jobs.describe(dev_jobs.load_job("can007")))
+            self.assertEqual(dev_jobs.load_job("can007")["status"], "running")
+            event = support.agent_actions("dev_job.cancel")[-1]
+            self.assertEqual((event["trace_id"], event["meta"]),
+                             (running["trace_id"], {"job_id": "can007", "timing": timing}))
+        for jid, timing in (("can008", "after-round"), ("can009", "now")):
+            queued = job(jid, "queued", "")
+            dev_jobs.queue_job(queued)
+            with (mock.patch.object(sys, "argv", ["agent-dev", "stop", jid, timing]),
+                  mock.patch("builtins.print") as out):
+                agent_dev.main()
+            self.assertIn("cancelled", out.call_args.args[0])
+            self.assertFalse(dev_jobs.claim(queued))
+
+    def test_feed_cannot_stop_a_job(self):
+        agent_dev = support.load_tool("agent-dev")
+        running = job("can010", "queued", "")
+        dev_jobs.claim(running)
+        for timing in ("now", "after-round"):
+            with (mock.patch.object(agent_dev.turn_record, "read_only", return_value=True),
+                  mock.patch.object(agent_dev.turn_record, "current", return_value=agent_dev.subs.KIND),
+                  mock.patch.object(agent_dev.turn_record, "control_job") as control,
+                  mock.patch.object(sys, "argv", ["agent-dev", "stop", "can010", timing]),
+                  self.assertRaises(SystemExit)):
+                agent_dev.main()
+            control.assert_not_called()
+            event = support.agent_actions("dev_job.cancel")[-1]
+            self.assertEqual((event["trace_id"], event["reason"]), (running["trace_id"], "read_only"))
+
+    def test_invalid_stop_timing_never_reaches_root_or_the_trace(self):
+        agent_dev = support.load_tool("agent-dev")
+        with (mock.patch.object(agent_dev.turn_record, "control_job") as control,
+              mock.patch.object(sys, "argv", ["agent-dev", "stop", "can010", "private input"]),
+              mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit)):
+            agent_dev.main()
+        control.assert_not_called()
+        event = support.agent_actions("dev_job.cancel")[-1]
+        self.assertEqual((event["reason"], event["meta"]), ("invalid_timing", {"job_id": "can010"}))
+
     def test_cli_refuses_read_only_cancel_on_the_job_trace(self):
         queued = job("can002", "queued", "", trace_id="t_adc0000000000002")
         dev_jobs.save_job(queued)

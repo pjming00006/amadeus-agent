@@ -23,6 +23,7 @@ import pathlib
 import shutil
 import subprocess
 import unittest
+from os import killpg
 from unittest import mock
 
 import support
@@ -31,7 +32,7 @@ from support import ROOT
 support.stub_boto3()
 from devjobs import dev_job_diff, dev_job_pr  # noqa: E402
 from devjobs import dev_job_sync  # noqa: E402
-from devjobs import dev_jobs  # noqa: E402
+from devjobs import dev_jobs, job_queue  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, jsonl, provider_call  # noqa: E402
 from test_dev_jobs_salvage import LIMITED, TIMEOUT, GitJobTest, read_piece, review_pieces  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
@@ -223,6 +224,27 @@ class RepoCheckAfterSyncTest(JobTest):
         self.assertEqual((e["outcome"], e["reason"]), ("error", "job_timeout"))
         self.assert_merge_kept_off(job)
 
+    def test_immediate_stop_interrupts_live_validation_and_rolls_back_sync(self):
+        self.steps = self.synced(self.slow_check(lambda: None))
+        wait = dev_jobs.Runner.wait_killable
+
+        def interrupt(runner, proc, text=None, limit=None):
+            if limit and runner.phase[0] == "sync":
+                self.assertIsNone(job_queue.request_control("abcdef", "now")[1])
+                with mock.patch.object(dev_jobs.os, "killpg", wraps=killpg) as kill:
+                    try:
+                        return wait(runner, proc, text, limit)
+                    finally:
+                        kill.assert_called_once_with(proc.pid, dev_jobs.signal.SIGTERM)
+                        self.assertIsNotNone(proc.returncode)
+            return wait(runner, proc, text, limit)
+
+        with mock.patch.object(dev_jobs.Runner, "wait_killable", interrupt):
+            job = self.run_job()
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual([(e["outcome"], e["reason"]) for e in checks("sync")], [("error", "cancelled")])
+        self.assert_merge_kept_off(job)
+
     def test_a_repo_without_the_check_is_noted(self):
         self.sh(self.clone, "rm", "--quiet", "Makefile")
         self.sh(self.clone, "commit", "--quiet", "-m", "no Makefile")
@@ -251,6 +273,17 @@ class RepoCheckAfterDevTurnTest(JobTest):
 
     def dev(self, *more):
         return [edit_f("branch version\n", "the change"), *more, PR_BODY.format(what="x")]
+
+    def test_after_round_in_dev_finishes_checks_and_independent_review(self):
+        def stop(cwd):
+            self.assertIsNone(job_queue.request_control("abcdef", "after-round")[1])
+            (self.tmp / "jobs/abcdef.rounds").unlink()
+        self.steps = [self.dev(stop, set_check("bad")), [set_check("ok"), "Fixed."], REVIEW_CHANGES]
+        job = self.run_job(max_rounds=5)
+        self.assertEqual((job["status"], job["completed_rounds"]), ("done", 1))
+        self.assertEqual(self.roles(), ["dev", "dev", "review"])
+        self.assertEqual([e["outcome"] for e in checks("dev")], ["error", "ok"])
+        self.assertTrue(job["review_published"])
 
     def test_dev_turn_check_passes_then_review(self):
         self.steps = [self.dev(), REVIEW_APPROVE]
