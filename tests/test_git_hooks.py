@@ -497,12 +497,12 @@ class DevJobPushTest(unittest.TestCase):
                     self.assertRegex(m.group(0), r', (?:self\.)?branch, "[a-z]+"')
                     stages.add(re.search(r'"([a-z]+)"', m.group(0)).group(1))
         self.assertEqual(stages, {"initial", "fix", "continue", "sync", "salvage", "defer"})
-        self.assertEqual([name for name, _ in pushes], ["dev_jobs.py"])
+        self.assertEqual([name for name, _ in pushes], ["dev_job_steps.py"])
         for name, call in pushes:
             with self.subTest(file=name, call=call):
                 self.assertRegex(call, r'"origin", ref\)')
         self.assertIn('ref = f"{head}:refs/heads/{branch}" if head else branch',
-                      (ROOT / "host/lib/devjobs/dev_jobs.py").read_text())
+                      (ROOT / "host/lib/devjobs/dev_job_steps.py").read_text())
 
 
 if __name__ == "__main__":

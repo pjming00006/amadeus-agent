@@ -25,7 +25,7 @@ from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
 from devjobs.dev_job_sync import NeedsAttention
-from devjobs.job_queue import job_action
+from devjobs.job_queue import apply_control, job_action
 from tracing import tracing, turn_record
 
 # Where review_turn found the verdict -> the dev_job.verdict trace event's "source".
@@ -155,6 +155,8 @@ class ReviewSteps:
         if self.gh and self.pr_number:
             self.update(open_findings=[])
             self.verify_pr("publish")
+            # A step stop includes publication of the current verdict. Only "now" interrupts it.
+            apply_control(self.job, now_only=True)
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
             try:

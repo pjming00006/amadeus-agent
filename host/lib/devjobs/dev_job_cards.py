@@ -59,6 +59,12 @@ def local_tz_name():
     return host_config.owner_tz_name()
 
 
+def stopped_round(job):
+    if job.get("status") == "done" and job.get("stop_after_round") and job.get("verdict") in ("approve", "changes"):
+        return job.get("completed_rounds")
+    return None
+
+
 def job_state(job, now, position=None):
     """"running 26m · review 1/3", "queued (#1 in line) · waiting 1h22m", "ran 47m · review approved",
     "failed · ran 1h12m", "cancelled (never started)"..."""
@@ -83,6 +89,8 @@ def job_state(job, now, position=None):
         return f"{status} (never started)"
     if status == "done":
         state = f"ran {ran}" if ran else "done"
+        if rnd := stopped_round(job):
+            state += f" · stopped after round {rnd}"
         verdict = job.get("verdict")
         return f"{state} · {VERDICT_WORDS.get(verdict, verdict)}" if verdict else state
     if status in ("failed", "cancelled"):
@@ -141,6 +149,8 @@ def profile_label(job):
 def job_update(job, title, lines, head, detail):
     """Keep the first line of long reasons in the summary and the full reason in details."""
     summary = []
+    if rnd := stopped_round(job):
+        summary.append(f"Stopped after round {rnd} as requested.")
     for line in lines:
         if isinstance(line, tuple) and line[0] == "Reason" and isinstance(line[1], str):
             reason = line[1]
@@ -175,12 +185,16 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
             lines.append(f"  {waits}" if waits.startswith("Blocked: ") else f"  Waits: {waits}")
     if job.get("finishing") and job.get("status") == "running":
         lines.append("  Finishing")
-    elif job.get("status") in ("queued", "running") and not job.get("sync"):
-        if job.get("stopping"):
+    elif job.get("status") in ("queued", "running"):
+        if job.get("stopping") == "now":
+            lines.append("  Immediate stop requested")
+        elif job.get("stopping"):
             lines.append("  Stopping after this step")
+        elif job.get("stop_after_round"):
+            lines.append("  Stop requested after this round")
         elif job.get("requested_rounds"):
             lines.append(f"  Rounds requested: {job['requested_rounds']} at the next step")
-        elif job.get("max_rounds") or job.get("review_rounds"):
+        elif not job.get("sync") and (job.get("max_rounds") or job.get("review_rounds")):
             lines.append(f"  Rounds left: {remaining(job)}")
     if held:
         lines.append(f"  Lease: held by PR #{job['pr_number']}")

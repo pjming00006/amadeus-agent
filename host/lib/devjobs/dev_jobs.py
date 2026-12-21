@@ -51,10 +51,8 @@ Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
 """
 
 import json
-import os
 import pathlib
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -63,7 +61,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import cli_guard
-from chat import dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
+from chat import chat_turn, dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
@@ -72,8 +70,8 @@ from tracing import tracing
 from devjobs import dev_job_cards, dev_job_gates, dev_job_git
 from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
-from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, job_action, job_claim_lock, queue_job,  # noqa: F401
-                               request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
+from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, immediate_stop, job_action,  # noqa: F401
+                               queue_job, request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.notice_format import Detailed
 from ra_common.text import clip_units
@@ -174,9 +172,15 @@ def cancelled(job_id):
 def with_control_status(job):
     if job.get("status") in ("running", "queued"):
         if cancelled(job["id"]):
-            return dict(job, stopping=True)
+            try:
+                timing = json.loads((JOBS_DIR / f"{job['id']}.cancel").read_text())
+            except (ValueError, OSError):
+                timing = "stop"
+            return dict(job, stopping=timing if timing == "now" else "stop")
         try:
             requested = json.loads((JOBS_DIR / f"{job['id']}.rounds").read_text())
+            if requested == "after-round":
+                return dict(job, stop_after_round=True)
             if type(requested) is int and 1 <= requested <= dev_job_cards.MAX_DEV_ROUNDS:
                 return dict(job, requested_rounds=requested)
         except (ValueError, OSError):
@@ -359,16 +363,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
 
-    def push_branch(self, cwd, branch, stage, *, upstream=False, head=None):
-        options = ("-u",) if upstream else ()
-        ref = f"{head}:refs/heads/{branch}" if head else branch
-        try:
-            self._git(cwd, "push", "--quiet", *options, "origin", ref)
-        except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
-            job_action(self.job, "push", "error", "git_error", stage=stage)
-            raise
-        job_action(self.job, "push", "ok", stage=stage)
-
     def _list_jobs(self):  # for LeaseSteps (lib/devjobs/dev_job_leases.py)
         return list_jobs()
 
@@ -397,20 +391,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def fail(self, msg, reason=None):
         raise JobError(msg, reason=reason)
-
-    def check_cancel(self):
-        reviewing = (self.phase and self.phase[0] == "review"
-                     and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
-        apply_control(self.job, stop_only=bool(reviewing))
-
-    def finish_steps(self, *, exhausted=False):
-        """Serialize the last control check with closing the run or handing it to a deferred job."""
-        with job_claim_lock():
-            apply_control(self.job, locked=True)
-            if exhausted and dev_job_cards.remaining(self.job):
-                return False
-            self.update(finishing=True)
-            return True
 
     def attempt(self, session, text, workdir, rules, readonly, sandbox):
         """One provider_chat turn in workdir; returns (session_id, text). Killable on timeout.
@@ -441,22 +421,29 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def wait_killable(self, p, text=None, limit=None):
         """communicate() in short slices: keeps draining the pipes (a full pipe would hang the process)
-        while checking the job and step deadlines. Only deadlines kill a process group.
-        An owner stop takes effect between steps."""
+        while checking deadlines and immediate stops. A local hint speeds up the next root check."""
         pending_input = text
+        poll_at = time.monotonic() + 10
         while True:
             try:
-                return p.communicate(input=pending_input, timeout=2)
+                result = p.communicate(input=pending_input, timeout=2)
             except subprocess.TimeoutExpired:
                 pending_input = None
-            late = limit is not None and time.monotonic() > limit
-            if time.monotonic() > self.deadline or late:
-                os.killpg(p.pid, signal.SIGTERM)
-                try:
-                    p.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, signal.SIGKILL)
-                    p.communicate()
+            else:
+                if immediate_stop(self.job):
+                    chat_turn.kill_group(p, grace=10, wait=True)
+                    raise Cancelled()
+                return result
+            now = time.monotonic()
+            late = now > self.deadline or (limit is not None and now > limit)
+            if not (late or now >= poll_at or cancelled(self.job["id"])):
+                continue
+            stop = immediate_stop(self.job)
+            poll_at = now + 10
+            if stop or late:
+                chat_turn.kill_group(p, grace=10, wait=True)
+                if stop:
+                    raise Cancelled()
                 if time.monotonic() <= self.deadline:
                     return None
                 raise JobError(f"job took longer than {self.timeout_minutes} min", reason="timeout")
@@ -486,6 +473,9 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             raise JobError(str(e)) from None
         try:
             out_s, err_s = self.wait_killable(p, text)
+        except Cancelled:
+            state["reason"] = "cancelled"
+            raise
         except JobError:
             state["reason"] = "timeout"
             raise
@@ -580,28 +570,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
 
-    def refresh_pr_body(self, gh, pr_number, reply):
-        """PATCH the PR description with the PR body at the end of a dev fix reply. Never fails the job."""
-        if not (gh and pr_number):
-            return
-        body = extract_pr_body(reply)
-        if not body:
-            self.note("dev fix reply has no updated PR body; PR description left as it was")
-            return
-        if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
-            self.note("PR description updated")
-            return True
-
-    def patch_pr_body(self, gh, number, body, *, stage):
-        try:
-            gh.update_pr_body(number, body)
-        except Exception as e:  # noqa: BLE001
-            job_action(self.job, "update_pr_body", "error", "github_error", stage=stage, pr=number)
-            self.note(f"couldn't update the PR description: {str(e)[:300]}")
-            return False
-        job_action(self.job, "update_pr_body", "ok", stage=stage, pr=number)
-        return True
-
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
 
@@ -635,6 +603,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         remaining = None
         if not job.get("review_only") and not job.get("sync"):
             remaining = dev_job_cards.remaining(job)
+            if job.get("stop_after_round"):
+                remaining = 0 if self.phase and self.phase[0] == "review" else min(remaining, 1)
             if remaining == 0:
                 raise NeedsAttention("No rounds left to review after the file conflict.")
         child = new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), job.get("account"),
@@ -683,6 +653,11 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
                     runner.pending_merge_review = dict(sync, head=checkpoint["head"])
                 raise leases.PRHeld(legacy_holder)
             verdict, result = runner.run()
+        except JobError as e:
+            # Serialize a deadline or usage-limit salvage with the owner's last chance to cancel.
+            if e.reason in ("timeout", "limited"):
+                runner.finish_steps()
+            raise
         except leases.PRHeld as e:
             holder = e.holder
             runner.note(str(e))

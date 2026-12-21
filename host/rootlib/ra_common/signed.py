@@ -172,7 +172,7 @@ def check_rounds(job):
         n = job["max_rounds"]
         if type(n) is not int or not 1 <= n <= MAX_DEV_ROUNDS or (job.get("review_only") and n != 1):
             raise Refused("choose 1 to 5 rounds, or one for review only")
-    if {"review_rounds", "completed_rounds", "finishing", "timeout_minutes", "hold_minutes"} & job.keys():
+    if {"review_rounds", "completed_rounds", "stop_after_round", "finishing", "timeout_minutes", "hold_minutes"} & job.keys():
         raise Refused("only the runner records progress")
 
 

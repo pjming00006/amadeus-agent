@@ -10,11 +10,11 @@ review, ends the job "needs attention", never "ready to merge".
 from chat.notice_format import shorten
 from ra_common.text import one_line
 from devjobs import pr_subscriptions
-from devjobs.dev_job_cards import followups_line, review_rounds
+from devjobs.dev_job_cards import followups_line, remaining, review_rounds
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.dev_job_sync import NeedsAttention, files_line
-from devjobs.job_queue import finish_job, job_action
+from devjobs.job_queue import apply_control, finish_job, job_action, job_claim_lock
 from tracing import turn_record
 
 
@@ -23,6 +23,20 @@ FIX_CONTEXT_CHARS = 4000
 
 
 class JobSteps:
+    def check_cancel(self):
+        reviewing = (self.phase and self.phase[0] == "review"
+                     and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
+        apply_control(self.job, stop_only=bool(reviewing))
+
+    def finish_steps(self, *, after_review=False):
+        """Serialize the last control check with closing the run or handing it to a deferred job."""
+        with job_claim_lock():
+            apply_control(self.job, locked=True)
+            if after_review and not self.job.get("stop_after_round") and remaining(self.job):
+                return False
+            self.update(finishing=True)
+            return True
+
     def finish_needs_attention(self, error):
         job = self.job
         followups = self.publish_followups()
@@ -39,9 +53,45 @@ class JobSteps:
                   ("Link", job.get("pr_url") or job.get("compare_url")), followups_line(job), next_step,
                   detail=detail, emoji="⚠️", terminal=True)
 
+    def push_branch(self, cwd, branch, stage, *, upstream=False, head=None):
+        if not self.job.get("finishing"):
+            self.check_cancel()
+        options = ("-u",) if upstream else ()
+        ref = f"{head}:refs/heads/{branch}" if head else branch
+        try:
+            self._git(cwd, "push", "--quiet", *options, "origin", ref)
+        except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
+            job_action(self.job, "push", "error", "git_error", stage=stage)
+            raise
+        job_action(self.job, "push", "ok", stage=stage)
+        if not self.job.get("finishing"):
+            self.check_cancel()
+
     def record_pr(self, pr):
         self.pr_number = pr["number"]
         self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
+
+    def refresh_pr_body(self, gh, pr_number, reply):
+        """PATCH the PR description with the PR body at the end of a dev fix reply. Never fails the job."""
+        if not (gh and pr_number):
+            return
+        body = extract_pr_body(reply)
+        if not body:
+            self.note("dev fix reply has no updated PR body; PR description left as it was")
+            return
+        if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
+            self.note("PR description updated")
+            return True
+
+    def patch_pr_body(self, gh, number, body, *, stage):
+        try:
+            gh.update_pr_body(number, body)
+        except Exception as e:  # noqa: BLE001
+            job_action(self.job, "update_pr_body", "error", "github_error", stage=stage, pr=number)
+            self.note(f"couldn't update the PR description: {str(e)[:300]}")
+            return False
+        job_action(self.job, "update_pr_body", "ok", stage=stage, pr=number)
+        return True
 
     def pr_comment(self, number, body, *, stage):
         """A continue, salvage or sync note. A stale subscription review stops before commenting."""
@@ -52,6 +102,8 @@ class JobSteps:
         if head := self.job.get("expected_head"):
             self.verify_pr(stage)
             options["commit_id"] = head
+        if stage == "continue":
+            self.check_cancel()
         try:
             self.gh.comment(number, body, **options)
         except Exception as e:  # noqa: BLE001
@@ -250,7 +302,9 @@ class JobSteps:
                 self.tell(f"review {rnd} approved", emoji="✅")
                 self.final_check()
                 break
-            if rnd >= review_rounds(job) and self.finish_steps(exhausted=True):
+            # Decide under the claim lock even with budget left. A stop during this review
+            # ends here, whereas a replacement count buys rounds after this one.
+            if self.finish_steps(after_review=True):
                 break
             # A review followed by more work needs its own turn. The last review travels with the result.
             self.report_pending_review()

@@ -16,6 +16,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ support.stub_boto3()
 from devjobs import dev_job_pr, dev_jobs, job_failures, job_queue  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 
-TIMEOUT, LIMITED = "timeout", "limited"
+TIMEOUT, LIMITED, RUNNING = "timeout", "limited", "running"
 
 
 def review_pieces(checkout):
@@ -95,7 +96,7 @@ class GitJobTest(unittest.TestCase):
                               side_effect=lambda branch: self.sh(self.origin, "rev-parse", "--verify", branch, check=False))
         p.start()
         self.addCleanup(p.stop)
-        p = mock.patch.object(dev_jobs.os, "killpg", lambda pid, sig: None)
+        p = mock.patch.object(os, "killpg", lambda pid, sig: None)
         p.start()
         self.addCleanup(p.stop)
         # A job's end never scans other PRs for conflicts any more (lib/devjobs/pr_sync.py: GitHub webhook, bridge start).
@@ -149,8 +150,10 @@ class GitJobTest(unittest.TestCase):
                         action(pathlib.Path(self.env["RA_WORKDIR"]))
                     else:
                         reply = action
-                if reply == TIMEOUT:
-                    self.killed, test.runner.deadline = True, 0
+                if reply in (TIMEOUT, RUNNING):
+                    self.killed = True
+                    if reply == TIMEOUT:
+                        test.runner.deadline = 0
                     raise subprocess.TimeoutExpired("agent", timeout)
                 if reply == LIMITED:
                     return json.dumps({"session_id": "s", "text": "", "error": "usage limit reached",
@@ -196,6 +199,136 @@ class GitJobTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
 class ControlTest(GitJobTest):
+    def request(self, timing):
+        def step(cwd):
+            self.assertIsNone(job_queue.request_control("abcdef", timing)[1])
+        return step
+
+    def test_after_round_during_review_keeps_findings_without_another_fix(self):
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")],
+                      [self.request("after-round"), "Missing verdict."], REVIEW_CHANGES]
+        job = self.run_job(max_rounds=5, scope=["*.txt"])
+        self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [False, True, True])
+        self.assertEqual((job["status"], job["completed_rounds"]), ("done", 1))
+        self.assertTrue(job["review_published"])
+        self.assertEqual(dev_jobs.dev_job_gates.held_leases([job], {}), [job])
+        self.assertIn("stopped after round 1", dev_jobs.describe(job))
+        self.assertIn("Stopped after round 1 as requested.", self.tg.texts()[-1])
+        self.assertIn(job["pr_url"], self.tg.texts()[-1])
+        self.assertIn(job["open_findings"][0]["issue"], self.tg.texts()[-1])
+        self.assert_actions(job, "cancel", ("ok", "requested", {"timing": "after-round"}),
+                            ("ok", "applied", {"timing": "after-round"}))
+
+    def test_after_round_during_fix_publishes_and_reviews_that_fix(self):
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], REVIEW_CHANGES,
+                      [self.request("after-round"), self.commit("fix"), PR_BODY.format(what="fix")], REVIEW_CHANGES]
+        job = self.run_job(max_rounds=5)
+        self.assertEqual((job["status"], job["completed_rounds"], len(self.calls)), ("done", 2, 4))
+        self.assertEqual(self.origin_log(job["branch"])[0], "fix")
+        self.assertEqual(job["published_round"], 2)
+
+    def test_after_round_preserves_approval_and_the_merge_notice(self):
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [self.request("after-round"), REVIEW_APPROVE]]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"], len(self.calls)), ("done", "approve", 2))
+        self.assertIn("Stopped after round 1 as requested.", self.tg.texts()[-1])
+        self.assertIn("Merge, then /deploy.", self.tg.texts()[-1])
+
+    def test_now_interrupts_a_fix_and_keeps_only_committed_work(self):
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], REVIEW_CHANGES,
+                      [self.commit("local", dirty=1), self.request("after-round"), self.request("now"), RUNNING]]
+        with mock.patch.object(os, "killpg") as kill:
+            job = self.run_job(max_rounds=5)
+        self.assertEqual(kill.call_args_list, [mock.call(0, signal.SIGTERM), mock.call(0, signal.SIGKILL)])
+        self.assertEqual((job["status"], len(self.calls)), ("cancelled", 3))
+        self.assertEqual(self.origin_log(job["branch"])[0], "first")
+        self.assertEqual(self.sh(self.clone, "log", "-1", "--format=%s", job["branch"]), "local")
+        self.assertFalse((self.tmp / "worktrees/abcdef").exists())
+        self.assertFalse(dev_jobs.cancelled(job["id"]))
+        self.assertFalse(dev_jobs.active_ids())
+        self.assertIn(job["pr_url"], self.tg.texts()[-1])
+        self.assert_actions(job, "push", ("ok", None, {"stage": "initial"}))
+
+    def test_now_interrupts_review_without_publication_or_retry(self):
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [self.request("now"), RUNNING]]
+        with mock.patch.object(os, "killpg") as kill:
+            job = self.run_job()
+        self.assertEqual(kill.call_args_list, [mock.call(0, signal.SIGTERM), mock.call(0, signal.SIGKILL)])
+        self.assertEqual((job["status"], len(self.calls)), ("cancelled", 2))
+        self.assertFalse(self.gh.comments())
+        self.assertIn(job["pr_url"], self.tg.texts()[-1])
+
+    def test_now_during_review_verification_skips_the_comment(self):
+        verify = dev_jobs.Runner.verify_pr
+
+        def interrupt(runner, stage, pr=None):
+            if stage == "publish":
+                self.request("now")(runner.dev_dir)
+            return verify(runner, stage, pr)
+
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], REVIEW_CHANGES]
+        with mock.patch.object(dev_jobs.Runner, "verify_pr", interrupt):
+            job = self.run_job()
+        self.assertEqual((job["status"], len(self.calls)), ("cancelled", 2))
+        self.assertFalse(self.gh.comments())
+
+    def test_now_at_usage_limit_prevents_salvage_even_without_a_hint(self):
+        def remove_hint(cwd):
+            (self.tmp / "jobs/abcdef.cancel").unlink()
+        self.steps = [[self.commit("local"), self.request("now"), remove_hint, LIMITED]]
+        # The stop lands after the final live poll but before salvage.
+        with mock.patch.object(dev_jobs, "immediate_stop", return_value=False):
+            job = self.run_job()
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(self.origin_log(job["branch"]), [])
+        self.assert_actions(job, "push")
+
+    def test_now_during_push_leaves_the_remote_commit_and_skips_opening_a_pr(self):
+        git = dev_jobs.git
+
+        def push(cwd, *args, **kw):
+            if args[0] == "push":
+                self.request("now")(cwd)
+            return git(cwd, *args, **kw)
+
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")]]
+        with mock.patch.object(dev_jobs, "git", push):
+            job = self.run_job()
+        self.assertEqual((job["status"], len(self.calls)), ("cancelled", 1))
+        self.assertEqual(self.origin_log(job["branch"])[0], "first")
+        self.assertFalse(self.gh.created_prs)
+
+    def test_now_interrupts_dev_even_if_the_hint_disappears_and_term_is_ignored(self):
+        def interrupt(cwd):
+            self.request("now")(cwd)
+            (self.tmp / "jobs/abcdef.cancel").unlink()
+            proc = mock.Mock(returncode=None)
+            proc.communicate.side_effect = [subprocess.TimeoutExpired("agent", 2),
+                                            subprocess.TimeoutExpired("agent", 10), ("", "")]
+            with (mock.patch.object(dev_jobs, "time", mock.Mock(monotonic=mock.Mock(side_effect=[0, 11]))),
+                  mock.patch.object(os, "killpg") as kill, self.assertRaises(dev_jobs.Cancelled)):
+                self.runner.wait_killable(proc)
+            self.assertEqual(kill.call_args_list, [mock.call(proc.pid, signal.SIGTERM),
+                                                   mock.call(proc.pid, signal.SIGKILL)])
+        self.steps = [[self.commit("local"), interrupt, "done"]]
+        job = self.run_job()
+        self.assertEqual(job["status"], "cancelled")
+        self.assert_actions(job, "push")
+
+    def test_forged_stop_and_unverified_stop_never_signal_the_process(self):
+        def forged(cwd):
+            (self.tmp / "jobs/abcdef.cancel").write_text('"now"')
+            for reply in (({"rounds": None}, None, False), (None, "no", True), (None, "down", False)):
+                proc = mock.Mock()
+                proc.communicate.side_effect = [subprocess.TimeoutExpired("agent", 2), ("done", "")]
+                with (mock.patch.object(os, "killpg") as kill,
+                      mock.patch.object(support.turn_record, "control_job", return_value=reply)):
+                    self.assertEqual(self.runner.wait_killable(proc), ("done", ""))
+                kill.assert_not_called()
+        self.steps = [[self.commit("first"), forged, PR_BODY.format(what="first")], REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"]), ("done", "approve"))
+
     def test_replace_after_current_review_and_consume_only_roots_value(self):
         def change(cwd):
             message, error = job_queue.request_control("abcdef", 1)
@@ -238,9 +371,9 @@ class ControlTest(GitJobTest):
             self.assertEqual(live["status"], "running")
             self.assertIn("Stopping after", dev_jobs.describe(live))
             (self.tmp / "jobs/abcdef.cancel").unlink()
-            proc = mock.Mock()
+            proc = mock.Mock(returncode=None)
             proc.communicate.side_effect = [subprocess.TimeoutExpired("agent", 1), ("done", "")]
-            with mock.patch.object(dev_jobs.os, "killpg") as kill:
+            with mock.patch.object(os, "killpg") as kill:
                 self.assertEqual(self.runner.wait_killable(proc), ("done", ""))
                 kill.assert_not_called()
         self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [stop, REVIEW_CHANGES]]
@@ -407,6 +540,32 @@ class ContinueTest(GitJobTest):
                    "body": dev_jobs.pr_body(PR_BODY.format(what="earlier work"), old)}
         FakeGitHub.prs = {49: self.pr}
         FakeGitHub.comment_text = "**Reviewer agent, round 2/3: 🔁 Changes requested**\n\n1. [major] g.txt: wrong"
+
+    def test_now_during_branch_lookup_prevents_pr_creation_or_comment(self):
+        for jid, pr in (("new001", None), ("old001", self.pr)):
+            def lookup(branch, jid=jid, pr=pr):
+                self.assertIsNone(job_queue.request_control(jid, "now")[1])
+                return pr
+
+            with self.subTest(job=jid), mock.patch.object(FakeGitHub, "open_pr_for", side_effect=lookup) as find:
+                job = self.run_job(id=jid, continues={"branch": self.BRANCH})
+                find.assert_called_once_with(self.BRANCH)
+                self.assertEqual(job["status"], "cancelled")
+                self.assertFalse(self.gh.created_prs)
+                self.assertFalse(self.gh.comments())
+                self.assertFalse(self.calls)
+
+    def test_now_during_failed_creation_records_the_attempt_without_a_retry(self):
+        def create(*args):
+            self.assertIsNone(job_queue.request_control("abcdef", "now")[1])
+            raise RuntimeError("lost response")
+
+        with (mock.patch.object(FakeGitHub, "open_pr", side_effect=create),
+              mock.patch.object(FakeGitHub, "open_pr_for", return_value=None) as lookup):
+            job = self.run_job(continues={"branch": self.BRANCH})
+        lookup.assert_called_once_with(self.BRANCH)
+        self.assertEqual(job["status"], "cancelled")
+        self.assert_actions(job, "open_continued_pr", ("error", "github_error", {}))
 
     def test_one_round_fixes_matching_review_with_owner_guidance_then_reviews(self):
         self.steps = [REVIEW_CHANGES]

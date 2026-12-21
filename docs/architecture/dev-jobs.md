@@ -262,7 +262,8 @@ the agent. If there's a PR, it gets a comment (where it stopped, what was pushed
 the `agent-dev --continue` command) and, after a fix push, a description with a note on top that it
 predates those commits. A review turn that times out only gets the comment. The Telegram failure message
 adds `Salvaged:` and the link. Salvage errors go to the job log and never replace the job's own error.
-`/stopjob` lets the current step finish and skips salvage. Deadlines still stop the process group.
+`/stopjob` lets the current step finish. An immediate stop uses the same process group shutdown as
+a deadline. Both forms of cancellation skip salvage.
 
 **Continuing a PR.** `agent-dev start --continue PR_OR_BRANCH` queues a job with `continues` set. The
 worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
@@ -524,15 +525,19 @@ job. `--rounds` accepts 1 to 5. The default comes from `dev_review_rounds` (3, c
 Older stored defaults above 5 read as 5. Root checks the range at signing and execution.
 Review-only gets exactly one review. A completed review uses one round. Approval, exhaustion, failure or an owner stop ends the run.
 
-- `agent-dev rounds ID N` replaces the remaining count up to five rounds total. `agent-dev cancel ID` requests a stop.
+- `agent-dev rounds ID N` replaces the remaining count up to five rounds total. `agent-dev cancel ID`
+  stops after the current step. `agent-dev stop ID now` interrupts a live process and takes priority
+  over other controls. `agent-dev stop ID after-round` ends development with the current review result.
   `ra-turn control job` requires the owner's interactive bridge turn. The bridge itself can also
   request a stop for `/stopjob`. Root matches the job ID and trace to its signed copy and records the
   request in activity. Stopping a queued job retires its signature.
 - The queue lock serializes changes with claims and handoff to a deferred job. Root keeps pending
   controls through long dependency waits. Only the worker can consume them with `ra-turn take job`.
   It checks root between steps and keeps the checkout and lease. Local `.rounds` and `.cancel` files
-  only supply status text. During a review, including verdict and receipt retries, the worker checks
-  for stops and leaves a replacement pending until the review counts.
+  show pending requests. During a turn or check the worker polls root for immediate stops, sooner
+  when it sees `.cancel`. This poll leaves other controls pending. During review, verdict and receipt
+  retries finish before a new count applies. An after-round request ends the loop at that review,
+  even with budget left. Standalone Sync and review-only jobs keep their usual limits.
   Traces record job IDs, counts and outcomes without task or review text.
 
 #### Read-only turns

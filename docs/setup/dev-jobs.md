@@ -100,8 +100,15 @@ The result links to the PR and reports any remaining findings.
 - Check `/jobs` or `/job ID` for remaining rounds.
 - Ask in chat to replace the remaining count. `agent-dev rounds ID 2` gives that job two rounds
   from the next step, up to five total. A review in progress finishes before the new count applies.
-- Use `/stopjob ID` or ask the agent to run `agent-dev cancel ID`. A queued job stops immediately.
-  A running job finishes the current step. Its PR stays open.
+- Ask to stop now (`agent-dev stop ID now`) to interrupt a turn or check. This overrides a pending
+  stop. Published work and ordinary local commits stay. Cleanup discards uncommitted edits and
+  rolls back an unchecked Sync merge. A push already in progress may finish.
+- Ask to stop after this round (`agent-dev stop ID after-round`) to finish development or the
+  current fix, checks and independent review. If review is underway, it finishes with its verdict,
+  findings and PR link. No new fix round starts. This is the default for an unspecified stop
+  of a running development job.
+- `/stopjob ID` and `agent-dev cancel ID` still stop after the current step. All three options cancel
+  queued jobs immediately. Check `/job ID` for the pending request or final result.
 - To resume later, start a continuation with a new budget. Put guidance in `--task`.
   Review-only jobs always run one review and don't take `--rounds`.
 

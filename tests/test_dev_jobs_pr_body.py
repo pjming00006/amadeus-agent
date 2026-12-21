@@ -28,6 +28,9 @@ class FakeRunner:
     def note(self, msg):
         self.notes.append(msg)
 
+    def check_cancel(self):
+        pass
+
     def lease_check(self, stage):  # lib/devjobs/dev_job_leases.py (tests/test_dev_job_leases.py)
         return False
 

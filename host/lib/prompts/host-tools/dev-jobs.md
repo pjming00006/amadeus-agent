@@ -16,7 +16,7 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
 - Queue independent jobs without `--after`, even in the same repo or request. Add `--after JOB_ID` only
   when the job needs that PR merged first or the owner explicitly requests that order. File overlap
   alone is handled by leases. Review approval alone does not satisfy a merge dependency.
-  Use `agent-dev list` or `agent-dev show ID` for the reason a job waits, and `agent-dev cancel ID` to cancel.
+  Use `agent-dev list` or `agent-dev show ID` for the reason a job waits.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch. `--task` defaults to the earlier job's task. Automatic Subscription reviews supply no task
   to inherit. Include the owner's guidance in `--task`. A continuation fixes published blocking findings
@@ -72,6 +72,15 @@ values before reporting them. A change to one job leaves the defaults alone.
 
 Add `--rounds N` to a start or continuation for 1 to 5 rounds. Omit it for the configured default
 (capped at 5) or for review only. The job stops on approval, exhaustion, failure or an owner stop.
-Use `agent-dev show ID` to check rounds left. For a queued or running development job, use
-`agent-dev rounds ID N` to replace the remaining count, up to five rounds total. Use `agent-dev cancel ID` to stop.
-Both take effect between steps. A review in progress finishes before the new count applies.
+Only change one job at the owner's explicit request in chat. Check `agent-dev show ID` first.
+
+- Use `agent-dev stop ID now` when the owner asks for an immediate stop, even if a stop is pending.
+  This interrupts the current turn or check. Uncommitted edits are lost. A push in flight may finish.
+- Use `agent-dev stop ID after-round` when the owner asks to finish this round or leaves the timing
+  unclear for a running development job. It finishes the current dev or fix, checks and independent
+  review. A review already in progress is the last one. Report its result and any findings.
+- Use `agent-dev cancel ID` for a queued job or to stop after the current step.
+- Use `agent-dev rounds ID N` for 1 to 5 remaining rounds, up to five total. It takes effect between
+  steps. During review, `rounds ID 1` allows one more round after that review.
+
+Report a pending stop as requested. Check `agent-dev show ID` for the final status and PR link.

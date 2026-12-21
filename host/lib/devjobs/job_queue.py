@@ -130,7 +130,7 @@ def request_cancel(job_id, *, on_outcome=None):
     return reply
 
 
-def _cancel_job(job, *, authorized=False):
+def _cancel_job(job, *, authorized=False, timing="stop"):
     job_id = job["id"]
     if job.get("finishing") and job["status"] == "running":
         job_action(job, "cancel", "refused", "finishing")
@@ -146,16 +146,17 @@ def _cancel_job(job, *, authorized=False):
             return f"Could not stop job {job_id}. {problem}", outcome, reason
     queued = job["status"] == "queued"
     try:
-        # A worker finishing an earlier deploy's jobs can still be running the old claim code.
-        (_dj().JOBS_DIR / f"{job_id}.cancel").touch()
+        host_config.write_json(_dj().JOBS_DIR / f"{job_id}.cancel", timing, unique_temp=True)
         if queued:
             finish_job(job, "cancelled", "ok", "cancelled", locked=True)
     except OSError:
         job_action(job, "cancel", "error", "cancel_write_failed")
         raise
-    job_action(job, "cancel", "ok")
+    job_action(job, "cancel", "ok", **({"timing": timing} if timing != "stop" else {}))
     if queued:
         return f"🚫 Job {job_id} cancelled\nIt hadn't started.", "ok", "cancelled"
+    if timing == "now":
+        return f"Job {job_id} received a request to stop now.", "ok", "stop_requested"
     return f"🚫 Job {job_id} stopping\nIt stops after the current step.", "ok", "stop_requested"
 
 
@@ -163,7 +164,8 @@ def request_control(job_id, rounds):
     """CLI only. The bridge's /stopjob already authenticates the owner."""
     dj = _dj()
     job = {"id": job_id}
-    action = "cancel" if rounds == "stop" else "rounds"
+    stopping = rounds in ("stop", "now", "after-round")
+    action = "cancel" if stopping else "rounds"
     try:
         with job_claim_lock():
             job = dj.load_job(job_id)
@@ -176,35 +178,52 @@ def request_control(job_id, rounds):
             if problem:
                 job_action(job, action, "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
                 return None, problem
-            if rounds == "stop":
-                return _cancel_job(job, authorized=True)[0], None
+            if stopping and (rounds != "after-round" or job["status"] == "queued"):
+                return _cancel_job(job, authorized=True, timing=rounds)[0], None
             # The file is for status only. The worker always polls root.
-            host_config.write_json(dj.JOBS_DIR / f"{job_id}.rounds", rounds)
+            host_config.write_json(dj.JOBS_DIR / f"{job_id}.rounds", rounds, unique_temp=True)
     except (ValueError, OSError) as error:
         job_action(job, action, "refused" if isinstance(error, (ValueError, FileNotFoundError)) else "error",
                    "invalid_job" if isinstance(error, ValueError) else "job_io")
         raise
+    if rounds == "after-round":
+        job_action(job, action, "ok", "requested", timing=rounds)
+        return f"Job {job_id} received a request to stop after this round.", None
     job_action(job, action, "ok", "requested", rounds=rounds)
     return (f"Job {job_id} will have up to {rounds} round{'s' if rounds != 1 else ''} left at the next step"
             f" ({MAX_DEV_ROUNDS} total at most)."), None
 
 
-def apply_control(job, *, locked=False, stop_only=False):
+def immediate_stop(job):
+    """Peek while a process is live. Never signal on an unverified request or consume a step control."""
+    answer, problem, refused = turn_record.control_job(job, take=True, now_only=True, trace_id=job.get("trace_id"))
+    if problem:
+        job_action(job, "cancel", "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
+        return False
+    return answer.get("rounds") == "now"
+
+
+def apply_control(job, *, locked=False, stop_only=False, now_only=False):
     """Poll root at every boundary. Local status files never authorize or suppress a change."""
     dj = _dj()
     with nullcontext() if locked else job_claim_lock():
-        answer, problem, refused = turn_record.control_job(job, take=True, stop_only=stop_only,
+        answer, problem, refused = turn_record.control_job(job, take=True, stop_only=stop_only, now_only=now_only,
                                                             trace_id=job.get("trace_id"))
         if problem:
             job_action(job, "rounds", "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
             raise dj.JobError("Could not verify job controls.")
         rounds = answer["rounds"]
-        if rounds == "stop":
+        if rounds in ("stop", "now"):
             raise dj.Cancelled()
-        if stop_only:
+        if stop_only or now_only:
             return
         (dj.JOBS_DIR / f"{job['id']}.rounds").unlink(missing_ok=True)
         if rounds is None:
+            return
+        if rounds == "after-round":
+            job["stop_after_round"] = True
+            dj.save_job(job)
+            job_action(job, "cancel", "ok", "applied", timing=rounds)
             return
         if (type(rounds) is not int or not 1 <= rounds <= MAX_DEV_ROUNDS
                 or job.get("review_only") or job.get("sync")):
