@@ -72,8 +72,7 @@ Source and key are 1-40 of `a-z 0-9 _ . -`; the reason is one short line shown i
 Who writes them today:
 
 - The dev-job worker (`source devjob`, key = job id): one hold per running job (the `jobs/active/` markers),
-  refreshed every minute (ttl 15 min) and when a job starts or ends. A job that needs the owner's
-  decision has already ended and holds no `devjob` keep-awake hold.
+  refreshed every minute (ttl 15 min) and when a job starts or ends. Finished jobs release this hold.
 - The dev-job worker (`source dev-jobs`, key `pr-<number>-<repo>`): while a held PR lease's auto-release is
   pending and a queued job waits for it, until the release time + 5 min ([dev jobs](dev-jobs.md), "Auto-release").
 - The chat bridge (`source bridge`, key `turns`): while chat turns, tasks included, are queued or running;

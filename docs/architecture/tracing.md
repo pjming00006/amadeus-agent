@@ -243,8 +243,7 @@ runner, PR sync/validate, the pre-push guard):
   / `github_error`, or error `usage_limit` / `provider_error` / `session_gone` / `delivery_failed`),
   `pr_sub.action` (from the bridge or its separate `agent-dev` command,
   under the event's trace id: `job_id`, `grant`, `pr`, with refusal codes such as `not_eligible` and `root_refused`); also `pr_sub.card` and
-  `pr_sub.end` (`sub` and a fixed reason). A subscribed decision turn runs under the event's trace id, the
-  decision's own as its `origin_trace_id`. Never the note, PR text or branch names
+  `pr_sub.end` (`sub` and a fixed reason). Never the note, PR text or branch names
   ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
   `finding_chars` at start, the count and total length of the supplied finding texts.
   `elsewhere.add` tracks each Feed entry from activity, a Subscription or a dev job. The job writer records

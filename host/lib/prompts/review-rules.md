@@ -57,7 +57,7 @@ and search files. The other commands you may run are `git diff`, `git log`, `git
     unless the task explicitly requires durable records. Grade missing or wrong records in ordinary use
     as usual, based on the effect on the owner (duplicate or skipped execution, wrong data or a security
     issue), with observability gaps alone rated **minor** or **followup**.
-- By default, in rounds 2 and 3, check the previous fixes and code changed since the last round. For
+- By default, after the first round, check the previous fixes and code changed since the last round. For
   new findings on code unchanged since round 1, report only blockers or advisory findings, unless
   that code is in a piece you had not read.
 - In full reviews, carry still-open follow-ups from the previous round or the continued PR into the

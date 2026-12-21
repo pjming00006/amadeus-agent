@@ -14,13 +14,12 @@ current(): the recorded kind of the turn this process is part of (agent-dev, age
 /proc, never from the environment. None outside such a turn; "unknown" when the records can't be read (callers
 treat it as read-only: fail closed).
 
-sign(what, obj): `sudo ra-turn sign task|job|decision` -> root's signed request / job stamp / decision (agent-tasks,
-dev_jobs.queue_job, agent-dev decide); check_decision(req): `sudo ra-turn check decision` (the dev-job worker);
+sign(what, obj): root signs a task, job or subscription. control_job authorizes an owner request
+or lets the worker consume a pending round count.
 check_job(job): `sudo ra-turn check job` (the dev-job runner, before it runs a job); verify_job(job): `sudo ra-turn
 verify job` (the bridge's Retry tap: root's own copy of the failed job, when its record wasn't changed);
 These return (result, problem, refused): refused is True when root said no (exit 3), not when it couldn't be asked. trace_id:
 passed to root as RA_TRACE_ID (sudo keeps it), so root's action event joins the job's trace.
-attest_decision(req) writes the worker's review point or acceptance checkpoint and returns a problem or None.
 
 kill_strays(): the bridge, after every turn: kills the agent user's processes left in the bridge's service that are
 no longer under the bridge (a turn's child that detached itself, e.g. `setsid nohup ... &`), so nothing a turn
@@ -233,16 +232,9 @@ def check_job(job, run=None, trace_id=None, *, inspect_only=False):
     return (True, None, False) if problem is None else (None, problem, refused)
 
 
-def check_decision(req, run=None, trace_id=None):
-    """Root checks the owner's signed decision for a finished job (`sudo ra-turn check decision`, the runner only).
-    req: {"job", "digest", "decision"}. The verified response includes the submission time and any checked head."""
-    return _json_answer(*_root(["check", "decision"], req, run, trace_id))
-
-
-def attest_decision(req, trace_id=None):
-    """Keep the worker's review digest or its checked acceptance head in root-owned storage."""
-    _, problem, _ = _root(["attest", "decision"], req, trace_id=trace_id)
-    return problem
+def control_job(job, rounds=None, *, take=False, trace_id=None):
+    req = {"id": job["id"], "trace_id": job["trace_id"], "rounds": rounds}
+    return _json_answer(*_root(["take" if take else "control", "job"], req, trace_id=trace_id))
 
 
 def sign_continuation(job, trace_id=None):

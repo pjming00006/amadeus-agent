@@ -27,7 +27,7 @@ from support import notice_sender
 from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
-from devjobs import dev_job_pr, dev_jobs, job_failures  # noqa: E402
+from devjobs import dev_job_pr, dev_jobs, job_failures, job_queue  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 
 TIMEOUT, LIMITED = "timeout", "limited"
@@ -195,6 +195,54 @@ class GitJobTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
+class ControlTest(GitJobTest):
+    def test_replace_after_current_review_and_consume_only_roots_value(self):
+        def change(cwd):
+            message, error = job_queue.request_control("abcdef", 1)
+            self.assertIsNone(error)
+            self.assertIn("1 round", message)
+            self.assertIn("Rounds requested: 1", dev_jobs.describe(dev_jobs.load_job("abcdef")))
+            (self.tmp / "jobs/abcdef.rounds").write_text("5")
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [change, REVIEW_CHANGES],
+                      [self.commit("fix"), PR_BODY.format(what="fixed")], REVIEW_CHANGES]
+        with mock.patch.object(job_queue.turn_record, "control_job", return_value=({"rounds": 1}, None, False)) as root:
+            job = self.run_job(max_rounds=1)
+        self.assertEqual(root.call_count, 2)
+        self.assertTrue(root.call_args.kwargs["take"])
+        self.assertEqual((job["status"], job.get("completed_rounds")), ("done", 2))
+        self.assert_actions(job, "rounds", ("ok", "requested", {"rounds": 1}), ("ok", "applied", {"rounds": 1}))
+
+    def test_shorten_during_dev_keeps_the_next_review_and_the_same_scope(self):
+        def change(cwd):
+            self.assertIsNone(job_queue.request_control("abcdef", 1)[1])
+            self.assertEqual(dev_jobs.load_job("abcdef")["lease"], ["*.txt"])
+        self.steps = [[self.commit("first"), change, PR_BODY.format(what="first")], REVIEW_CHANGES]
+        with mock.patch.object(job_queue.turn_record, "control_job", return_value=({"rounds": 1}, None, False)):
+            job = self.run_job(max_rounds=5, scope=["*.txt"])
+        self.assertEqual((job["status"], job.get("round"), job["lease"]), ("done", 1, ["*.txt"]))
+        self.assertIn("done with findings", self.tg.texts()[-1])
+        self.assertIn(job["pr_url"], self.tg.texts()[-1])
+        self.assertIn(job["open_findings"][0]["issue"], self.tg.texts()[-1])
+
+    def test_owner_stop_finishes_review_and_keeps_lease(self):
+        def stop(cwd):
+            self.assertIn("stopping", dev_jobs.request_cancel("abcdef"))
+            live = dev_jobs.load_job("abcdef")
+            self.assertEqual(live["status"], "running")
+            self.assertIn("Stopping after", dev_jobs.describe(live))
+            proc = mock.Mock()
+            proc.communicate.side_effect = [subprocess.TimeoutExpired("agent", 1), ("done", "")]
+            with mock.patch.object(dev_jobs.os, "killpg") as kill:
+                self.assertEqual(self.runner.wait_killable(proc), ("done", ""))
+                kill.assert_not_called()
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [stop, REVIEW_CHANGES]]
+        job = self.run_job(max_rounds=5, scope=["*.txt"])
+        self.assertEqual((job["status"], job.get("completed_rounds")), ("cancelled", 1))
+        self.assertTrue(job["review_published"])
+        self.assertEqual(dev_jobs.dev_job_gates.held_leases([job], {}), [job])
+        self.assertIn(job["pr_url"], self.tg.texts()[-1])
+
+
 class LifecycleTraceTest(GitJobTest):
     def test_new_job_links_origin_start_push_pr_review_and_completion(self):
         self.steps = [[self.commit("private commit text"), PR_BODY.format(what="private PR text")], REVIEW_APPROVE]
@@ -351,6 +399,32 @@ class ContinueTest(GitJobTest):
                    "body": dev_jobs.pr_body(PR_BODY.format(what="earlier work"), old)}
         FakeGitHub.prs = {49: self.pr}
         FakeGitHub.comment_text = "**Reviewer agent, round 2/3: 🔁 Changes requested**\n\n1. [major] g.txt: wrong"
+
+    def test_one_round_fixes_matching_review_with_owner_guidance_then_reviews(self):
+        self.steps = [REVIEW_CHANGES]
+        first = self.run_job(continues={"pr": 49}, review_only=True)
+        self.assertTrue(first.get("open_findings"))
+        self.calls.clear()
+        self.steps = [[self.commit("fix"), PR_BODY.format(what="fix")], REVIEW_APPROVE]
+        job = self.run_job(id="second", continues={"pr": 49}, task="Also handle zero.", max_rounds=1)
+        self.assertEqual((job["status"], job.get("verdict"), job.get("round")), ("done", "approve", 1))
+        self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [False, True])
+        self.assertIn("Also handle zero.", self.calls[0][0])
+        self.assertIn(first["open_findings"][0]["issue"], self.calls[0][0])
+
+    def test_moved_head_starts_with_review(self):
+        self.steps = [REVIEW_CHANGES]
+        self.run_job(continues={"pr": 49}, max_rounds=1)
+        self.sh(self.clone, "fetch", "origin", self.BRANCH)
+        self.sh(self.clone, "switch", "-c", self.BRANCH, "FETCH_HEAD")
+        self.commit("external change")(self.clone)
+        self.sh(self.clone, "push", "origin", self.BRANCH)
+        self.sh(self.clone, "switch", "main")
+        self.calls.clear()
+        self.steps = [REVIEW_APPROVE]
+        job = self.run_job(id="second", continues={"pr": 49}, max_rounds=1)
+        self.assertEqual((job["status"], job.get("verdict")), ("done", "approve"))
+        self.assertTrue(self.calls[0][1]["RA_READONLY"])
 
     def test_continue_a_pr_reuses_it_and_starts_with_a_review(self):
         self.steps = [REVIEW_APPROVE]
@@ -687,6 +761,18 @@ class ContinueCliTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self.start(*extra)
         return str(cm.exception.code)
+
+    def test_start_and_continue_rounds_and_bounded_default(self):
+        for n in range(1, 6):
+            job, _ = self.start("--task", "Fix the count.", "--rounds", str(n))
+            self.assertEqual(job["max_rounds"], n)
+        job, _ = self.start("--continue", "49", "--rounds", "1", "--task", "Handle zero.")
+        self.assertEqual((job["max_rounds"], job["task"]), (1, "Handle zero."))
+        with mock.patch.object(dev_jobs.host_config, "operational_limit", return_value=9):
+            self.assertEqual(self.start("--continue", "49")[0]["max_rounds"], 5)
+        for bad in ("0", "-1", "6", "1.5"):
+            self.assertIn("1 to 5", self.fails("--continue", "49", "--rounds", bad))
+        self.assertIn("one review", self.fails("--continue", "49", "--review-only", "--rounds", "1"))
 
     def test_pr_number_takes_the_earlier_jobs_task_and_branch(self):
         job, out = self.start("--continue", "#49")

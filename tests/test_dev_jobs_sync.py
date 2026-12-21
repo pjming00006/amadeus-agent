@@ -181,11 +181,13 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs()),
                          ([], {child["id"]: "Blocked: hold01 (#193 closed without merging)"}))
 
-    def test_released_pr_lease_blocks_the_automatic_continuation(self):
+    def test_release_does_not_waive_the_automatic_merge_dependency(self):
         child = self.defer_to_holder()
         support.release_job("hold01", "lease", None)
         self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs()),
-                         ([], {child["id"]: "Blocked: hold01 (#193 lease released)"}))
+                         ([], {child["id"]: "after hold01 (#193 not merged)"}))
+        dev_job_gates.record_pr_states("r", {193: "merged"}, 1, None)
+        self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs())[0], [child])
 
     def test_deferred_push_still_waits_for_a_running_holder(self):
         self.defer_to_holder(mixed=True)
@@ -206,6 +208,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
         (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
         self.assertEqual((child["continues"], child["after"], child["id"]),
                          ({"branch": ended["branch"], "pr": 7}, ["hold01"], ended["continuation_id"]))
+        self.assertEqual(child["max_rounds"], 2)  # review one was spent before the fix hit the hold
         sign.assert_called_once()
         self.assertIn("Lease: held by PR #7", self.tg.texts()[-1])
         self.assertEqual(self.tg.sent[-1]["buttons"], [("Release", "joblease:lease:abcdef")])

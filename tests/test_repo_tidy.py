@@ -57,7 +57,7 @@ UPDATE_FIELDS = re.compile(
 WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "task_settings.py",
                            "tasks.py", "telegram_settings.py"}
 CARD_FIELDS = re.compile(r"inline_keyboard|callback_data|reply_markup|\bentities\b")
-# The bridge's own buttons (chat, joblease, jobdecision, gcard, todo) are handled on the neutral cards.Tap: never the
+# The bridge's own buttons (chat, joblease, gcard, todo) are handled on the neutral cards.Tap: never the
 # platform's own tap (tap.raw), its update or card fields, the Telegram adapters or Telegram calls through handler.py.
 WAKE_BOT_TAP_HANDLERS = {"bridge_taps.py"}
 TAP_RAW = re.compile(r"\.raw\b")

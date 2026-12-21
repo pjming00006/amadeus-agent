@@ -4,8 +4,8 @@ Every 5 s: reap finished job threads; pick the first queued job dev_jobs.startab
 leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), have root check it
 (job_queue.root_checked), claim it (status running, lease, running marker) and run it in its own thread (spawn).
 One start per pass, so the next pass sees its lease and, a minute later, its memory. At start, before any queued job,
-recover_jobs() fails interrupted running jobs. The scheduler takes signed decisions on finished jobs and
-expires their held leases before starting queued work. The keep-awake thread covers running jobs and queued
+recover_jobs() fails interrupted running jobs. The scheduler expires held leases before starting queued work.
+The keep-awake thread covers running jobs and queued
 jobs waiting for a scheduled lease release. A separate dependency check runs at most every 30 s
 while queued jobs wait for PRs. After a deploy the worker exits once no job runs,
 so systemd restarts it with the new code.
@@ -20,8 +20,6 @@ import time
 
 import awake_holds
 from chat.notice_format import notice
-from devjobs import dev_job_decision as decisions
-from devjobs import pr_subscriptions
 from devjobs.github_auth import GitHubRateLimited
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
@@ -160,7 +158,7 @@ class DependencyPoll:
 
 
 def auto_release(jobs):
-    """Release held leases nobody decided on within agent_settings.dev_jobs_auto_release_minutes (main() holds
+    """Release PR leases after agent_settings.dev_jobs_auto_release_minutes (main() holds
     job_claim_lock). -> [(job, minutes)] to announce once the lock is let go."""
     dj = _dj()
     minutes = dj.leases.auto_release_minutes()
@@ -186,12 +184,6 @@ def announce(released, tg, default_chat):
         AWAKE.set()  # drop the keep-awake hold now
 
 
-def send_decision(job, tg, default_chat, title, *lines):
-    msg = notice(title, ("Job", job["id"]), *lines)
-    if not pr_subscriptions.queue_decision_outcome(job, msg):
-        pr_subscriptions.send_dev_outcome(job, tg, default_chat, msg)
-
-
 def recover_jobs(jobs, tg, default_chat):
     """Fail interrupted jobs and convert authenticated legacy PR waits."""
     dj = _dj()
@@ -202,7 +194,7 @@ def recover_jobs(jobs, tg, default_chat):
         pr = dj.dev_job_gates.pr_key(target) if isinstance(target, dict) else None
         if pr and pr[0] == job["repo"] and isinstance(checkpoint, dict):
             holders = [other for other in jobs if dj.dev_job_gates.pr_key(other) == pr
-                       and dj.dev_job_gates.unresolved(other)]
+                       and dj.dev_job_gates.holds_files(other)]
             holder = next((other for other in holders if other["id"] == waiting.get("for")),
                           holders[-1] if holders else None)
             if holder and not legacy_checkpoint_problem(job):
@@ -243,26 +235,8 @@ def main():
     threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
     recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
-    threads, acceptance, restart = {}, None, False
+    threads, restart = {}, False
     dependencies = DependencyPoll()
-
-    def dispatch_accept(job, complete):
-        """Keep checking decision deadlines while the acceptance runs its final check."""
-        nonlocal acceptance
-
-        def run():
-            try:
-                if result := complete():
-                    source, (title, *lines) = result
-                    send_decision(source, tg, default_chat, title, *lines)
-            except OSError as error:
-                dj.job_action(job, "decision", "error", "acceptance_io_failed")
-                dj.log(f"job {job['id']} acceptance: {error!r}")
-            finally:
-                AWAKE.set()
-
-        acceptance = threading.Thread(target=run, name="accept-decision", daemon=True)
-        acceptance.start()
 
     AWAKE.set()
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
@@ -274,44 +248,22 @@ def main():
                 AWAKE.set()
                 # A deploy doesn't restart this worker mid-job; pick up new code once NO job runs.
                 restart = restart or dj.code_hash() != started_with
-        if acceptance and not acceptance.is_alive():
-            acceptance = None
-            restart = restart or dj.code_hash() != started_with
-        if restart and not threads and not acceptance:
+        if restart and not threads:
             dj.log("new code deployed; exiting so systemd restarts the worker")
             return 0
-        for path in dj.JOBS_DIR.glob("*.decision"):
-            if not dj.ID_RE.fullmatch(path.stem):
-                continue
-            try:
-                result = decisions.apply_submission(path.stem, can_accept=not (threads or acceptance or restart),
-                                                    dispatch_accept=dispatch_accept, tg=tg, default_chat=default_chat)
-            except OSError as error:
-                dj.job_action({"id": path.stem}, "decision", "error", "submission_io_failed")
-                dj.log(f"job {path.stem} decision submission: {error!r}")
-                continue
-            if result:
-                source, (title, *lines) = result
-                send_decision(source, tg, default_chat, title, *lines)
-                AWAKE.set()
         settled = time.monotonic() - last_start >= dj.leases.START_GAP
         mem_mb = dj.leases.mem_available_mb() if settled else None
         with dj.leases.LOCK, job_claim_lock():
             jobs = dj.list_jobs(rejected=rejected)
-            expired = list(decisions.expire(jobs))
             released = auto_release(jobs)
-            start, _ = dj.startable(jobs, mem_mb) if not (restart or acceptance) else ([], {})
+            # A result can be visible while its worker is still removing the checkout.
+            busy = any(j["id"] in threads and j["status"] != "running" for j in jobs)
+            start, _ = dj.startable(jobs, mem_mb) if not (restart or busy) else ([], {})
             job = start[0] if start else None
             refused = job and not dj.root_checked(job, tg, default_chat, True)
             claimed = job and not refused and dj.claim(job, locked=True)
         if not restart:
             dependencies.tick(jobs)
-        for source in expired:
-            if not decisions.newer_continuation(source, jobs):
-                send_decision(source, tg, default_chat, "⏳ Decision window ended",
-                              f"Files released after {decisions.DECISION_TIMEOUT // 3600} h. You can still decide.")
-        if expired:
-            AWAKE.set()
         announce(released, tg, default_chat)  # after the lock: a chat send mustn't hold up the queue
         if refused:
             continue

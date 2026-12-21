@@ -321,6 +321,27 @@ class QueueTraceTest(unittest.TestCase):
             events = [ev for ev in support.agent_actions(f"dev_job.{action}") if ev["trace_id"] == queued["trace_id"]]
             self.assertEqual([(ev["outcome"], ev["reason"], ev["meta"]) for ev in events], expected)
 
+    def test_round_request_never_edits_the_signed_queue_and_a_forged_hint_is_ignored(self):
+        queued = job("can005", "queued", "", trace_id="t_adc0000000000005", max_rounds=1)
+        dev_jobs.queue_job(queued)
+        agent_dev = support.load_tool("agent-dev")
+        with (mock.patch.object(agent_dev.turn_record, "control_job", return_value=(None, "no", True)),
+              mock.patch.object(sys, "argv", ["agent-dev", "rounds", "can005", "5"]),
+              self.assertRaisesRegex(SystemExit, "refused")):
+            agent_dev.main()
+        self.assertEqual(dev_jobs.load_job("can005"), queued)
+        path = dev_jobs.JOBS_DIR / "can005.rounds"
+        self.assertFalse(path.exists())
+        self.assertTrue(dev_jobs.root_checked(queued, None, None))
+        dev_jobs.claim(queued)
+        path.write_text("5")
+        with mock.patch.object(agent_dev.turn_record, "control_job", return_value=(None, "no", True)):
+            agent_dev.job_queue.apply_rounds(queued)
+        self.assertFalse(path.exists())
+        self.assertEqual(dev_jobs.load_job("can005")["review_rounds"], 1)
+        events = [ev for ev in support.agent_actions("dev_job.rounds") if ev["trace_id"] == queued["trace_id"]]
+        self.assertEqual([e["reason"] for e in events], ["root_refused", "invalid_control"])
+
     def test_cli_refuses_read_only_cancel_on_the_job_trace(self):
         queued = job("can002", "queued", "", trace_id="t_adc0000000000002")
         dev_jobs.save_job(queued)

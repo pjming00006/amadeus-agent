@@ -1,4 +1,4 @@
-"""Taps on the bridge's own buttons (chat, joblease, jobdecision, gcard, todo), from the webhook to every effect.
+"""Taps on the bridge's own buttons (chat, joblease, gcard, todo), from the webhook to every effect.
 
 tests/fixtures/bridge_taps.json holds one tap per case (owner taps that work, and refusals: someone else's tap, the
 wrong chat, a forged or out-of-date card, the host off, the queue down) with what the Lambda did for it at main
@@ -37,7 +37,7 @@ FIXTURE = support.ROOT / "tests/fixtures/bridge_taps.json"
 CASES = json.loads(FIXTURE.read_text())
 HOOK = {"X-Telegram-Bot-Api-Secret-Token": "s3cret"}
 BOT = "https://api.telegram.org/botT0KEN/"
-PREFIXES = ("chat", "joblease", "jobdecision", "gcard", "todo")
+PREFIXES = ("chat", "joblease", "gcard", "todo")
 h = None
 
 

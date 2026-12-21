@@ -33,8 +33,8 @@ Only fixed words, IDs and counts cross over. The PR title, body, findings, owner
 
 The host also maintains one [Open loops](open-loops.md) item by ID for each active Subscription. It starts
 with the repo and chat, even if the PR hasn't opened yet. On activation or backfill, the host checks the
-latest job for that PR and commit, including any pending decision. A newer queued event takes priority.
-The host updates the item with review rounds, finding counts and decisions. A clean sync means the branch
+latest job for that PR and commit. A newer queued event takes priority.
+The host updates the item with review rounds and finding counts. A clean sync means the branch
 merges cleanly. Only a review can report approval. A slow or silent event turn cannot undo a newer update.
 The host closes it when the Subscription ends, including cancellation, revocation and session loss.
 Board writes are best effort. If the board is full, the host logs and traces the refusal and tries again
@@ -80,16 +80,6 @@ includes repos followed by live Subscriptions. No periodic polling fallback is i
 - `job_queue` calls `pr_subscriptions.job_ended` for job results. Approval, findings or failure produces
   one event. A failed job's event replaces the investigation. Its reply or fallback notice carries **Retry**.
   The investigation waits on the spool during activation. If the FYI card fails, normal failure handling resumes.
-- When a job needs a decision the oldest Subscription resumes its conversation for the assessment. The owner
-  gets the usual card and choices in that chat. Other Subscriptions report where the decision is pending.
-  A skipped assessment leaves one card with the findings, reason and buttons. Only the owner chooses.
-  The Subscription that took the decision gets the outcome in the same chat, including retries and
-  the end of the four-hour hold. The bridge sends each `decision` event as a notice on its next poll,
-  without an agent turn. If the Subscription ends or its chat is unavailable, the notice goes through
-  the usual dev chat route. A partial send, lost acknowledgement or flood limit stops delivery there.
-  With `/devchat off`, if the job started in the same unavailable group,
-  the owner gets the notice privately. `pr_sub.decision` records the destination and delivery status.
-  For a job with a compare link and no PR, the decision card is the Subscription's last event.
 
 The [trace](tracing.md) runs from `pr_sub.received` and `pr_sub.matched` through the turn and any review
 request. Root writes [activity](activity-log.md) for events and granted reviews with the same trace ID.
@@ -100,7 +90,6 @@ These records contain metadata only.
 `pr_sub_turns` verifies root's copy again when taking an event. It resumes the recorded agent and account in
 the original conversation. The prompt includes the owner's note, repo, PR, event, head, author, compare link
 and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
-Subscribed decisions read that context before the decision request.
 
 After posting a review, `dev_job_review.py` saves the round, verdict and every graded finding in the job's
 `review_reports`. The PR Subscription Feed gets the latest full round and any later merge review,
@@ -114,14 +103,14 @@ runs without a warming notice. If the provider reports a missing session or the 
 the owner gets one notice and the Subscription ends. A usage limit or
 provider error skips this event with one notice. A nonterminal Subscription stays active. There is no
 provider fallback for these turns because the owner subscribed from a specific session.
-If GitHub is unavailable after matching, the bridge sends a notice or decision digest to the verified
-destination without offering a review. Before the first pin, the signed branch and verified job suffice for
-a failure notice with **Retry** or a decision digest with buttons. Both omit unverified PR details.
+If GitHub is unavailable after matching, the bridge sends a notice to the verified destination without
+offering a review. Before the first pin, the signed branch and verified job suffice for a failure
+notice with **Retry**. It omits unverified PR details.
 A binding mismatch or a refused pin still blocks the event turn.
 
 ## Read-only and the pr.review grant
 
-Both event and subscribed decision turns run as [read-only](dev-jobs.md#read-only-turns) `prsub` turns.
+Event turns run as [read-only](dev-jobs.md#read-only-turns) `prsub` turns.
 The bridge requires the provider's no-tools launch mode. If unavailable, the assessment fails closed. The
 provider gets no shell, MCP tools or grant credentials.
 
@@ -139,8 +128,7 @@ risk decisions, dependencies or lease options. Finishing an event clears unused 
 
 The signed job and deferred continuations carry the expected GitHub repository and SHA. The worker checks
 the PR and checkout before commenting, reviewing and publishing. Stale work fails without claiming approval
-or publishing a review of another head. A granted review leaves pending decisions, signed choices and
-the PR's file lease and release timer intact.
+or publishing a review of another head. A granted review leaves the PR's file lease and release timer intact.
 
 ## Who reads and writes what
 
@@ -160,4 +148,4 @@ lets the CLI run outside the sandbox.
 Owner decisions on 2026-12-19 leave three followups. Restarts, crashes and lost webhooks can lose or repeat
 events. A missing session gets no recovery beyond the notice. An event skipped for a usage limit or provider
 error is not retried. Comments and reviews do not trigger events. Subscriptions never start fixes or make
-decisions. Review-only jobs have no decision card.
+decisions.

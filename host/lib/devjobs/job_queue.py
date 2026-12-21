@@ -20,6 +20,7 @@ import fcntl
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
+from ra_common.signed import MAX_DEV_ROUNDS
 from chat import chat_elsewhere, dev_chat
 from chat.notice_format import notice
 import host_config
@@ -55,7 +56,7 @@ def ensure_job_trace(job):
         job["trace_id"] = tracing.new_trace_id()
 
 
-def finish_job(job, status, outcome, reason=None, **updates):
+def finish_job(job, status, outcome, reason=None, *, locked=False, **updates):
     from devjobs import dev_job_gates as gates
     from devjobs import pr_subscriptions
     ensure_job_trace(job)
@@ -63,22 +64,17 @@ def finish_job(job, status, outcome, reason=None, **updates):
     job.update(status=status, finished=dj.now_iso(), **updates)
     pr_subscriptions.capture_head(job)
     key = gates.pr_key(job)
-    changes_lease = key and (gates.unresolved(job) or gates.full_approval(job))
-    with job_claim_lock() if changes_lease else nullcontext():
-        state, previous = {}, None
+    changes_lease = key and gates.holds_files(job)
+    with job_claim_lock() if changes_lease and not locked else nullcontext():
+        state = {}
         if changes_lease:
             job["lease_decided_at"] = time.time_ns()
             state = gates.load()
-            previous = next((holder for holder in gates.held_leases(dj.list_jobs(), state)
-                             if gates.pr_key(holder) == key), None)
         dj.save_job(job)
         chat_elsewhere.trace_job_item(job)
         job_action(job, "state", outcome, reason, status=status)
-        if changes_lease and gates.unresolved(job) and gates.pr_status(state, key) not in ("closed", "merged"):
+        if changes_lease and gates.pr_status(state, key) not in ("closed", "merged"):
             job_action(job, "lease", "ok", "hold", pr=key[1], globs=len(dj.leases.lease_of(job)))
-        elif previous and gates.full_approval(job):
-            job_action(previous, "lease", "ok", "release", pr=key[1], trigger="approved",
-                       origin_trace_id=job["trace_id"])
     pr_subscriptions.job_ended(job)  # a subscribed PR's event (never raises)
 
 
@@ -136,6 +132,9 @@ def request_cancel(job_id, *, on_outcome=None):
 
 def _cancel_job(job):
     job_id = job["id"]
+    if job.get("finishing") and job["status"] == "running":
+        job_action(job, "cancel", "refused", "finishing")
+        return f"Job {job_id} is finishing. Check /jobs for the result.", "noop", "finishing"
     if job["status"] in ("done", "failed", "cancelled"):
         job_action(job, "cancel", "refused", "already_finished")
         return f"ℹ️ Job {job_id} already {job['status']}", "noop", "already_finished"
@@ -144,7 +143,7 @@ def _cancel_job(job):
         # A worker finishing an earlier deploy's jobs can still be running the old claim code.
         (_dj().JOBS_DIR / f"{job_id}.cancel").touch()
         if queued:
-            finish_job(job, "cancelled", "ok", "cancelled")
+            finish_job(job, "cancelled", "ok", "cancelled", locked=True)
     except OSError:
         job_action(job, "cancel", "error", "cancel_write_failed")
         raise
@@ -152,6 +151,58 @@ def _cancel_job(job):
     if queued:
         return f"🚫 Job {job_id} cancelled\nIt hadn't started.", "ok", "cancelled"
     return f"🚫 Job {job_id} stopping\nIt stops after the current step.", "ok", "stop_requested"
+
+
+def request_control(job_id, rounds):
+    """CLI only. The bridge's /stopjob already authenticates the owner."""
+    dj = _dj()
+    job = {"id": job_id}
+    action = "cancel" if rounds == "stop" else "rounds"
+    try:
+        with job_claim_lock():
+            job = dj.load_job(job_id)
+            if (job.get("id") != job_id or job.get("status") not in ("queued", "running")
+                    or job.get("finishing") or dj.cancelled(job_id)):
+                raise ValueError("the job has finished or is stopping")
+            if not job.get("trace_id"):
+                raise ValueError("missing job trace")
+            _, problem, refused = turn_record.control_job(job, rounds, trace_id=tracing.current_trace_id())
+            if problem:
+                job_action(job, action, "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
+                return None, problem
+            if rounds == "stop":
+                return _cancel_job(job)[0], None
+            # The file is a hint for the worker and status. Only root supplies the value applied.
+            host_config.write_json(dj.JOBS_DIR / f"{job_id}.rounds", rounds)
+    except (ValueError, OSError) as error:
+        job_action(job, action, "refused" if isinstance(error, (ValueError, FileNotFoundError)) else "error",
+                   "invalid_job" if isinstance(error, ValueError) else "job_io")
+        raise
+    job_action(job, action, "ok", "requested", rounds=rounds)
+    return f"Job {job_id} will have {rounds} round{'s' if rounds != 1 else ''} left at the next step.", None
+
+
+def apply_rounds(job, *, locked=False):
+    """The running worker is the sole writer. Consume the latest owner request once."""
+    dj = _dj()
+    path = dj.JOBS_DIR / f"{job['id']}.rounds"
+    if not path.exists() or job.get("review_only") or job.get("sync"):
+        return
+    with nullcontext() if locked else job_claim_lock():
+        if not path.exists():
+            return
+        answer, problem, refused = turn_record.control_job(job, take=True, trace_id=job.get("trace_id"))
+        if problem and not refused:
+            job_action(job, "rounds", "error", "root_unavailable")
+            raise dj.JobError("Could not verify the remaining rounds.")
+        path.unlink(missing_ok=True)
+        rounds = (answer or {}).get("rounds")
+        if problem or type(rounds) is not int or not 1 <= rounds <= MAX_DEV_ROUNDS:
+            job_action(job, "rounds", "refused", "invalid_control")
+            return
+        job["review_rounds"] = job.get("completed_rounds", 0) + rounds
+        dj.save_job(job)
+        job_action(job, "rounds", "ok", "applied", rounds=rounds)
 
 
 def claim(job, locked=False):
@@ -171,9 +222,10 @@ def claim(job, locked=False):
             held = gates.held_leases(dj.list_jobs(), gates.load())
             job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
             if not job.get("review_only"):
+                from devjobs.dev_job_cards import default_rounds
                 budget = job.get("max_rounds")
-                job["review_rounds"] = budget if budget in (1, 3) else host_config.operational_limit(
-                    "dev_review_rounds", dj.MAX_ROUNDS)
+                job["review_rounds"] = (budget if type(budget) is int and 1 <= budget <= MAX_DEV_ROUNDS
+                                        else default_rounds())
         ensure_job_trace(job)
         job.setdefault("lease", dj.leases.scope_of(job))
         dj.save_job(job)

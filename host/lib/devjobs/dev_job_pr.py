@@ -170,7 +170,6 @@ def format_review_reports(job):
         if review.get("unpublished"):
             label += " (not published to GitHub)"
         if legacy:
-            # The job verdict can be "needs_decision" even though the reviewer requested changes.
             label += f" (older digest, may be incomplete) · job verdict: {job.get('verdict') or 'unknown'}"
         else:
             label += f" · verdict: {review['verdict']}"

@@ -10,7 +10,7 @@ in a review turn only comments. Salvage failures are logged and never replace th
 Continuing (agent-dev start --continue PR_OR_BRANCH, job["continues"]): check out the existing agent/* branch
 and reuse its open PR, looking it up by number or head branch within the repo. If it has no open PR, a normal
 job creates one with a snapshot of the branch. Without GitHub credentials, it uses a compare link.
-The job starts at review round 1 and includes the PR's last comment if there is one. When the branch
+Matching findings can start a fix before review round 1. The review includes the PR's last comment if available. When the branch
 conflicts with the default branch, the sync turn (lib/devjobs/dev_job_sync.py) merges the base before review.
 
 Review only (agent-dev --continue PR --review-only, job["review_only"]): the PR must already be open (looked up,
@@ -197,7 +197,7 @@ def continued_comment(job, base, conflicts):
                     + f". The job doesn't merge `{base}`: the author does, before this PR can merge."]
         return "\n".join(out)
     out = [f"**Dev job {job['id']} continues this PR**", "",
-           "Review round 1 looks at the branch as it is now, then the usual fix and review rounds."]
+           "The job fixes open findings first if they match this commit, then reviews the whole change."]
     if conflicts:
         out += ["", f"⚠️ The branch conflicts with `{base}` in: " + ", ".join(f"`{f}`" for f in conflicts[:20])
                 + f". The job merges `{base}` into it first (a merge commit, no rebase), then reviews."]
@@ -205,7 +205,7 @@ def continued_comment(job, base, conflicts):
 
 
 def continued_review_prompt(job, branch, pr_number, summary, last_comment, rounds):
-    """The first review prompt of a continued job: no dev round ran, so it says where the work came from."""
+    """The first review of a continued job covers the full change, including any initial fix."""
     where = f"branch `{branch}`" + (f" (PR #{pr_number})" if pr_number else "")
     subject = "PR" if pr_number else "branch"
     parts = [f"Task the change is for:\n{job['task']}",
@@ -229,7 +229,7 @@ def continued_review_prompt(job, branch, pr_number, summary, last_comment, round
 class ContinueSteps:
     """Check out a continued job and find or open its PR before review."""
 
-    def checkout_continued(self, repo_dir, gh, base, dev_dir, cont, *, exact_branch=False):
+    def checkout_continued(self, repo_dir, gh, base, dev_dir, cont):
         """Check out an existing branch on origin. Return the branch and its open PR, if named."""
         pr = None
         branch = cont.get("branch")
@@ -245,7 +245,7 @@ class ContinueSteps:
                 self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
             if ((pr.get("head", {}).get("repo") or {}).get("full_name") or "").lower() != gh.repo.lower():
                 self.fail(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
-            if (exact_branch or self.job.get("continuation_of")) and branch != pr["head"]["ref"]:
+            if self.job.get("continuation_of") and branch != pr["head"]["ref"]:
                 self.fail(f"PR #{cont['pr']} has a different branch.", reason="pr_head_changed")
             branch = pr["head"]["ref"]
         try:

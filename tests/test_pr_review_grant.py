@@ -10,7 +10,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from devjobs import dev_job_decision, dev_job_gates, dev_job_git, dev_job_routing, dev_jobs, job_failures, pr_sync  # noqa: E402
+from devjobs import dev_job_gates, dev_job_git, dev_job_routing, dev_jobs, pr_sync  # noqa: E402
 from ra_common import Refused, signed, turn  # noqa: E402
 from test_dev_jobs_review_only import BRANCH, ReviewOnlyRepo  # noqa: E402
 from test_dev_jobs_sessions import REVIEW_APPROVE  # noqa: E402
@@ -69,34 +69,21 @@ class GrantSigningTest(unittest.TestCase):
             self.assertEqual(previous, owner)
         self.assertIsNone(dev_jobs.find_earlier_job([review], "r", {"pr": 49}))
 
-    def test_ready_review_preserves_the_waiting_card_signed_choice_and_hold(self):
+    def test_ready_review_preserves_the_development_hold(self):
         now = dev_jobs.now_iso()
         owner = {"id": "def123", "repo": "r", "github_repo": REPO, "branch": BRANCH, "pr_number": 49,
                  "review_commit": HEAD, "task": "Fix the loop", "trace_id": TRACE, "created": "2025-01-01T00:00:00Z",
                  "finished": now, "status": "done", "keep_hold": True, "lease": ["src/**"],
-                 "verdict": dev_job_decision.NEEDS_DECISION,
-                 "decision": {"kind": "early", "round": 2, "since": now, "state": "waiting",
-                              "findings": [], "history": []}}
+                 "verdict": "changes"}
         dev_jobs.save_job(owner)
-        self.assertIsNone(dev_job_decision.attest(owner))
-        with mock.patch.object(turn, "kind_of", return_value="chat"):
-            self.assertEqual(dev_job_decision.submit(owner["id"], "continue")[0], "ok")
-
         kept = self.sub["kept"]
         signed.observe_sub(kept, {"head": HEAD, "draft": True, "state": "open"})
         signed.observe_sub(kept, {"head": HEAD, "draft": False, "state": "open", "event": "ready"}, TRACE)
         self.request()
         (review,) = dev_jobs.queue_order(dev_jobs.list_jobs())
-        self.assertIsNone(job_failures.why_not(owner, 0, decide=True))
-        self.assertIsNone(dev_job_decision.choice_problem(owner, dev_jobs.list_jobs(), "continue"))
         dev_jobs.finish_job(review, "done", "ok", verdict="approve", pr_number=49)
         self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [owner])
         self.assertNotIn("lease_decided_at", review)
-        with mock.patch.object(turn, "kind_of", return_value=None):
-            source, _ = dev_job_decision.apply_submission(owner["id"])
-        self.assertEqual(source["decision"]["state"], "continued")
-        child = dev_jobs.load_job(source["decision"]["continuation_id"])
-        self.assertEqual((child["task"], child["scope"], child["keep_hold"]), ("Fix the loop", ["src/**"], True))
 
     def test_grant_neither_pauses_nor_resets_the_existing_release_timer(self):
         self.request()

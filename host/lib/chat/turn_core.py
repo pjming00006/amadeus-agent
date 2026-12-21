@@ -70,7 +70,7 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       the chat id, tg-send picks its notice adapter by it (docs/architecture/chat-channels.md)
     RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail", "prsub";
                       root records the kind before the prompt goes out (lib/tracing/turn_record.py)
-    RA_READONLY       1 for PR subscriptions, including decisions. These require provider_chat_no_tools.
+    RA_READONLY       1 for PR subscriptions. These require provider_chat_no_tools.
     RA_TASK_ID        a scheduled run's task id (task, followup, checkin): root records it with the turn, and signs
                       it with agent-tasks requests (the wake bot checks that task's grants, never this variable)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
@@ -396,7 +396,7 @@ def handle(channel, allowed, state, msg, turn=None):
     if msg.get(chat_decisions.KIND):
         return chat_decisions.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("jobfail"):
-        return job_failures.run(sys.modules[__name__], channel, agents, msg, state, turn.lock, allowed=allowed)
+        return job_failures.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get(pr_sub_turns.KIND):
         return pr_sub_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("mail"):
