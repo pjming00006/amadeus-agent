@@ -19,7 +19,7 @@ KEY = bytes(range(32))
 DEPLOY_KEY = b"owner-deploy-fixture"
 NOW = 1_700_000_000
 VARIANTS = {"deploy_now": "deploy", "routes_command_legacy": "routes_command"}
-HOST_ONLY = {"job_v1", "job_v2", "job_decision"}
+HOST_ONLY = {"job_v1", "job_v2"}
 
 
 class WireTest(unittest.TestCase):
@@ -101,18 +101,13 @@ class WireTest(unittest.TestCase):
         gpu = GOLDEN["gpu_request"]
         self.assertEqual(signed.sign_gpu(KEY, "start", None, NOW, via="bridge", nonce=gpu["nonce"]), gpu)
 
-    def test_original_job_stamps_and_decisions(self):
+    def test_original_job_stamps(self):
         for version in (1, 2):
             job = GOLDEN[f"job_v{version}"].copy()
             stamp = {"v": version, "iat": job.pop("iat"), "sig": job.pop("sig")}
             if version == 2:
                 self.assertEqual(signed.sign_job(KEY, job, None, NOW), stamp)
             self.assertEqual(signed.check_job(KEY, dict(job, signed=stamp), NOW, set()), job["id"])
-        decision = GOLDEN["job_decision"]
-        job, choice, nonce = (decision[k] for k in ("job", "choice", "nonce"))
-        self.assertEqual(signed.sign_decision(KEY, {"job": job, "choice": choice}, None, NOW, nonce=nonce), decision)
-        self.assertEqual(signed.check_decision(KEY, {"decision": decision, "job": job, "since": NOW}, NOW, set()),
-                         (job, choice, nonce))
 
 
 # Non-decision authentication and encryption. ra-app also has a legacy secret transfer protocol.

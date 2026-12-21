@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """agent-dev: hand a code change to a background dev job (lib/devjobs/dev_jobs.py).
 
-  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
-  agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
+  agent-dev start --repo NAME --task TEXT [--rounds N] [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
+  agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only | --rounds N] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
   agent-dev start ... --subscribe [--note TEXT] [--grant pr.review]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
-  agent-dev decide ID continue|accept|stop|more3|more1|release
+  agent-dev rounds ID N
 
 NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
-opens a PR, and a reviewer agent reviews it (up to 3 rounds). Progress and the
+opens a PR, and a reviewer agent reviews it (3 rounds by default). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
 
 --scope GLOB (repeatable) declares the files the job expects to change, relative to the repo root
-(`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). Jobs run up to two at a
-time: jobs in different repos always can, jobs in the same repo only when their scopes don't overlap.
+(`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). By default, up to two jobs
+run at once. Jobs in the same repo need disjoint scopes to run together.
 Without --scope, a continuation uses the PR's held lease if it has one. The fallback is the whole repo.
 An explicit scope adds to the held lease. Use --scope '**' for the whole repo. The runner
 widens a lease to files outside it that no other running job holds, and pauses the job when another one holds them; a wrong guess
@@ -24,7 +24,7 @@ costs waiting, never a conflict (lib/devjobs/dev_job_leases.py). agent-dev list 
 job waits.
 
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
-timed out: the job works on that branch and PR and starts with a review of the branch tip. --task
+timed out. The job fixes open findings first when they match the current head. Otherwise it reviews first. --task
 defaults to the task of the earlier job on that PR/branch (required when there's none).
 
 --review-only (with --continue only): review the PR once and stop. The job runs the repo check once, has the
@@ -36,9 +36,8 @@ PR doesn't inherit it.
 
 --after JOB_ID (repeatable) waits for each named job's PR to merge.
 
---keep-hold: if the job ends unresolved, its PR's lease is never auto-released (agent_settings
-dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approval or the owner's Release.
-A continuation keeps the earlier job's choice unless overridden. Unanswered decisions release their files after 4 h.
+--keep-hold keeps the PR's files until merge, close or Release. The default hold lasts 60 minutes
+(`dev_jobs_auto_release_minutes` in ra-settings). A continuation inherits the choice unless overridden.
 
 --subscribe: this conversation follows the PR the new job opens (lib/devjobs/pr_subscriptions.py, as `pr-sub
 subscribe --job <new id>`): its pushes, ready for review, merge or close, and the job's own result come back here.
@@ -47,9 +46,8 @@ The optional --note keeps the owner's words and defaults to the job title. With 
 or ready transition may request one review-only job per SHA. The bridge queues that job with a fixed brief and
 the verified head. The worker uses the default dev route at launch.
 
-decide answers a finished job that needs an owner's decision. Early choices are continue, accept or stop.
-Final choices are more3, more1 or release. The worker checks the root-signed choice before acting.
-Files are released after 4 h and the choice stays open. Run decide only when the owner asks in chat.
+--rounds N sets a budget of 1 to 5 rounds. Only on the owner's request in chat, use rounds ID N
+to replace the remaining count (up to five rounds total) or cancel ID to stop after the current step.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
@@ -71,7 +69,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 from devjobs import dev_jobs as dj  # noqa: E402
-from devjobs import dev_job_decision as decisions  # noqa: E402
+from devjobs import dev_job_cards, job_queue  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_job_routing  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
@@ -83,8 +81,8 @@ from tracing import tracing, turn_record  # noqa: E402
 from ra_common import signed  # noqa: E402
 
 
-NO_JOBFAIL = ("error: this turn investigates a failed job, explains a decision or reports a PR subscription event: "
-              "it can't start, cancel or decide jobs. Suggest it to the owner instead.")
+NO_JOBFAIL = ("error: this turn investigates a failed job, or reports a PR subscription event: "
+              "it can't start, cancel or reschedule jobs. Suggest it to the owner instead.")
 
 
 def refuse_start(reason, message):
@@ -101,7 +99,7 @@ def granted_review(a):
 
     if (not a.continue_ref.isascii() or not a.continue_ref.isdecimal() or len(a.continue_ref) > 9
             or any(value is not None for value in (a.task, a.title, a.scope, a.after, a.keep_hold, a.profile,
-                                                   a.effort, a.note, a.grant))):
+                                                   a.effort, a.note, a.grant, a.rounds))):
         action("refused", "review_options")
         refuse_start("review_options", "a subscription can only request a review by PR number with no other options")
     pr = int(a.continue_ref)
@@ -131,6 +129,8 @@ def cmd_start(a, review_grant=False):
             subs.owner_turn("agent-dev")  # before anything is queued
         except subs.Refused as e:
             refuse_start(e.reason, str(e))
+    if a.review_only and a.rounds is not None:
+        refuse_start("review_options", "--review-only always runs one review. Omit --rounds.")
     if a.review_only and not a.continue_ref:
         refuse_start("review_only_needs_continue",
                      "--review-only needs --continue PR_OR_BRANCH: it reviews an existing PR once")
@@ -181,6 +181,7 @@ def cmd_start(a, review_grant=False):
         scope = [leases.WHOLE_REPO]
     job = dj.new_job(a.repo, task, title, sel.agent, sel.account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont, scope=scope, after=after, keep_hold=bool(keep_hold),  # signed with the rest
+                     max_rounds=None if a.review_only else a.rounds or dev_job_cards.default_rounds(),
                      review_only=a.review_only, reasoning_effort=a.effort,  # never inherited from the earlier job
                      profile_id=pin, route_id=sel.candidate.id, route_mode=sel.mode,
                      route_remaining=[candidate.candidate.id for candidate in remaining])
@@ -224,13 +225,6 @@ def cmd_start(a, review_grant=False):
         print(f"Subscription {sub['id']}: this conversation follows the PR of job {job_id} once the owner's card "
               "(with Revoke) is out.")
 
-def cmd_decide(a):
-    outcome, _, message = decisions.submit(a.id, a.choice)
-    if outcome != "ok":
-        sys.exit(f"error: {message}")
-    print(f"Decision for job {a.id}: {a.choice}. The worker will apply it and report the result in chat.")
-
-
 def main():
     ap = argparse.ArgumentParser(prog="agent-dev", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -242,6 +236,7 @@ def main():
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
     s.add_argument("--review-only", action="store_true",
                    help="with --continue: review the PR once, post the findings and stop (no fixes, no pushes)")
+    s.add_argument("--rounds", metavar="N", help="development and review rounds")
     s.add_argument("--scope", action="append", metavar="GLOB",
                    help="files the job expects to change (repeatable; default: held lease or whole repo)")
     s.add_argument("--after", action="append", metavar="JOB_ID",
@@ -259,22 +254,26 @@ def main():
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")
-    d = sub.add_parser("decide", help="the owner's decision for a job that needs one")
+    d = sub.add_parser("rounds", help="replace the remaining rounds at the next step")
     d.add_argument("id")
-    d.add_argument("choice", choices=tuple(choice for group in decisions.CHOICES.values() for choice in group))
+    d.add_argument("rounds", metavar="N")
     a = ap.parse_args()
+    if getattr(a, "rounds", None) is not None:
+        if a.rounds not in ("1", "2", "3", "4", "5"):
+            dj.job_action({"id": getattr(a, "id", None)}, a.cmd, "refused", "invalid_rounds")
+            sys.exit("error: choose 1 to 5 rounds")
+        a.rounds = int(a.rounds)
     if getattr(a, "old_route", None) is not None:
         s.error("--agent and --account were removed. Use --profile NAME_OR_ID.")
     # A PR subscription's event turn may ask for one review-only job on its PR; root decides (pr.review grant).
     review_grant = (a.cmd == "start" and a.review_only and bool(a.continue_ref) and not a.subscribe
                     and turn_record.current() == subs.KIND)
-    if a.cmd in ("start", "cancel", "decide") and not review_grant and (
+    if a.cmd in ("start", "cancel", "rounds") and not review_grant and (
             turn_record.read_only() or os.environ.get("RA_TASK_KIND") in ("jobfail", subs.KIND)):
         if a.cmd == "cancel":
             dj.trace_cancel_refusal(a.id)
-        elif a.cmd == "decide":
-            dj.job_action({"id": a.id} if dj.ID_RE.fullmatch(a.id) else {}, "decide", "refused", "read_only",
-                          choice=a.choice)
+        elif a.cmd == "rounds":
+            dj.job_action({"id": a.id}, "rounds", "refused", "read_only")
         else:
             dj.job_action({}, "start", "refused", "read_only")
         if turn_record.current() == "unknown" and turn_record.sandboxed():
@@ -287,11 +286,12 @@ def main():
             print(dj.jobs_summary(dj.local_tz_name()))
         elif a.cmd == "show":
             print(dj.describe(dj.load_job(a.id), verbose=True, tz_name=dj.local_tz_name()))
-        elif a.cmd == "cancel":
-            print(dj.request_cancel(a.id))
-        elif a.cmd == "decide":
-            cmd_decide(a)
-    except (ValueError, FileNotFoundError) as e:
+        elif a.cmd in ("cancel", "rounds"):
+            message, problem = job_queue.request_control(a.id, "stop" if a.cmd == "cancel" else a.rounds)
+            if problem:
+                sys.exit(f"agent-dev: refused: {problem}")
+            print(message)
+    except (ValueError, OSError) as e:
         sys.exit(f"error: {e if isinstance(e, ValueError) else 'no such job'}")
 
 

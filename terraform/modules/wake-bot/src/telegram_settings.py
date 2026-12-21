@@ -61,7 +61,7 @@ def command(text, chat, user, date, update_id, headers):
         try:
             store = settings_runtime.store()
             if show_limits:
-                quotas = user_settings.limit_lines(store.snapshot())
+                quotas = user_settings.limit_lines(store.snapshot(), compact=True)
                 summary = notice("⚙️ Operational limits", ("Editable quotas", len(quotas)),
                                  "Edit a quota with /settings set SETTING VALUE.",
                                  "See details for current values, setting names and read-only ceilings.")
@@ -94,8 +94,13 @@ def command(text, chat, user, date, update_id, headers):
 
 def preview(key, proposal):
     spec = REGISTRY[key]
+    if proposal.get("reset"):
+        return notice("⚙️ Restore default?", ("Setting", key if spec.scope else spec.label),
+                      ("Scope", spec.scope), ("Current", proposal["current"]), ("Default", proposal["value"]),
+                      ("Takes effect", spec.effective), "Remove the saved value and follow future defaults.")
     return notice("⚙️ Apply setting change?", ("Setting", key if spec.scope else spec.label),
-                  ("Scope", spec.scope), ("Current", proposal["current"]), ("Proposed", proposal["value"]))
+                  ("Scope", spec.scope), ("Current", proposal["current"]), ("Proposed", proposal["value"]),
+                  ("Takes effect", spec.effective))
 
 
 def button_token(action, key, proposal, chat):
@@ -134,18 +139,22 @@ def propose(request):
             return finish("refused", "expired", "The settings request is out of date.")
         if not approval.owner_id():
             return finish("refused", "no_owner", "The owner is unavailable.")
-        fields = {"setting", "value", "id", "issued", "trace_id", "sig"}
+        reset = request.get("reset") is True
+        fields = {"setting", "reset" if reset else "value", "id", "issued", "trace_id", "sig"}
+        value = user_settings.RESET if reset else request.get("value")
+        if reset:
+            action = "propose_reset"
         if set(request) == fields | {"owner_order", "base_etag"}:
-            action = "direct"
+            action = "direct_reset" if reset else "direct"
             settings_runtime.store().apply_direct(
-                key, request["value"], request["owner_order"], request_id, issued, request["base_etag"], now)
+                key, value, request["owner_order"], request_id, issued, request["base_etag"], now)
             return finish("done")
         if set(request) != fields:
             return finish("refused", "invalid_request", "Invalid settings request.")
         chat = approval.owner_chat()
         if not chat:
             return finish("refused", "no_owner", "The owner's private chat is unavailable.")
-        proposal = settings_runtime.store().stage(key, request.get("value"), request_id, issued, now, trace_id)
+        proposal = settings_runtime.store().stage(key, value, request_id, issued, now, trace_id)
     except ValueError as exc:
         return finish("refused", "conflict" if isinstance(exc, user_settings.Conflict) else "invalid_request", str(exc))
     except STORE_ERRORS:
@@ -208,13 +217,17 @@ def handle_callback(tap):
                 or store.effective(key, state)[0] != proposal["current"]
                 or not valid_card(tap, key, proposal)):
             return finish("refused", "This settings card is no longer valid.", "invalid_card")
-        store.decide(state, etag, key, action == "apply", int(time.time()))
+        if proposal.get("reset"):
+            action += "_reset"
+        store.decide(state, etag, key, tap.action == "a", int(time.time()))
     except user_settings.CommitmentConflict as exc:
         return finish("refused", notice("❌ Settings not changed", ("Reason", str(exc))), "commitment_conflict")
     except user_settings.Conflict:
         return finish("refused", "Settings changed. Open /settings to check the current value.", "conflict")
     except (*STORE_ERRORS, ValueError):
         return finish("failed", UNAVAILABLE, "storage_unavailable")
+    if action == "apply_reset":
+        return finish("approved", notice("✅ Default restored", ("Setting", key), ("Default", proposal["value"])))
     if action == "apply":
         return finish("approved", changed(key, proposal["value"]))
     return finish("discarded", "🗑 Change discarded")

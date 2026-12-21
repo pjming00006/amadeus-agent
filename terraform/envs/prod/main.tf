@@ -48,6 +48,10 @@ module "wake_bot" {
   accounts              = lookup(var.agent_settings, "accounts", "")
   reserved_concurrency  = var.wake_bot_reserved_concurrency
 
+  dev_job_defaults = {
+    for key, value in var.agent_settings : key => value
+    if contains(["dev_jobs_parallel", "dev_jobs_auto_release_minutes"], key)
+  }
   hosted_budget_defaults = {
     for key, value in var.agent_settings : key => try(tonumber(value), 2)
     if startswith(key, "model_gateway_daily_usd_")

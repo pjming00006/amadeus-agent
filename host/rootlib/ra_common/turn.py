@@ -65,7 +65,7 @@ KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin", "prsub",
 # Positive evidence for settings only. Keep this out of kind_of(), including quiet=True:
 # other tools treat an ordinary chat as an unrecorded turn.
 OWNER_TEXT = "owner_text"
-SETTING_REQUEST = re.compile(r"([a-z_]{1,64})/([0-9]{1,3})/([0-9]{1,15})/([0-9]{1,20})")
+SETTING_REQUEST = re.compile(r"([a-z0-9_-]{1,64})/(!reset|=?[a-zA-Z0-9_.+-]{1,64})/([0-9]{1,15})/([0-9]{1,20})")
 RECORD_KINDS = (*KINDS, OWNER_TEXT)
 # Recorded only so root can tell them apart (ra-routes: no routing proposals from email or scheduled turns); they
 # restrict nothing else, so a match on one of the original kinds always wins over them (kind_of()).

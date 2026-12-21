@@ -7,8 +7,8 @@ counts afterwards, even if another PR uses the branch.
 
 observe() checks for PR changes on each pr_sync scan. Pushes during a job wait for the next event.
 job_progress() queues a published step without taking responsibility for the job's result.
-job_ended() records the result and assigns any decision to the oldest subscription following the PR.
-pr_sub_turns handles activation, delivery and decision turns in the subscribing conversation. See
+job_ended() records the result for each subscription following the PR.
+pr_sub_turns handles activation and delivery in the subscribing conversation. See
 docs/architecture/pr-subscriptions.md for the lifecycle, tracing and activity records.
 
 Accepted risks (owner decisions 2026-12-19): events lost or repeated on a restart, crash or webhook loss; nothing
@@ -27,7 +27,6 @@ import threading
 import time
 
 import host_config  # same directory
-from chat import dev_chat
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
 from devjobs.pr_sub_binding import (
     SHA, Refused, adopt, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
@@ -129,8 +128,7 @@ def end_local(st, sub, ended, trace_id):
     # Dropping an undelivered result must not suppress the job's ordinary failure report.
     pending = {ev.get("job") for ev in sub["events"] if ev.get("kind") == "job"}
     sub["jobs"] = [jid for jid in sub.get("jobs", []) if jid not in pending]
-    # The bridge still owes the owner any queued decision notices, now via the dev chat.
-    sub.update(status="ended", ended=ended, events=[e for e in sub["events"] if e.get("kind") == "decision"])
+    sub.update(status="ended", ended=ended, events=[])
     if (card := sub.get("card")) and card.get("open"):
         card.pop("close_failed", None)
         card["close_trace"] = trace_id
@@ -448,7 +446,7 @@ def changed(kept, facts, ended, trigger, scan_trace):
     -> [(record copy, event, activity step, reason)] for note() once the lock is released."""
     sid, notes = kept["id"], []
     if ended:
-        # Use the worker's normal matching and decision ownership even when this scan sees
+        # Use the worker's normal matching even when this scan sees
         # the terminal save first. No activity is written until the bridge takes the event.
         job = job_failures().load(kept["bind"]["job"])
         if terminal_without_pr(kept, job):
@@ -526,15 +524,12 @@ def changed(kept, facts, ended, trigger, scan_trace):
 # --- Events: dev jobs (the worker) ------------------------------------------------------------------------------
 
 def job_result(job):
-    """approved | findings | failed | decision for a job that just ended, or None (cancelled, waiting for a PR)."""
-    from devjobs.dev_job_decision import ACCEPTED, NEEDS_DECISION
+    """approved | findings | failed for a job that just ended, or None (cancelled, waiting for a PR)."""
     if job.get("status") == "failed":
         return "failed"
     if job.get("status") != "done" or str(job.get("verdict") or "").startswith("waiting for"):
         return None
-    if job.get("verdict") == NEEDS_DECISION:
-        return "decision"
-    return "approved" if job.get("verdict") in ("approve", ACCEPTED, "clean") else "findings"
+    return "approved" if job.get("verdict") in ("approve", "clean") else "findings"
 
 
 def covers(sub, job, *, progress=False):
@@ -606,9 +601,7 @@ def resolve_branch(job):
 
 
 def job_ended(job):
-    """job_queue.finish_job: a dev job reached its end. For each subscription following its PR: one event (for a
-    decision, the oldest subscription's event is the one its decision turn takes), with the job's pushes. Never
-    raises."""
+    """Record the result and pushes once for each subscription following this PR. Never raises."""
     try:
         result = job_result(job)
         no_pr = not job_pr(job) and job.get("status") in ("done", "cancelled", "failed")
@@ -620,10 +613,9 @@ def job_ended(job):
             return
         head = job["finished_head"] if "finished_head" in job else branch_head(job)
         with locked() as st:
-            covering = sorted((s for s in st["subs"].values() if covers(s, job)), key=lambda s: s.get("created", 0))
-            for i, sub in enumerate(covering):
+            for sub in (s for s in st["subs"].values() if covers(s, job)):
                 if result:
-                    add_job_event(sub, job, result, head, decision_turn=result == "decision" and i == 0)
+                    add_job_event(sub, job, result, head)
                 elif sub["bind"].get("job") == job["id"] and not bound_pr(sub) and not any(
                         e.get("last") for e in sub["events"]):
                     ev = new_event("ended", "job_end", job.get("trace_id"), sub,
@@ -700,46 +692,12 @@ def add_job_event(sub, job, result, head, decision_turn=False):
     old, pushes = record_job_head(sub, job, head)
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
-                   old=old, pushes=pushes, last=no_pr, decision_turn=decision_turn,
+                   old=old, pushes=pushes, last=no_pr,
                    **pr_sub_context.job_summary(job))
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)
     if sub["status"] == "active":
         pr_sub_context.board(sub, ev["trace_id"], ev)
-
-
-def queue_decision_outcome(job, text):
-    """Only the subscription that took the decision turn gets its notices, including retries and late choices."""
-    try:
-        with locked() as st:
-            outcome = {"kind": "decision", "decision": (job.get("decision") or {}).get("state"), "job": job["id"]}
-            target = next((s for s in st["subs"].values() if live(s) and job["id"] in s.get("decisions", [])), None)
-            trace_id = job.get("trace_id")
-            if target:
-                ev = new_event(trigger="job_decision", origin_trace_id=trace_id, sub=target, text=text, **outcome)
-                target["events"].append(ev)
-                trace_id = ev["trace_id"]
-            # Every conversation following this decision should stop showing it as pending.
-            for sub in st["subs"].values():
-                if sub["status"] == "active" and sub.get("loop_decision") == job["id"]:
-                    pr_sub_context.board(sub, trace_id, outcome)
-            return bool(target)
-    except Exception:  # noqa: BLE001  (a broken store must not suppress the ordinary notice)
-        trace("decision", "error", "queue_failed", job.get("trace_id"), job_id=job["id"])
-    return False
-
-
-def send_dev_outcome(job, notices, owner, text):
-    """The usual job destination, also used if the bridge can't deliver a subscribed notice."""
-    trace_id = job.get("trace_id")
-    try:
-        sent = notices and dev_chat.send(notices, job.get("chat_id") or owner, text, owner, job["id"],
-                                        trace_id=trace_id)
-        ok = bool(sent and sent.complete)
-    except Exception:  # noqa: BLE001  (keep the worker and bridge running)
-        ok = False
-    trace("decision", "ok" if ok else "error", None if ok else "delivery_failed", trace_id,
-          destination="dev_chat", job_id=job["id"])
 
 
 def reported(job_id):
@@ -750,19 +708,11 @@ def reported(job_id):
         return False
 
 
-def awaiting_delivery(job_id, decide):
-    """A pending subscription cannot yet take responsibility for a failure or decision."""
+def awaiting_delivery(job_id):
+    """A pending subscription cannot yet take responsibility for a failure."""
     try:
-        for sub in snapshot().values():
-            events = [ev for ev in sub["events"] if ev.get("job") == job_id]
-            if not decide and any(ev.get("result") == "failed" for ev in events):
-                return True
-            if decide and any(ev.get("decision_turn") for ev in events):
-                # The decision has its own spool. Don't let it overtake this subscriber's earlier steps.
-                if (sub["status"] == "new" or pending_end(sub["id"])
-                        or any(ev["kind"] in PROGRESS_EVENTS for ev in events)):
-                    return True
-        return False
+        return any(ev.get("job") == job_id and ev.get("result") == "failed"
+                   for sub in snapshot().values() for ev in sub["events"])
     except (OSError, ValueError):
         return False  # a broken subscription store must not stall the normal failure spool
 

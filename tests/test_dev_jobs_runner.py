@@ -1,12 +1,13 @@
 """Dev job Runner flow and cleanup (host/lib/devjobs/dev_jobs.py). No network, no GitHub, no real agent.
 
 - Runner.run(): PR opened + review posted with a GitHub identity, compare link without one, no commits
-  -> failure, at most MAX_ROUNDS reviews
+  -> failure, bounded review counts
 - run_job(): failed / cancelled status, the job's running marker + cancel marker removed
 - cleanup(): worktrees and the job's local branch go (real git, a local bare "origin"); the remote
   branch stays; a branch with unpushed commits is kept
 """
 
+import io
 import json
 import os
 import pathlib
@@ -32,6 +33,169 @@ class PatAuth(FakeAuth):
 def no_commits(fake_git):
     """fake_git, except `git rev-list base..HEAD` is empty: the dev agent committed nothing."""
     return lambda cwd, *a, check=True: "" if a[:1] == ("rev-list",) else fake_git(cwd, *a, check=check)
+
+
+class OwnerControlTest(unittest.TestCase):
+    def setUp(self):
+        path = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "root"
+        rt = self.rt = support.isolated_sub_root(self, path)
+        self.enterContext(mock.patch.object(rt.files, "is_root", return_value=True))
+        self.enterContext(mock.patch.object(rt.turn, "bridge_main_pid", return_value=202))
+        self.kind = self.enterContext(mock.patch.object(rt.turn, "kind_of", return_value=None))
+        self.enterContext(mock.patch.object(rt.turn, "detached", return_value=False))
+        self.enterContext(mock.patch.object(rt, "in_bridge_turn", return_value=True))
+        self.enterContext(mock.patch.object(rt.turn, "unit_main_pid", return_value=101))
+        self.trace = self.enterContext(mock.patch.object(rt.trace, "trace"))
+        self.record = self.enterContext(mock.patch.object(rt.activity, "record"))
+        self.job = {"id": "abcdef", "trace_id": "t_0000000000000001", "status": "queued",
+                    "task": "Private task", "max_rounds": 3, "continues": {"branch": "agent/example"}}
+        rt.keep_job(self.job, 1)
+
+    def control(self, rounds, cmd="control", **kw):
+        data = {"id": self.job["id"], "trace_id": self.job["trace_id"], "rounds": rounds, **kw}
+        with mock.patch("builtins.print") as out:
+            self.rt.run([cmd, "job"], io.BytesIO(json.dumps(data).encode()), now=123)
+        return json.loads(out.call_args.args[0])["rounds"]
+
+    def test_only_owner_chat_and_matching_signed_job_can_replace_or_stop(self):
+        for kind in ("jobfail", "pr_sub", "mail", "task", "quiet"):
+            self.kind.return_value = kind
+            for n in (1, "stop"):
+                with self.assertRaises(self.rt.Refused):
+                    self.control(n)
+        self.kind.return_value = None
+        for field in ("detached", "in_bridge_turn"):
+            with mock.patch.object(self.rt.turn if field == "detached" else self.rt, field,
+                                   return_value=field == "detached"), self.assertRaises(self.rt.Refused):
+                self.control(2)
+        for bad in (None, True, 0, 6, "3"):
+            with self.assertRaises(self.rt.Refused):
+                self.control(bad)
+        with self.assertRaises(self.rt.Refused):
+            self.control(1, trace_id="t_0000000000000002")
+        for key in ("sync", "review_only"):
+            self.rt.keep_job(dict(self.job, **{key: True}), 1)
+            with self.assertRaises(self.rt.Refused):
+                self.control(1)
+        self.record.assert_not_called()
+        self.assertEqual(self.control("stop"), "stop")
+        self.assertEqual(self.record.call_args.args[:5], ("job", "control", "started", "abcdef", "owner"))
+        self.trace.assert_any_call("turn.control_job")
+        self.assertNotIn("Private task", str(self.trace.mock_calls))
+
+    def test_only_the_worker_can_take_latest_once_for_a_checked_job(self):
+        self.control(5)
+        self.control(1)
+        with self.assertRaises(self.rt.Refused):
+            self.control(None, "take")
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        with mock.patch.object(self.rt.turn, "unit_main_pid", return_value=202), self.assertRaises(self.rt.Refused):
+            self.control(None, "take")
+        self.assertEqual(self.control(None, "take"), 1)
+        self.assertIsNone(self.control(None, "take"))
+        self.trace.assert_any_call("turn.take_job")
+
+    def test_root_controls_survive_missing_status_files_and_review_reasks(self):
+        from devjobs import job_queue
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        path = pathlib.Path(self.rt.SECRETS_DIR).parent / "jobs"
+        self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", path))
+        self.job.update(status="running", review_rounds=5)
+        dev_jobs.save_job(self.job)
+
+        def via_root(argv, data, **kwargs):
+            with mock.patch("builtins.print") as out:
+                self.rt.run(argv, io.BytesIO(json.dumps(data).encode()), now=123)
+            return out.call_args.args[0], None, False
+
+        self.enterContext(mock.patch.object(support.turn_record, "_root", via_root))
+        self.assertIsNone(job_queue.request_control("abcdef", 1)[1])
+        (path / "abcdef.rounds").unlink()
+        job_queue.apply_control(self.job, stop_only=True)
+        self.assertEqual(self.job["review_rounds"], 5)
+        job_queue.apply_control(self.job)
+        self.assertEqual(self.job["review_rounds"], 1)
+        self.job.update(completed_rounds=4)
+        self.assertIsNone(job_queue.request_control("abcdef", 5)[1])
+        job_queue.apply_control(self.job)
+        self.assertEqual(self.job["review_rounds"], 5)
+        self.assertEqual(dev_jobs.dev_job_cards.remaining(self.job), 1)
+        self.assertIsNone(job_queue.request_control("abcdef", "stop")[1])
+        (path / "abcdef.cancel").unlink()
+        with self.assertRaises(self.rt.Refused):
+            self.control(5)
+        with self.assertRaises(dev_jobs.Cancelled):
+            job_queue.apply_control(self.job, stop_only=True)
+
+    def test_control_survives_pruning_and_claim_after_a_long_dependency_wait(self):
+        rt = self.rt
+        self.job["signed"] = rt.signed.sign_job(support.SIGN_KEY, self.job, None, 1)
+        self.control(1)
+        for path in pathlib.Path(rt.KEPT_DIR).iterdir():
+            os.utime(path, (1, 1))
+        late = rt.KEPT_MAX_AGE + 100
+        rt.prune_kept_jobs(late)
+        with mock.patch.object(rt.turn, "proc_cgroup", return_value=rt.JOBS_CGROUP), mock.patch("builtins.print"):
+            rt.run(["check", "job"], io.BytesIO(json.dumps(self.job).encode()), now=late)
+        rt.prune_kept_jobs(late + 1)
+        self.assertEqual(self.control(None, "take"), 1)
+        self.assertIsNone(self.control(None, "take"))
+
+    def test_bridge_can_stop_a_durable_queued_job_after_retry_copy_expires(self):
+        rt = self.rt
+        job = dict(self.job, signed=rt.signed.sign_job(support.SIGN_KEY, self.job, None, 1))
+        pathlib.Path(rt.KEPT_DIR, "abcdef.json").unlink()
+        with mock.patch.object(rt.turn, "bridge_main_pid", return_value=101), mock.patch.object(rt, "in_bridge_turn", return_value=False):
+            with self.assertRaises(rt.Refused):
+                self.control(5, queued=job)
+            with self.assertRaises(rt.Refused):
+                self.control("stop", queued=dict(job, max_rounds=5))
+            self.assertEqual(self.control("stop", queued=job), "stop")
+        with self.assertRaisesRegex(rt.Refused, "already ran"):
+            rt.signed.check_job(support.SIGN_KEY, job, 123, rt.checked_jobs())
+
+    def test_only_worker_can_attest_a_checked_jobs_latest_review(self):
+        def review(record, digest):
+            req = {"id": "abcdef", "pr_key": "a" * 64, "digest": digest, "record": record}
+            self.rt.run(["review", "job"], io.BytesIO(json.dumps(req).encode()))
+        with self.assertRaises(self.rt.Refused):
+            review(True, "1" * 64)
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        with mock.patch.object(self.rt.turn, "unit_main_pid", return_value=202), self.assertRaises(self.rt.Refused):
+            review(True, "1" * 64)
+        review(True, "1" * 64)
+        review(False, "1" * 64)
+        review(True, "2" * 64)
+        with self.assertRaises(self.rt.Refused):
+            review(False, "1" * 64)
+        self.trace.assert_any_call("turn.review_job")
+        self.assertNotIn("1" * 64, str(self.trace.mock_calls))
+
+    def test_signed_limits_at_admission_execution_and_deferral(self):
+        signed, key = self.rt.signed, support.SIGN_KEY
+        for n in (False, 0, 6, "1", None):
+            with self.assertRaises(self.rt.Refused):
+                signed.sign_job(key, dict(self.job, max_rounds=n), None, 1)
+        with self.assertRaises(self.rt.Refused):
+            signed.sign_job(key, dict(self.job, review_only=True), None, 1)
+        for field in ("timeout_minutes", "hold_minutes"):
+            with self.assertRaises(self.rt.Refused):
+                signed.sign_job(key, dict(self.job, **{field: 10}), None, 1)
+        # A valid stamp from an older signer cannot bypass the execution limit.
+        invalid = dict(self.job, max_rounds=6)
+        with mock.patch.object(signed, "check_rounds"):
+            old = signed.sign_job(key, invalid, None, 1)
+        with self.assertRaises(self.rt.Refused):
+            signed.check_job(key, dict(invalid, signed=old), 2, {})
+        stamp = signed.sign_job(key, self.job, None, 1)
+        with self.assertRaises(self.rt.Refused):
+            signed.check_job(key, dict(self.job, signed=stamp, max_rounds=4), 2, {})
+        child = dict(self.job, id="next01", after=["hold01"], continuation_of="abcdef", max_rounds=2)
+        signed.check_continuation(self.job, child)
+        with self.assertRaises(self.rt.Refused):
+            signed.check_continuation(self.job, dict(child, max_rounds=4))
+        with self.assertRaises(self.rt.Refused):
+            signed.check_continuation(self.job, child, allocation=1)
 
 
 class RunnerFlowTest(JobHarness):
@@ -66,18 +230,24 @@ class RunnerFlowTest(JobHarness):
             self.run_job()
         self.assertEqual(len(self.calls), 1)
 
-    def test_stops_after_round_two_for_an_early_decision(self):
-        self.replies = [("dev-1", PR_BODY.format(what="a")), ("rev-1", REVIEW_CHANGES),
-                        ("dev-2", PR_BODY.format(what="b")), ("rev-1", REVIEW_CHANGES)]
-        job, verdict = self.run_job()
-        self.assertEqual(verdict, "needs_decision")
-        (report,) = job["review_reports"]
-        self.assertTrue(report["unpublished"])
-        self.assertEqual(report["round"], 2)
-        self.assertIn("Suggested fix: use range(n)", report["findings"][0])
-        self.assertEqual(len(self.calls), 4)
-        self.assertEqual(job["round"], 2)
-        self.assertEqual(job["dev_sessions"], ["dev-1", "dev-2"])
+    def test_uninterrupted_runs_end_with_findings_at_the_requested_limit(self):
+        for n in (1, 3, 5):
+            with self.subTest(rounds=n):
+                self.calls.clear()
+                self.heads = iter(str(i) for i in range(30))
+                self.replies = [(f"dev-{i}", PR_BODY.format(what="change")) if i % 2 == 0 else ("rev", REVIEW_CHANGES)
+                                for i in range(2 * n)]
+                job = dict(id="abcdef", agent="claude", repo="r", task="Fix it.", status="queued",
+                           max_rounds=n, created=dev_jobs.now_iso())
+                with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)):
+                    dev_jobs.run_job(job, None, None)
+                self.assertEqual((job["status"], job.get("verdict"), job["round"]), ("done", "changes", n))
+                self.assertEqual(len(self.calls), 2 * n)
+                self.assertNotIn("decision", job)
+                (report,) = job["review_reports"]
+                self.assertTrue(report["unpublished"])
+                self.assertEqual(report["round"], n)
+                self.assertIn("Suggested fix: use range(n)", report["findings"][0])
 
 
 

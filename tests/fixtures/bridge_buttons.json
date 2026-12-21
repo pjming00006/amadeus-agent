@@ -407,54 +407,6 @@
   "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0000000000000001"], {}]],
   "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0000000000000001"], {}]]
  },
- "decide_job/owner/trace/tok1": {
-  "dispatch": [["mark"], ["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
-  "direct": [["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
- },
- "decide_job/owner/trace/no-token": {
-  "dispatch": [["mark"], ["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
-  "direct": [["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
- },
- "decide_job/owner/no-trace/tok1": {
-  "dispatch": [["mark"], ["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0000000000000001", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0000000000000001", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0000000000000001", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
-  "direct": [["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0000000000000001", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0000000000000001", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "token": "tok1", "trace_id": "t_0000000000000001", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
- },
- "decide_job/owner/no-trace/no-token": {
-  "dispatch": [["mark"], ["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0000000000000001", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0000000000000001", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0000000000000001", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
-  "direct": [["thread", "<decide>", [], true], ["control", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0000000000000001", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0000000000000001", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"card_text": "card", "chat_id": 42, "command": "decide_job", "message_id": 5, "trace_id": "t_0000000000000001", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
- },
- "decide_job/other/trace/tok1": {
-  "dispatch": [["mark"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/other/trace/no-token": {
-  "dispatch": [["mark"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/other/no-trace/tok1": {
-  "dispatch": [["mark"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]]
- },
- "decide_job/other/no-trace/no-token": {
-  "dispatch": [["mark"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]]
- },
- "decide_job/stranger/trace/tok1": {
-  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/stranger/trace/no-token": {
-  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/stranger/no-trace/tok1": {
-  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]]
- },
- "decide_job/stranger/no-trace/no-token": {
-  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0000000000000001"], {}]]
- },
  "release_job/owner/trace/tok1": {
   "dispatch": [["mark"], ["delete", "r1"], ["answer", 42, "release", "<request_release>", [{"card_text": "card", "chat_id": 42, "command": "release_job", "message_id": 5, "release_kind": "lease", "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["dev_job_gates.request_release", {"card_text": "card", "chat_id": 42, "command": "release_job", "message_id": 5, "release_kind": "lease", "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["answer_text", "release", "released"]],
   "direct": [["delete", "r1"], ["answer", 42, "release", "<request_release>", [{"card_text": "card", "chat_id": 42, "command": "release_job", "message_id": 5, "release_kind": "lease", "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["dev_job_gates.request_release", {"card_text": "card", "chat_id": 42, "command": "release_job", "message_id": 5, "release_kind": "lease", "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["answer_text", "release", "released"]]
@@ -886,30 +838,6 @@
  "retry_job/stranger/trace/tok1/file": {
   "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
   "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/owner/trace/tok1/task": {
-  "dispatch": [["activity"], ["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
-  "direct": [["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
- },
- "decide_job/owner/trace/tok1/file": {
-  "dispatch": [["mark"], ["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
-  "direct": [["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
- },
- "decide_job/other/trace/tok1/task": {
-  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/other/trace/tok1/file": {
-  "dispatch": [["mark"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/stranger/trace/tok1/task": {
-  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
- },
- "decide_job/stranger/trace/tok1/file": {
-  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
-  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
  },
  "release_job/owner/trace/tok1/task": {
   "dispatch": [["activity"], ["delete", "r1"], ["answer", 42, "release", "<request_release>", [{"chat_id": 42, "command": "release_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["dev_job_gates.request_release", {"chat_id": 42, "command": "release_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["answer_text", "release", "released"]],

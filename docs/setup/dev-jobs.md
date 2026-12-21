@@ -27,8 +27,7 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
    The default is **3 review rounds**, with a **120 minute** time limit per job.
-   Change the review round quota in `/settings limits`. If blocking findings remain, the job may end
-   with a [decision for you](#owner-decisions).
+   Ask in chat to [change the defaults](user-settings.md#dev-jobs). Each run gets at most 5 rounds.
    If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
    agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
    PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
@@ -90,40 +89,27 @@ Queue one complete feature per job. State non-goals and any rare cases that can 
 Queue independent features without `--after`, even in the same repo. Use it only when a job needs
 another PR merged first or you explicitly want that order. The scheduler handles file overlap.
 
-#### Owner decisions
+#### Control a run
 
-The job ends and frees its worker slot when it needs a decision. A new conversation in the chat
-that queued the job gets a card with the review history, open findings and a recommendation.
-If that chat is unavailable, the card goes through the dev chat route. The `decision` route
-starts on `deepseek-flash` by default and can fall back through the global chain. Use
-`/routes set decision PROFILE [down|top|none]` to change it. If the route runs out of profiles
-or a dispatched turn fails without a replay-safe result, the card still shows the open findings
-and buttons.
+Ask in chat for a round count when you start or continue a job. The chat agent uses
+`agent-dev start --repo NAME --task TEXT --rounds 3` or `agent-dev start --repo NAME --continue 49 --rounds 1`.
+Choose 1 to 5. Omit `--rounds` to use the configured default. Each round includes development or
+a fix followed by independent review. The job stops on approval, exhaustion, failure or your stop request.
+The result links to the PR and reports any remaining findings.
 
-- **Early** means a new job finished review round 2 with blocking findings and had another round
-  available. Choose `continue` to queue one fix and review round, `accept` to record the findings
-  as PR follow-ups, or `stop` to release the files and leave the PR open. Acceptance checks that the
-  reviewed commit is still current. If the base moved and now conflicts, the worker syncs the branch
-  and reviews the resolution before recording acceptance. If GitHub publication is interrupted, the
-  worker retries the same acceptance.
-- **Final** means the last allowed review of a new job or continuation still had blocking findings.
-  Choose `more3` or `more1` to queue up to three or one fix and review rounds, or `release` to
-  release the files and leave the PR open. A continuation can end with another final decision.
-- Sync and review-only jobs skip these decisions.
-
-Tap a choice on the card to submit it. The star marks the agent's recommendation. Reply to the card
-to ask a question in the same conversation or type your choice for the agent to submit using
-`agent-dev decide JOB_ID CHOICE`. A continuation starts with the open findings, runs ahead of new
-jobs and uses the PR's held files. Once a newer continuation exists, use its card or job ID.
-
-`agent-dev list` and `agent-dev show` show the kind and time spent waiting. After **4 h** the worker
-releases the files, including for a job started with `--keep-hold`. You can still decide after the
-release while the PR is open. The host can sleep while it waits for you. If the host was off,
-the worker checks for expired holds when it starts.
+- Check `/jobs` or `/job ID` for remaining rounds.
+- Ask in chat to replace the remaining count. `agent-dev rounds ID 2` gives that job two rounds
+  from the next step, up to five total. A review in progress finishes before the new count applies.
+- Use `/stopjob ID` or ask the agent to run `agent-dev cancel ID`. A queued job stops immediately.
+  A running job finishes the current step. Its PR stays open.
+- To resume later, start a continuation with a new budget. Put guidance in `--task`.
+  Review-only jobs always run one review and don't take `--rounds`.
 
 **Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
 it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
-branch and starts with a review. With GitHub write credentials, it reuses or opens a PR before the review.
+branch. It checks any unpublished commits from a stopped fix before pushing them. If it can verify
+the latest published blocking findings against the current head, it fixes them before the first review.
+This includes findings on a merge resolution. Otherwise it reviews the branch first. With GitHub write credentials it reuses or opens a PR.
 Without credentials, continue by branch name to get a compare link and the local review result.
 `--task` defaults to the earlier job's task. You can continue the repo's own `agent/*` branches. A PR must
 target the repository's default branch. If the branch conflicts with the default branch, the sync turn
@@ -188,7 +174,7 @@ pre-merge checks at startup. The worker checks individual PRs for `--after` wait
 |---|---|
 | `/jobs` | queued, running and recent jobs |
 | `/job ID` | details and the log tail |
-| `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
+| `/stopjob ID` | stop after the current step and keep the pushed branch |
 | `/devchat here` | (in a group) send progress and results, PR sync cards, pre-merge checks and failed-job checks there |
 | `/devchat off` | back to the default: each job's messages go to the chat it was started from |
 | `/devchat` | shows the current dev chat |
@@ -198,8 +184,8 @@ the new id. If it's gone (group deleted, bot removed) or you left it, messages f
 job's chat) with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
 (the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
-**Two jobs at once.** Up to two jobs run at the same time. Sync jobs go first, then `--continue` jobs, then
-new jobs. Each group runs oldest first. Jobs in **different repos** can always run together. Jobs in the **same repo** run
+**Parallel jobs.** By default, up to two jobs run at once. Sync jobs go first, then `--continue` jobs, then
+new jobs. Each group runs oldest first. Jobs in **different repos** have separate leases. Jobs in the **same repo** run
 together only when their scopes don't overlap: `agent-dev start ... --scope GLOB` (repeatable, relative to the
 repo root, e.g. `--scope 'host/lib/devjobs/**' --scope docs/setup/dev-jobs.md`; a plain path covers what's under
 it). Without `--scope`, a continuation uses its PR's held lease and other jobs default to the whole repo.
@@ -221,19 +207,19 @@ and goes on if the files are free.
 reason (`Paused: waits for m1lke7: …`), and why a queued job waits (`Waits: lease overlap with m1lke7 in
 remote-agent`, `Waits: memory (900 MB free, needs 1200 MB)`, `Waits: 2 jobs running (limit 2)`).
 
-**Unresolved PRs.** A job that ends with findings, needs attention, or fails with a PR keeps its lease until
-the PR merges or closes. A job continuing that PR can use the held files. You can also tap **Release** on
+**Open PRs.** An open development PR keeps its files after approval, exhaustion, failure or a stop.
+A continuation inherits the held files without a gap. Merge, close or **Release** frees them early. Tap **Release** on
 the result notice or under `/job ID` to let overlapping jobs start. If a running job reaches files
 held by another PR, it waits for any running holders, pushes its branch and ends. This also happens when a
-running holder ends unresolved. A continuation of a Sync job still reviews only the merge resolution.
+a running holder finishes with an open PR. A continuation of a Sync job still reviews only the merge resolution.
 The worker queues a continuation that starts after the holder's PR merges. The notice names the PR and the
 continuation ID. Use `/stopjob ID` or `agent-dev cancel ID` to cancel the continuation. It shows `Blocked` if
-the holder's PR closes unmerged or you release its lease. You can waive the continuation's dependency with
+the holder's PR closes unmerged. You can waive the continuation's dependency with
 **Release** under `/job ID`.
 
-**Auto-release.** Jobs with an early or final decision use the 4 h window above. For other unresolved PRs,
-if you leave the PR open without releasing, continuing or syncing it
-within `dev_jobs_auto_release_minutes` (default `120`, `0` = never) after its hold began, the worker releases
+**Auto-release.** A hold takes no worker slot. A continuation queued during the hold keeps the files
+and starts a fresh window when it ends. After expiry a continuation acquires files normally.
+After `dev_jobs_auto_release_minutes` (default `60`, `0` = never), the worker releases
 its lease as if you had tapped **Release**, also on its first pass after the host was off past that time. You
 get one line where the result notice went: the job, the PR, that overlapping jobs may start now and that the PR
 may need a Sync later. `--after` dependencies on that PR still wait for its merge. While a release is pending
@@ -255,10 +241,10 @@ when the job can start. A failed check leaves the job waiting. GitHub rate limit
 The worker checks each waiting PR once per pass. With no PRs to wait for, it makes no GitHub requests.
 These checks don't wake the host, keep it awake, scan the repo for conflicts or run pre-merge checks.
 
-Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
-job at a time, as before), `dev_jobs_min_free_mb` (default `1200`) and `dev_jobs_auto_release_minutes` (default
-`120`, `0` = never; see "Auto-release" above). The 1.2 GB default isn't measured yet on
-the host: two jobs plus two chat turns is the worst case on a t4g.medium. Jobs run at lower CPU priority than
+Set the installation defaults for parallel jobs and hold duration in `agent_settings` in
+`terraform.tfvars`. [User settings](user-settings.md#dev-jobs) override them without a deploy.
+The memory gate stays in `agent_settings.dev_jobs_min_free_mb` (default `1200`).
+The 1.2 GB threshold is an estimate for two jobs plus two chat turns on a t4g.medium. Jobs run at lower CPU priority than
 chat, and `agentctl install` adds a 2 GB swapfile on top of the 4 GB RAM for peaks.
 A deploy doesn't interrupt running jobs: the worker restarts once none runs
 ([what restarts](../architecture/shipping.md#6-shipping-changes)). While a job runs, idle auto-stop counts the

@@ -16,11 +16,8 @@ EVENTS = {"subscribed": "subscribed", "push": "new commits", "ready": "ready for
           "merged": "merged", "closed": "closed", "ended": "job ended without a PR"}
 ENDINGS = {"merged": "merged", "closed": "closed", "revoked": "revoked", "cancelled": "cancelled",
            "session_gone": "session gone", "no_pr": "no PR", "unverified": "unverified"}
-DECISIONS = {"continued": "continuation queued", "stopped": "stopped", "accepted": "accepted with follow-ups",
-             "accepting": "acceptance pending", "accept_failed": "acceptance needs attention",
-             "timeout": "decision timed out", "waiting": "waiting for decision"}
-REVIEWS = ("approve", "changes", "needs_decision")
-RESULTS = {"approve": "approved", "changes": "findings left", "needs_decision": "waiting for decision",
+REVIEWS = ("approve", "changes")
+RESULTS = {"approve": "approved", "changes": "findings left",
            "clean": "merges cleanly", "needs attention": "needs attention", "failed": "job failed",
            "accepted": "accepted with follow-ups"}
 
@@ -44,7 +41,7 @@ def result_head(job):
         return job.get("finished_head")
     if job.get("verdict") in ("clean", "needs attention"):
         return job.get("finished_head") or job.get("review_commit") or job.get("initial_head")
-    return job.get("accepted_head") or job.get("review_commit") or job.get("finished_head")
+    return job.get("review_commit") or job.get("finished_head")
 
 
 def initial_event(sub):
@@ -63,9 +60,6 @@ def initial_event(sub):
         return queued
     if queued and queued.get("job") != latest["id"] and queued["at"] >= core.job_failures().finished_at(latest):
         return queued
-    decision = (latest.get("decision") or {}).get("state")
-    if decision and decision != "waiting":
-        return {"kind": "decision", "decision": decision, "job": latest["id"]}
     return {"kind": "job", "job": latest["id"], **job_summary(latest)}
 
 
@@ -74,8 +68,6 @@ def words(event, *, board=False):
     if kind == "end":
         reason = ENDINGS.get(event.get("reason"))
         return f"{reason}, subscription ended" if reason else "subscription ended"
-    if kind == "decision":
-        return DECISIONS.get(event.get("decision"), "decision update")
     if kind == "dev_completed":
         return "development step published"
     if kind in ("job", "review_completed"):
@@ -103,7 +95,7 @@ def feed(state, sub, event):
     sid, trace_id = sub["id"], event.get("trace_id")
     now = time.time()
     origin = sub.get("origin") or {}
-    item = {k: event[k] for k in ("kind", "reason", "decision", "outcome", "round", "findings") if k in event}
+    item = {k: event[k] for k in ("kind", "reason", "outcome", "round", "findings") if k in event}
     item.update(at=now, noted=now, src="subscription", sub=sid, pr=(sub.get("pr") or {}).get("number"),
                 chat=origin.get("chat_id"), conv=origin.get("conv_id"))
     terminal = item.get("reason") if item["kind"] == "end" else item["kind"]
@@ -133,10 +125,6 @@ def board(sub, trace_id, event=None, *, close=False):
                 status = "draft"
             else:
                 status = "waiting for review" if number else ""
-            if event and (event.get("outcome") == "needs_decision" or event["kind"] == "decision"):
-                sub["loop_decision"] = event["job"]
-            else:
-                sub.pop("loop_decision", None)
             text = f"{sub['repo']} {pr} {status} · Subscription {sid}"
             if item_id:
                 target.update(item_id, store.Settings(), text=text, author="system", subscription=sid)

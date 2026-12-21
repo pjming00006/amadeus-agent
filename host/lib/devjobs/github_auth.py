@@ -224,17 +224,6 @@ class GitHub:
                 return reopened_closures
             page += 1
 
-    def has_review(self, number, body):
-        """Find a review already published by an acceptance retry."""
-        page = 1
-        while True:
-            reviews = self.call("GET", f"/pulls/{int(number)}/reviews?per_page=100&page={page}") or []
-            if any((review.get("body") or "").strip() == body for review in reviews):
-                return True
-            if len(reviews) < 100:
-                return False
-            page += 1
-
     def last_comment(self, number):
         """Body of the newest non-empty review or conversation comment on PR `number`, or None.
         The newest 100 of each (GitHub lists them oldest first; the last page is enough for a job's PR)."""

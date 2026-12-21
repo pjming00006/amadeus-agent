@@ -7,12 +7,11 @@ routes it here):
                    a failed dev job's Retry, a PR subscription's Revoke, chat:capabilities
                    (handle_capabilities_callback) and the PR conflicts card's Sync #N / Ignore (handle_sync_callback)
   joblease:...     handle_job_release_callback: Release on a job's lease or dependencies card
-  jobdecision:...  handle_job_decision_callback: Continue / Accept / Stop / +N Rounds / Release on a finished job
   gcard:...        handle_group_card_callback: a tap on the group's pinned card or its menus
   todo:clear:...   handle_todo_callback: Clear on a to-do's own card
 
 Each handler checks who tapped (the allowlist, and the owner where the card is theirs alone), where (the place:
-private chat or group), the action's own pattern and, for chat, joblease and jobdecision, that the button's label
+private chat or group), the action's own pattern and, for chat and joblease, that the button's label
 and the card's first line are the bridge's own (chat_button_ok; the reply buttons, on any agent answer, by their
 label alone). The agent holds the bot token, so it could put this
 data under a look-alike button or card. Then it hands the tap to the bridge on the chat queue (cards.bridge_body),
@@ -81,10 +80,6 @@ CHAT_DATA = re.compile(r"chat:(?:(stay|go):([0-9a-f]{1,16})|(retry):([a-z0-9]{6}
 REVOKE_DATA = re.compile(r"chat:subrevoke:([0-9a-f]{8})")
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
 JOB_RELEASE_DATA = re.compile(r"joblease:(lease|after):([a-z0-9]{6})")
-JOB_DECISION_DATA = re.compile(r"jobdecision:([a-z0-9]{6}):([a-z0-9]+)")
-# Match the visible action on the card before accepting its callback token.
-JOB_DECISION_LABELS = {"continue": "Continue", "accept": "Accept", "stop": "Stop",
-                       "more3": "+3 Rounds", "more1": "+1 Round", "release": "Release"}
 GROUP_CARD_DATA = re.compile(
     r"gcard:([a-f0-9]{12}):(conversations|usage|todos|back|(?:go|open|clear|resend|page):([a-f0-9]{1,16}))")
 TODO_DATA = re.compile(r"todo:clear:([a-f0-9]{12})")
@@ -104,11 +99,7 @@ def job_summary(tap):
         return ""
     visible = tap.text.removesuffix(detail)
     body = detail.partition("\n")[2]
-    if tap.kind == "jobdecision":
-        if ("\nOpen findings: " not in visible or "\nFiles " not in visible
-                or not body.startswith(("Agent assessment (unverified):\n", "· "))):
-            return ""
-    elif tap.kind == "chat":
+    if tap.kind == "chat":
         if "\nIgnore skips this PR at this base commit." not in visible or not body.startswith("Base: "):
             return ""
     elif "\nLease: held by PR #" not in visible:
@@ -458,8 +449,8 @@ def handle_job_release_callback(tap):
     # Every terminal title the host's send_update (dev_job_gates) delivers with Release, plus /job's lease card.
     titles = ({f"🛠 Job {jid} dependencies"} if kind == "after" else
               {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention",
-                                                         "waiting for decision", "review has findings")}
-              | {f"❌ Job {jid} failed", f"🛠 Job {jid} lease"})
+                                                         "review complete", "review has findings")}
+              | {f"❌ Job {jid} failed", f"🛠 Job {jid} lease", f"✅ Job {jid} done", f"🚫 Job {jid} cancelled"})
     waiting = kind == "lease" and re.fullmatch(rf"⏳ Job {jid} waiting for #[1-9][0-9]*", first)
     if (first not in titles and not waiting) or not labels or any(label != BUTTON["release"] for label in labels):
         activity.record("job", action, "refused", jid, actor, subject, {"reason": "wrong_card"})
@@ -478,50 +469,6 @@ def handle_job_release_callback(tap):
     activity.record("job", action, "started", jid, actor, subject, details)
     cards.toast(tap, "Release requested")
     return cards.append_result(tap, "⏳ Release requested" + (f"\n{note}" if note else ""))
-
-
-def handle_job_decision_callback(tap):
-    """The owner's choice on a finished dev job's decision card: queue {"command": "decide_job"} with the card as
-    shown (the bridge checks it against the job), then wake the host. The buttons stay until the host answers."""
-    user_id = tap.actor
-    match = JOB_DECISION_DATA.fullmatch(tap.data)
-    jid, choice = match.groups() if match else (None, None)
-    label = JOB_DECISION_LABELS.get(choice)
-    owner = email_approval.is_owner(user_id) and user_id in h.ALLOWED_USER_IDS
-    trace_id = activity.new_trace_id()
-
-    def record(outcome, reason=None):
-        details = {"trace_id": trace_id, **({"choice": choice} if label else {})}
-        if reason:
-            details["reason"] = reason
-        activity.record("job", "decide", outcome, jid, h.who(user_id) if owner else "system", details=details)
-
-    if not owner or not label or not tap.place or not tap.message:
-        record("refused", "not_allowed")
-        return cards.ack(tap, "Not allowed.")
-    first = job_summary(tap).split("\n", 1)[0].strip("*")
-    title = f"🛠 Job {jid} needs a decision"
-    labels = tap.labels
-    if (first != title and not first.startswith(title + " · ")) or not labels or not tap.label_is(labels[0]) or (
-            labels[0] not in (label, f"⭐ {label}")):
-        record("refused", "wrong_card")
-        return cards.ack(tap, NOT_OWN_CARD)
-    if not h.CHAT_QUEUE_URL:
-        record("failed", "not_setup")
-        return cards.ack(tap, "Telegram chat isn't set up.")
-    body = job_body(tap, command="decide_job", token=f"{jid}:{choice}", trace_id=trace_id)
-    try:
-        h.send_to_bridge(body)
-    except Exception:  # noqa: BLE001 (keep the buttons so the owner can retry)
-        record("failed", "queue_failed")
-        return cards.ack(tap, "❌ Decision request failed. Try again.")
-    record("started")
-    try:
-        note = h.wake_for_bridge(trace_id)
-    except Exception:  # noqa: BLE001 (the choice is already queued)
-        record("failed", "wake_failed")
-        return cards.ack(tap, "Decision queued. The host couldn't start.")
-    return cards.ack(tap, note or "Decision requested")
 
 
 def handle_group_card_callback(tap):

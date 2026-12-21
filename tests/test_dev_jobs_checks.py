@@ -23,12 +23,13 @@ import pathlib
 import shutil
 import subprocess
 import unittest
+from unittest import mock
 
 import support
 from support import ROOT
 
 support.stub_boto3()
-from devjobs import dev_job_diff, dev_job_pr, job_failures  # noqa: E402
+from devjobs import dev_job_diff, dev_job_pr  # noqa: E402
 from devjobs import dev_job_sync  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, jsonl, provider_call  # noqa: E402
@@ -114,10 +115,6 @@ class RepoCheckAfterSyncTest(JobTest):
             self.assertIn(text, fix_ask)
         self.assertIn("Background dev job", fix_env["RA_INSTRUCTIONS"])  # the dev rules
         self.assertEqual(job["dev_sessions"], ["s1", "s2", "s3"])  # a fresh session for the fix turn
-        self.assertEqual(job["fix_summaries"], [{"round": 1, "stage": "sync_check", "previous_job": False,
-                                                 "summary": "Fixed check.txt in 1234567."}])
-        digest = job_failures.decision_prompt(dict(job, decision={"kind": "early", "round": 2, "state": "waiting"}))
-        self.assertIn("Check fix after merging the base before review 1\nFixed check.txt in 1234567.", digest)
         self.assertIn("`make validate` passed after a fix turn", self.calls[3][0])
         log = self.job_log()
         self.assertRegex(log, r"run 1\): failed in \d+ min \d+ s\n")
@@ -196,14 +193,26 @@ class RepoCheckAfterSyncTest(JobTest):
             then()
         return [merge_main(), step, "merged"]
 
-    def test_cancel_during_the_check_still_records_it(self):
-        self.steps = self.synced(self.slow_check(lambda: (self.tmp / "jobs/abcdef.cancel").write_text("")))
+    def test_stop_after_sync_turn_skips_the_check(self):
+        self.steps = self.synced(self.slow_check(lambda: dev_jobs.request_cancel("abcdef")))
         job = self.run_job()
         self.assertEqual(job["status"], "cancelled")
-        self.assertRegex(self.job_log(), r"run 1\): stopped in \d+ min \d+ s \(cancelled\)")
-        (e,) = checks("sync")
-        self.assertEqual((e["outcome"], e["reason"], e["trace_id"]), ("error", "cancelled", job["trace_id"]))
-        self.assertIsInstance(e["meta"]["duration_ms"], int)
+        self.assertEqual(checks("sync"), [])
+        self.assert_merge_kept_off(job)
+
+    def test_stop_during_a_live_check_records_completion_before_stopping(self):
+        self.steps = self.synced(self.slow_check(lambda: None))
+        wait = dev_jobs.Runner.wait_killable
+
+        def stop_during_check(runner, proc, text=None, limit=None):
+            if limit and runner.phase[0] == "sync":
+                dev_jobs.request_cancel("abcdef")
+            return wait(runner, proc, text, limit)
+
+        with mock.patch.object(dev_jobs.Runner, "wait_killable", stop_during_check):
+            job = self.run_job()
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual([(e["outcome"], e["reason"]) for e in checks("sync")], [("ok", None)])
         self.assert_merge_kept_off(job)
 
     def test_job_deadline_during_the_check_still_records_it(self):
@@ -267,8 +276,6 @@ class RepoCheckAfterDevTurnTest(JobTest):
         self.assertNotIn("merge commit", fix_ask)
         self.assertIn("Background dev job", fix_env["RA_INSTRUCTIONS"])  # the dev rules
         self.assertEqual(job["dev_sessions"], ["s1", "s2"])  # a fresh session for the check fix turn
-        self.assertEqual(job["fix_summaries"], [{"round": 0, "stage": "dev_check", "previous_job": False,
-                                                 "summary": "Fixed check.txt in 1234567."}])
         self.assertIn(self.CHECK_LINE + "`make validate` passed after a check fix turn", self.calls[2][0])
         events = checks("dev")
         self.assertEqual([(e["outcome"], e["reason"], e["meta"]["attempt"]) for e in events],
@@ -301,12 +308,30 @@ class RepoCheckAfterDevTurnTest(JobTest):
                          [("error", "1", 1), ("ok", "1", 2)])
         self.assertEqual(len(checks("dev")), 1)
         self.assertEqual(self.sh(self.origin, "show", f"{job['branch']}:check.txt"), "ok")
-        review, check = job["fix_summaries"]
-        self.assertEqual((review["round"], review["stage"]), (1, "review"))
-        self.assertEqual(check, {"round": 1, "stage": "fix_check", "previous_job": False,
-                                 "summary": "Fixed check.txt."})
-        digest = job_failures.decision_prompt(dict(job, decision={"kind": "early", "round": 2, "state": "waiting"}))
-        self.assertIn("Check fix after review 1\nFixed check.txt.", digest)
+        self.assertEqual(job["dev_sessions"], ["s1", "s3", "s4"])
+
+    def test_stopped_fix_is_checked_on_resume_before_push(self):
+        self.steps = [self.dev(), REVIEW_CHANGES,
+                      [self.commit("unpublished fix"), lambda cwd: dev_jobs.request_cancel("abcdef"), "fixed"]]
+        stopped = self.run_job()
+        self.assertEqual(stopped["status"], "cancelled")
+        self.assertFalse(checks("fix"))
+        self.assertNotIn("unpublished fix", self.origin_log(stopped["branch"]))
+        support.FakeGitHub.prs = self.gh.created_prs
+        self.calls.clear()
+        self.steps = [REVIEW_APPROVE]
+        push = dev_jobs.Runner.push_branch
+
+        def checked_push(runner, *args, **kwargs):
+            self.assertEqual([e["outcome"] for e in checks("fix")], ["ok"])
+            return push(runner, *args, **kwargs)
+
+        with mock.patch.object(dev_jobs.Runner, "push_branch", checked_push):
+            resumed = self.run_job(id="second", continues={"pr": 7}, max_rounds=1)
+        self.assertEqual(resumed.get("verdict"), "approve", resumed.get("error"))
+        self.assertEqual(self.origin_log(stopped["branch"])[0], "unpublished fix")
+        self.assertEqual(self.roles(), ["review"])
+        self.assertIn(self.CHECK_LINE + "`make validate` passed", self.calls[0][0])
 
     def test_fix_turn_without_commits_is_not_checked_again(self):
         self.steps = [self.dev(), REVIEW_CHANGES, PR_BODY.format(what="described"), REVIEW_APPROVE]

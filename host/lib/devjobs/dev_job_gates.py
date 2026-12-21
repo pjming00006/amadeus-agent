@@ -1,5 +1,4 @@
-"""Persistent PR status and owner releases for the dev-job scheduler, and the auto-release of held leases nobody
-decided on (auto_release_due / auto_release, run by the worker loop; docs/architecture/dev-jobs.md "Hold")."""
+"""Persistent PR status, file holds and merge dependencies for the dev-job scheduler."""
 
 import hashlib
 import json
@@ -10,9 +9,9 @@ from chat import dev_chat, owner_notice
 from chat.notice_format import BUTTON, Detailed, notice
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_cards import parse_time
-from devjobs.dev_job_decision import NEEDS_DECISION, deadline, pending
 from devjobs.job_queue import job_action, job_claim_lock
 import host_config
+from ra_common import user_settings
 from tracing import tracing
 
 
@@ -43,34 +42,28 @@ def github_status(pr):
     return pr.get("state") if pr.get("state") in ("open", "closed") else None
 
 
-def unresolved(job):
-    if job.get("expected_head"):  # A granted review has no say over the PR's lease.
+def holds_files(job):
+    """A development run hands its lease to the PR. Automatic reviews never own a hold."""
+    if job.get("expected_head"):
         return False
-    return (job.get("status") == "failed" or
-            (job.get("status") == "done" and
-             (bool(job.get("continuation_id")) or job.get("verdict") in ("changes", "needs attention", NEEDS_DECISION))))
-
-
-def full_approval(job):
-    """An approved job, or one the owner accepted with follow-ups (lib/devjobs/dev_job_decision.py): its PR's
-    lease is released like an approval's."""
-    return (not job.get("sync") and not job.get("expected_head") and job.get("status") == "done"
-            and job.get("verdict") in ("approve", "accepted"))
+    if job.get("sync") or job.get("review_only"):
+        return job.get("status") == "failed" or (job.get("status") == "done" and
+                (job.get("continuation_id") or job.get("verdict") in ("changes", "needs attention")))
+    return job.get("status") in ("done", "failed", "cancelled")
 
 
 def held_leases(jobs, state):
-    """The most recent resolution decision for each PR. Old records already have the required fields."""
-    decisions = {}
+    """Only the latest holder for each PR can be released or inherited."""
+    holders = {}
     finished = sorted(jobs, key=lambda j: (j.get("finished") or j.get("created", ""), j.get("lease_decided_at", 0),
                                           j.get("started") or "", j.get("created") or "", j["id"]))
     for job in finished:
         key = pr_key(job)
-        if key and (unresolved(job) or full_approval(job)):
-            decisions[key] = job
+        if key and holds_files(job):
+            holders[key] = job
     released = state.get("released_leases", {})
-    return [job for key, job in decisions.items()
-            if unresolved(job) and job["id"] not in released and not (job.get("decision") or {}).get("files_released")
-            and pr_status(state, key) not in ("merged", "closed")]
+    return [job for key, job in holders.items()
+            if job["id"] not in released and pr_status(state, key) not in ("merged", "closed")]
 
 
 def dependency_wait(job, by_id, state):
@@ -82,18 +75,16 @@ def dependency_wait(job, by_id, state):
         dep = by_id.get(jid)
         if dep is None:
             return "Blocked", f"{jid} is missing"
-        if dep.get("status") == "cancelled":
+        key = pr_key(dep)
+        # A deferred push waits on the PR even when its holder stopped. An explicit
+        # prerequisite still requires owner intervention after cancellation.
+        if dep.get("status") == "cancelled" and not (job.get("continuation_of") and key):
             return "Blocked", f"{jid} cancelled"
         if jid in closed:
             return "Blocked", f"{jid} (#{closed[jid]} closed without merging)"
-        key = pr_key(dep)
         status = pr_status(state, key)
         if status == "closed":
             return "Blocked", f"{jid} (#{key[1]} closed without merging)"
-        if key and job.get("continuation_of") and (
-                state.get("released_leases", {}).get(jid) == "owner"
-                or (dep.get("decision") or {}).get("state") == "stopped"):
-            return "Blocked", f"{jid} (#{key[1]} lease released)"
         if status != "merged" and waiting is None:
             waiting = ("Waits", f"after {jid} (#{key[1]} not merged)" if key else f"after {jid} (waiting for a PR)")
     return waiting
@@ -202,21 +193,35 @@ def hold_started(holder, jobs):
     return max(times) if times else None
 
 
+def hold_minutes(holder, installed):
+    """Legacy records lack the duration. A malformed record must not break the worker loop."""
+    if "hold_minutes" not in holder:
+        return installed
+    try:
+        return user_settings.validate("dev_jobs_auto_release_minutes", holder["hold_minutes"])
+    except ValueError:
+        return installed
+
+
 def auto_release_due(jobs, state, minutes):
     """[(holder, release time in epoch seconds)] for held leases the auto-release applies to: not --keep-hold, and
-    no continuation or Sync of that PR queued or running (the owner acted). minutes <= 0: none."""
-    if minutes <= 0:
-        return []
+    no continuation or Sync of that PR queued or running. minutes is the fallback for older holds."""
     # Only owner work can pause or restart the release timer.
     jobs = [job for job in jobs if not job.get("expected_head")]
     out = []
     for holder in held_leases(jobs, state):
-        if pending(holder) or holder.get("keep_hold") or any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)
-                                          for j in jobs):
+        duration = hold_minutes(holder, minutes)
+        if holder.get("keep_hold") or duration <= 0:
             continue
         started = hold_started(holder, jobs)
-        if started is not None:
-            out.append((holder, started + minutes * 60))
+        if started is None:
+            continue
+        until = started + duration * 60
+        # A continuation submitted after expiry must acquire normally, even on the first poll after wake.
+        if any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)
+               and (not (created := parse_time(j.get("created"))) or created.timestamp() < until) for j in jobs):
+            continue
+        out.append((holder, until))
     return out
 
 
@@ -243,8 +248,7 @@ def awake_wanted(jobs, minutes, now=None):
     state = load()
     held = held_leases(jobs, state)
     reasons, until = {}, {}
-    decision_holds = [(holder, at) for holder in held if (at := deadline(holder)) is not None]
-    for holder, release_at in decision_holds + auto_release_due(jobs, state, minutes):
+    for holder, release_at in auto_release_due(jobs, state, minutes):
         if release_at + AWAKE_GRACE > now and lease_waiters(holder, jobs, state, held):
             key = awake_key(holder)
             reasons[key] = f"lease auto-release for #{holder['pr_number']}"
@@ -275,7 +279,7 @@ def announce_auto_release(job, minutes, send=None):
     if send:
         span = f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes}m"
         send(notice(f"🛠 Job {job['id']} lease released",
-                    f"PR #{job['pr_number']} had no decision for {span}, so overlapping jobs may start now. "
+                    f"PR #{job['pr_number']} held its files for {span}, so overlapping jobs may start now. "
                     "The PR may need a Sync later."))
 
 
@@ -285,20 +289,17 @@ def hold_notice(job):
 
 def auto_release_line(job, jobs, state, minutes=None):
     """The held lease's auto-release, for /job ID and agent-dev show: kept (--keep-hold), off, or when."""
-    if at := deadline(job):
-        left = max(0, int(at - time.time()) // 60)
-        return f"Auto-release: in {left // 60}h {left % 60}m with no decision"
     if job.get("keep_hold"):
         return "Auto-release: off for this job (--keep-hold)"
-    minutes = leases.auto_release_minutes() if minutes is None else minutes
-    if minutes <= 0:
+    minutes = leases.legacy_hold_minutes() if minutes is None else minutes
+    if hold_minutes(job, minutes) <= 0:
         return "Auto-release: off"
     due = next((at for holder, at in auto_release_due(jobs, state, minutes) if holder["id"] == job["id"]), None)
     if due is None:
         return "Auto-release: paused while a continuation or Sync of this PR is queued or running"
     left = max(0, int(due - time.time()) // 60)
-    return f"Auto-release: in {left // 60}h{left % 60:02d}m with no decision" if left >= 60 else \
-        f"Auto-release: in {left}m with no decision"
+    return f"Auto-release: in {left // 60}h{left % 60:02d}m" if left >= 60 else \
+        f"Auto-release: in {left}m"
 
 
 def _card_path(job_id, kind, chat, message):
@@ -310,7 +311,7 @@ def _card_path(job_id, kind, chat, message):
 def remember_card(job_id, kind, sent, target, labels, card):
     """Bind a job action to what was delivered, including routing notes and any marked omission.
     Known limitation (owner decision 2026-12-19, followup): this receipt is agent-writable, so a compromised
-    agent could change the compared presentation; the acted-on target stays bound by the root attestation."""
+    agent could change the compared presentation."""
     if len(sent.parts) != 1:
         return
     part = sent.parts[0]
@@ -448,6 +449,8 @@ def startable(jobs, mem_mb=None, limit=None):
         else:
             ready.append(dict(job, lease=inherited_scope(job, held)))
     running = running_jobs(jobs)
+    if not ready:
+        return [], waits
     start, lease_waits = leases.schedule(ready, running, limit or leases.max_parallel(), mem_mb,
                                         leases.min_free_mb(), held=held)
     # The worker sends the unchanged, signed queue record to root before claiming it.

@@ -203,14 +203,6 @@
     "iat": 1700000000,
     "sig": "dc24858cc14b942de3b8f1e602863b6efcfaf00d3525372361d83f68d5f97d73"
   },
-  "job_decision": {
-    "v": 1,
-    "job": "abc123",
-    "choice": "accept",
-    "iat": 1700000000,
-    "nonce": "dddddddddddddddddddddddddddddddd",
-    "sig": "20ad1d0d999d78286fc532b0c8ae763a85e80566c3ffc80fd37c630c3442a48b"
-  },
   "settings_request": {
     "id": "0123456789abcdef0123456789abcdef",
     "issued": 1700000000000000000,

@@ -498,46 +498,6 @@
     }
    ]
   ],
-  "job_failures decision card": [
-   [
-    "sendMessage",
-    {
-     "chat_id": 42,
-     "text": "🛠 Job ab12cd needs a decision\nReview: 1\nOpen findings: 2\nLink: https://github.com/o/r/pull/76?a=1&b=<2>\nContinue runs one more round. Accept records PR follow-ups. Stop releases the files.\nFiles are released after 4 h. You can still decide later.\nNo recommendation: agent unavailable\n── Details ──\n· major: <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) # 1. - + | > \\ 🙂\n· minor: 设置 `x`",
-     "disable_web_page_preview": true,
-     "reply_markup": {
-      "inline_keyboard": [
-       [
-        {
-         "text": "Continue",
-         "callback_data": "jobdecision:ab12cd:continue"
-        },
-        {
-         "text": "⭐ Accept",
-         "callback_data": "jobdecision:ab12cd:accept"
-        },
-        {
-         "text": "Stop",
-         "callback_data": "jobdecision:ab12cd:stop"
-        }
-       ]
-      ]
-     },
-     "entities": [
-      {
-       "type": "bold",
-       "offset": 0,
-       "length": 30
-      },
-      {
-       "type": "expandable_blockquote",
-       "offset": 285,
-       "length": 110
-      }
-     ]
-    }
-   ]
-  ],
   "job_failures retry card": [
    [
     "sendMessage",

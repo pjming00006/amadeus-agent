@@ -343,9 +343,9 @@ class MarkerTest(JobsDirTest):
             dev_job_worker.keep_awake(stop)
         return sorted(h["key"] for h in host_config.awake().holds(str(holds)) if h["source"] == "devjob")
 
-    def test_a_finished_job_with_a_decision_has_no_running_hold(self):
+    def test_a_finished_job_with_findings_has_no_running_hold(self):
         jobs_dir, holds = self.tmp / "jobs", self.tmp / "holds"
-        dev_jobs.save_job(job("wait01", "done", verdict="needs_decision", decision={"state": "waiting"}))
+        dev_jobs.save_job(job("wait01", "done", verdict="changes"))
         self.assertEqual(self.keep_awake_pass(holds), [])
         dev_jobs.save_job(job("run001", "running", repo="other"))
         leases.mark_active(jobs_dir, "run001")
@@ -678,15 +678,16 @@ class PRGateTest(JobsDirTest):
 
         # Each card as its call site sends it, after finish_job saved the terminal record.
         cases = (("att001", "needs attention", "⚠️", ("Reason", "Check failed"), {"verdict": "needs attention"}),
-                 ("dec001", "waiting for decision", "⚠️", ("Findings", 2),
-                  {"verdict": dev_job_gates.NEEDS_DECISION}),
+                 ("app001", "done", "✅", ("Review", "approved"), {"verdict": "approve"}),
+                 ("can001", "cancelled", "🚫", ("Branch", "agent/x"), {"verdict": "changes"}),
                  ("rvw001", "review has findings", "⚠️", ("Review", "1 round, review only"),
                   {"verdict": "changes", "review_only": True}),
                  ("wai001", "waiting for #200", "⏳", ("Continuation", "cont01"),
                   {"verdict": "waiting for #200", "continuation_id": "cont01"}))
         for index, (jid, title, emoji, line, record) in enumerate(cases):
             with self.subTest(title=title):
-                dev_jobs.save_job(job(jid, status="done", pr_number=193 + index, branch=f"agent/c{index}",
+                dev_jobs.save_job(job(jid, status="cancelled" if title == "cancelled" else "done",
+                                      pr_number=193 + index, branch=f"agent/c{index}",
                                       scope=[f"src{index}/**"], **record))
                 client = telegram_api.Telegram("test")
                 client.call = mock.Mock(return_value={"ok": True, "result": {"message_id": 17 + index}})
@@ -830,7 +831,7 @@ class PRGateTest(JobsDirTest):
         events = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
         self.assertEqual(events[-1]["meta"]["trigger"], "owner")
 
-    def test_continuation_takes_over_and_approval_releases(self):
+    def test_continuation_takes_over_and_approval_starts_a_new_hold(self):
         holder = self.findings_left()
         new = job("next01", scope=["src/x.py"])
         continuation = job("cont01", continues={"pr": 193}, scope=["docs/**"])
@@ -842,6 +843,9 @@ class PRGateTest(JobsDirTest):
         self.assertEqual(self.startable()[0], [])
         continuation["pr_number"] = holder["pr_number"]
         dev_jobs.finish_job(continuation, "done", "ok", verdict="approve")
+        self.assertEqual(self.startable()[0], [])
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [continuation])
+        support.release_job("cont01", "lease", "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["next01"])
 
     def test_continue_by_branch_inherits_its_held_scope(self):
@@ -852,9 +856,9 @@ class PRGateTest(JobsDirTest):
         dev_jobs.claim(continuation)
         self.assertEqual(continuation["lease"], ["tests/**", "src/**"])
 
-    def test_failed_pr_and_needs_attention_hold_but_approved_pr_does_not(self):
+    def test_all_development_results_hold(self):
         for status, verdict, waits in (("failed", "approve", True), ("done", "needs attention", True),
-                                       ("done", "approve", False)):
+                                       ("done", "approve", True), ("cancelled", "changes", True)):
             with self.subTest(status=status, verdict=verdict):
                 dev_jobs.save_job(job("first1", status, pr_number=193, verdict=verdict))
                 dev_jobs.save_job(job("second"))
@@ -1154,7 +1158,19 @@ class AutoReleaseTest(JobsDirTest):
             out += [e for e in map(json.loads, p.read_text().splitlines()) if e.get("action") == "dev_job.release"]
         return out
 
-    def test_no_decision_releases_after_n_and_the_waiting_job_starts(self):
+    def test_default_hour_expires_before_a_late_continuation_claims(self):
+        self.assertEqual(leases.auto_release_minutes({"settings": {}}), 60)
+        holder = dict(self.hold(), verdict="approve")
+        dev_jobs.save_job(holder)
+        dev_jobs.save_job(job("cont01", continues={"pr": 229}, created="2026-12-05T01:48:00Z", scope=["docs/**"]))
+        deadline = dev_job_cards.parse_time(holder["finished"]).timestamp() + 3600
+        self.assertEqual(self.release(60, deadline - 1), [])
+        self.assertEqual(ids(self.release(60, deadline)), ["hold01"])
+        cont = dev_jobs.load_job("cont01")
+        dev_jobs.claim(cont)
+        self.assertEqual(cont["lease"], ["docs/**"])
+
+    def test_expiry_releases_files_and_the_waiting_job_starts(self):
         self.hold(trace_id="t_000000000000a229")
         dev_jobs.save_job(job("next01", scope=["src/x.py"]))
         self.assertEqual(self.release(now=self.now - 3 * 3600), [])  # 00:00: still inside the window
@@ -1166,13 +1182,13 @@ class AutoReleaseTest(JobsDirTest):
 
         with mock.patch.object(dev_jobs.dev_chat, "send", lambda tg, chat, text, *a, **k: sent.append((chat, text))), \
                 mock.patch.object(dev_job_gates.time, "time", lambda: self.now), \
-                mock.patch.object(leases, "auto_release_minutes", lambda cfg=None: 120):
+                mock.patch.object(leases, "legacy_hold_minutes", return_value=120):
             WorkerTest.run_main(self, steps, tg=support.FakeTelegram())
         self.assertEqual(seen["running"], ["next01"])
         self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "auto"})
         ((chat, text),) = sent
         self.assertEqual(chat, 77)
-        self.assertEqual(text, "🛠 Job hold01 lease released\nPR #229 had no decision for 2h, so overlapping jobs "
+        self.assertEqual(text, "🛠 Job hold01 lease released\nPR #229 held its files for 2h, so overlapping jobs "
                                "may start now. The PR may need a Sync later.")
         (event,) = [e for e in lease_events() if e["reason"] == "release" and e["trace_id"] == "t_000000000000a229"]
         self.assertEqual(event["meta"]["trigger"], "auto")
@@ -1204,7 +1220,7 @@ class AutoReleaseTest(JobsDirTest):
             with mock.patch.object(awake_holds, "sync", sync), \
                     mock.patch("devjobs.dev_job_worker.AWAKE"), \
                     mock.patch.object(dev_job_gates.time, "time", lambda: self.now - 3600), \
-                    mock.patch.object(leases, "auto_release_minutes", lambda cfg=None: 120), \
+                    mock.patch.object(leases, "legacy_hold_minutes", return_value=120), \
                     mock.patch.object(dev_jobs, "active_ids", lambda: []):
                 from devjobs import dev_job_worker
                 dev_job_worker.keep_awake(stop)
@@ -1268,9 +1284,9 @@ class AutoReleaseTest(JobsDirTest):
         self.assertEqual(self.release(minutes=0, now=self.now + 30 * 86400), [])
         self.assertEqual(dev_job_gates.awake_wanted(dev_jobs.list_jobs(), 0, now=self.now), ({}, {}))
         with mock.patch.object(host_config_mod(), "settings", lambda cfg=None: {"dev_jobs_auto_release_minutes": "0"}):
-            self.assertEqual(leases.auto_release_minutes(), 0)
+            self.assertEqual(leases.legacy_hold_minutes(), 0)
         with mock.patch.object(host_config_mod(), "settings", lambda cfg=None: {}):
-            self.assertEqual(leases.auto_release_minutes(), 120)
+            self.assertEqual(leases.legacy_hold_minutes(), 60)
 
     def test_keep_hold_flag_is_signed_and_inherited_by_continuations(self):
         def start(*extra):

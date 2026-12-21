@@ -11,7 +11,7 @@ is conservative: when it can't rule out a path both globs match, they overlap. A
 never a conflict.
 
 Scheduling (schedule(), lib/devjobs/dev_jobs.py main()): queue order is sync, continue, then new jobs, oldest first within each.
-A queued job starts when (a) fewer than max_parallel() jobs run (agent_settings.dev_jobs_parallel, default 2;
+A queued job starts when (a) fewer than max_parallel() jobs run (dev_jobs_parallel, default 2;
 1 = one job at a time), (b) no running job or other PR in the same repo holds an overlapping lease, and
 (c) when another job already runs: MemAvailable is at least min_free_mb() (agent_settings.dev_jobs_min_free_mb,
 default 1200 MB), read at least START_GAP after the last start so the first job's sessions show in it. A job that
@@ -49,12 +49,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import host_config
+from ra_common import user_settings
 from tracing import tracing
 
 WHOLE_REPO = "**"
-DEFAULT_PARALLEL = 2
 DEFAULT_MIN_FREE_MB = 1200  # MemAvailable needed to start a job while another runs (UNVERIFIED on the host)
-DEFAULT_AUTO_RELEASE_MINUTES = 120  # a held lease nobody decided on is released after this long (0 = never)
 START_GAP = 60  # s after a start before the memory reading counts for the next one
 WAIT_POLL = 5  # s between checks while a job waits for another
 GIT_LOCK_WAIT = 300  # s to wait for a repo's git lock
@@ -201,9 +200,15 @@ def int_setting(key, default, minimum, cfg=None):
         return default
 
 
+def _lease_limit(key, cfg):
+    """Use the bounded install setting offline or when inspecting an explicit config."""
+    installed = user_settings.dev_install_default(key, host_config.settings(cfg))
+    return installed if cfg is not None else host_config.operational_limit(key, installed)
+
+
 def max_parallel(cfg=None):
-    """agent_settings.dev_jobs_parallel: jobs at once (default 2; 1 = one at a time)."""
-    return int_setting("dev_jobs_parallel", DEFAULT_PARALLEL, 1, cfg)
+    """The next scheduling pass uses the current limit, without stopping running jobs."""
+    return _lease_limit("dev_jobs_parallel", cfg)
 
 
 def min_free_mb(cfg=None):
@@ -212,9 +217,15 @@ def min_free_mb(cfg=None):
 
 
 def auto_release_minutes(cfg=None):
-    """agent_settings.dev_jobs_auto_release_minutes: release a held lease nobody decided on after this long
-    (default 120; 0 = never)."""
-    return int_setting("dev_jobs_auto_release_minutes", DEFAULT_AUTO_RELEASE_MINUTES, 0, cfg)
+    """Pin the effective duration at claim, before the job starts work."""
+    return _lease_limit("dev_jobs_auto_release_minutes", cfg)
+
+
+def legacy_hold_minutes():
+    """Installed duration for holds from before the worker saved each job's limit."""
+    # Preserve existing deadlines even when the old install duration exceeds today's input range.
+    key = "dev_jobs_auto_release_minutes"
+    return int_setting(key, user_settings.REGISTRY[key].default, 0)
 
 
 def mem_available_mb(path=None):

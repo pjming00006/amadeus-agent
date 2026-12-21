@@ -80,10 +80,7 @@ host/lib/chat/chat_kind.py       group or private chat? the neutral port host co
 host/lib/chat/telegram_chat_ids.py  Telegram's chat id rule for chat_kind: a group's id starts with "-", a private chat's
                             is all digits
 host/lib/chat/dev_chat.py        /devchat here|off: group for job notices, PR sync cards and failed-job turns.
-                            Decision turns use it as a fallback. Delivery checks owner membership.
-host/lib/devjobs/dev_job_decision.py owner decisions on finished dev jobs, 4 h lease expiry and signed choices
-                            to continue, accept or release the files
-host/lib/prompts/job-decision.md    the read-only decision turn (findings in an untrusted block)
+                            Delivery checks owner membership.
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
 host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit, structured: a chat turn's
@@ -97,7 +94,7 @@ wake-bot/src/telegram_settings.py  Settings commands, signed agent requests and 
 wake-bot/src/cards.py           Send port for owner cards, command replies and notices: the neutral card and tap model
                                 (adapter picked by platform: cards.ADAPTERS; a bare chat id is Telegram's; none: refused)
 wake-bot/src/telegram_cards.py  Telegram adapter for the send port: buttons, taps, replies, long-answer split, group check, moved notice
-wake-bot/src/bridge_taps.py     The bridge's own buttons (chat, joblease, jobdecision, gcard, todo) on the neutral tap: checks, queue, wake
+wake-bot/src/bridge_taps.py     The bridge's own buttons (chat, joblease, gcard, todo) on the neutral tap: checks, queue, wake
 wake-bot/src/chats.py           Task destinations: platform + opaque chat id, their stored form and the chat-lookup port
                                 (adapter picked by platform; none for a platform without one)
 wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, a replaced group's new id
@@ -131,7 +128,7 @@ host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall`
 host/lib/prompts/host-tools/loops.md when to add, update and close Open loops items with `loops`
 host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conversation with `pr-sub`
 host/lib/prompts/pr-subscription.md  a read-only PR Subscription Feed turn: -facts.md (note, PR, event, compare
-                            range), -data.md (untrusted PR text and findings), -decision.md (before a subscribed decision)
+                            range), -data.md (untrusted PR text and findings)
 host/lib/prompts/pr-subscription-review.md  the exact reply offered only for an eligible pr.review event
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
@@ -286,7 +283,6 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
-                            also a finished job's decision card (report_decision, subscribed conversation or fresh decision route)
 host/lib/devjobs/pr_subscriptions.py  Subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
                             from the owner's chat turn, events from each pr_sync scan
                             and from a job's end (job_queue.finish_job), the PR pinned with root,
@@ -297,7 +293,7 @@ host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --bra
 host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription and decision turns
 host/lib/devjobs/pr_sub_turns.py      PR Subscription Feed, FYI card with Revoke, one read-only "prsub" turn per event in
                             the subscribing conversation, a separate command for a granted review of the pinned head,
-                            session resume and failure notices, PR context for a decision turn, NO_UPDATE, Revoke
+                            session resume and failure notices, NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND);
@@ -373,7 +369,7 @@ host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, cr
 host/lib/sandbox_net.py     egress proxy shared by sandboxed tools
 host/lib/sandbox_relay.py   relays sandbox TCP connections to the proxy's Unix socket
 host/lib/sandbox_review.py  builds the static review checklist for fetched code
-host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch; decide a paused job);
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch; set remaining rounds or stop);
                             lib/devjobs/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
                             session per fix round; generic job rules in lib/prompts/dev-job-rules.md + lib/prompts/review-rules.md,
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client
@@ -393,11 +389,11 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             lib/devjobs/dev_job_steps.py: publish and review stages;
                             lib/devjobs/dev_job_worker.py: the worker loop (one thread per job, restart after a
                             deploy once no job runs);
-                            lib/devjobs/dev_job_leases.py: parallel jobs (agent_settings.dev_jobs_parallel, default
+                            lib/devjobs/dev_job_leases.py: parallel jobs (dev_jobs_parallel, default
                             2) on file-scope leases (agent-dev --scope): scheduler (repo + glob overlap, memory gate),
                             lease widen/pause at pushes and syncs, per-job jobs/active/<id>
                             markers (agentctl, ra-sleep, /host), per-repo git lock /tmp/ra-git-<repo>.lock;
-                            lib/devjobs/dev_job_gates.py: unresolved PR leases, --after dependencies and owner releases
+                            lib/devjobs/dev_job_gates.py: open PR leases, --after dependencies and owner releases
                             (PR states from pr_sync rescans; job records stay signed while queued);
                             lib/devjobs/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
                             oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
@@ -499,8 +495,9 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
                             rebuilds from it). For Subscriptions, sign/verify/pin/note/end sub keep the binding,
                             observed heads, review eligibility and final PR event with root.
-                            `attest decision` binds a finished job's review point before
-                            `sign decision` / `check decision` take the owner's choice; the bridge kills a turn's detached leftovers at its end
+                            `control job` checks chat authority, `take job` checks stops and round changes,
+                            `review job` records and verifies published review digests
+                            The bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start
                             [--wait]/stop; root signs the request the wake-bot Lambda needs, src/gpu.py, signed.py

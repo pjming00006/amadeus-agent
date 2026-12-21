@@ -21,8 +21,10 @@ CARD_TTL = 86400
 NEVER = "never"  # the value of a setting with a `never` text that means "no limit" (e.g. never expire)
 
 
+MAX_DEV_ROUNDS = 5
 APPROVAL = "owner_approval"
 DIRECT = "owner_chat"
+RESET = object()  # Internal only. Signed requests use a reset flag instead of a value.
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class Setting:
     scope: str = ""
     commitment: str = ""
     never: str = ""  # set: the setting also takes NEVER, shown as "never (<this text>)"
+    purpose: str = ""  # otherwise use the label and quota scope
 
 
 REGISTRY = {}
@@ -62,9 +65,9 @@ def quota(label, default, minimum, maximum, scope, *, source="registry", commitm
                    default, source, minimum, maximum, scope=scope, commitment=commitment)
 
 
-def on_off(label):
+def on_off(label, purpose=""):
     return Setting(label, str, "exposure", APPROVAL, "next chat turn", "Use on or off.", "on",
-                   choices=("on", "off"))
+                   choices=("on", "off"), purpose=purpose)
 
 
 def days_or_never(label, default, minimum, maximum, scope, never):
@@ -74,39 +77,45 @@ def days_or_never(label, default, minimum, maximum, scope, never):
                    minimum=minimum, maximum=maximum, scope=scope, never=never)
 
 
-def display_count(label, default, minimum, maximum):
-    return Setting(label, int, "display", DIRECT, "next conversation list",
+def display_count(label, default, minimum, maximum, purpose="", *, effective="next conversation list"):
+    return Setting(label, int, "display", DIRECT, effective,
                    f"Use a whole number from {minimum} to {maximum}.", default,
-                   minimum=minimum, maximum=maximum)
+                   minimum=minimum, maximum=maximum, purpose=purpose)
 
 
 register({
     "timezone": Setting("Time zone", str, "scheduling", APPROVAL, "next turn, tool or new schedule",
                         "Use an IANA time zone such as Asia/Tokyo.", default_source="timezone",
-                        validator=owner_tz.valid),
+                        validator=owner_tz.valid, purpose="Local time for turns, tools and new schedules"),
 })
 
-# One row of number buttons. Titles are already capped at 40 characters when recorded.
+# Conversation lists have one row of number buttons. Recorded titles have at most 40 characters.
 CHAT_DISPLAY = {
-    "chats_recent_count": display_count("Recent conversations", 5, 1, 8),
-    "chats_title_chars": display_count("Conversation title characters", 15, 1, 40),
+    "dev_jobs_recent_count": display_count("Finished dev jobs", 5, 1, 20,
+                                          "Number of finished jobs shown after all running and queued jobs",
+                                          effective="next job list"),
+    "chats_recent_count": display_count("Recent conversations", 5, 1, 8,
+                                        "Number of recent conversations shown across chats"),
+    "chats_title_chars": display_count("Conversation title characters", 15, 1, 40,
+                                       "Characters shown per title in conversation lists"),
 }
 register(CHAT_DISPLAY)
 
 
 def policy(key):
-    """Only audited display preferences can skip a tap. Unknown policy never permits a write."""
+    """The trusted declaration is the only grant. Unknown policy never permits a write."""
     spec = REGISTRY.get(key) if isinstance(key, str) else None
     if not spec:
         raise ValueError("Unknown setting.")
     risk = getattr(spec, "risk", None)
-    if risk == APPROVAL or (risk == DIRECT and key in CHAT_DISPLAY and spec.category == "display"):
+    if risk in (APPROVAL, DIRECT):
         return risk
     raise ValueError("Unknown setting policy.")
 
 
 # Whole messages only. Keep the agent free to propose other wording for an owner tap.
 DISPLAY_REQUESTS = {
+    "dev_jobs_recent_count": r"set /jobs to show ([0-9]+) (?:finished|completed) jobs",
     "chats_recent_count": r"(?:set /chats to show ([0-9]+) (?:recent )?(?:chats|conversations)"
                           r"|\u8bf7?\u628a\s*/chats\s*\u6539\u6210\u663e\u793a(?:\u6700\u8fd1)?\s*([0-9]+)\s*\u4e2a(?:\u5bf9\u8bdd|\u804a\u5929))",
     "chats_title_chars": r"(?:set /chats title length to ([0-9]+)(?: characters)?"
@@ -114,19 +123,36 @@ DISPLAY_REQUESTS = {
 }
 
 
+def grant_value(value):
+    """Keep reset distinct even from a setting whose literal value is 'reset'."""
+    if value is RESET:
+        return "!reset"
+    return f"={value}" if isinstance(value, str) else str(value)
+
+
 def owner_request(text, date, order):
     """Bind an explicit request to its key, value and place among owner commands."""
     if type(date) is not int or type(order) is not int or date <= 0 or order < 0:
         return None
-    for key, phrase in DISPLAY_REQUESTS.items():
-        match = re.fullmatch(rf"(?:please )?(?:set {key} to ([0-9]+)|{phrase})[.\u3002]?", text, re.IGNORECASE)
+    for key, spec in REGISTRY.items():
+        try:
+            if policy(key) != DIRECT:
+                continue
+        except ValueError:
+            continue
+        name = re.escape(key)
+        raw = r"[0-9]+" if spec.value_type is int and not spec.never else r"[a-z0-9_+.-]+?"
+        phrase = DISPLAY_REQUESTS.get(key)
+        forms = rf"set {name} to ({raw})|(?P<reset>reset {name}(?: to default)?)"
+        if phrase:
+            forms += "|" + phrase
+        match = re.fullmatch(rf"(?:please )?(?:{forms})[.\u3002]?", text, re.IGNORECASE)
         if match:
             try:
-                value = parse(key, match[match.lastindex])
-                if policy(key) == DIRECT:
-                    return f"{key}/{value}/{date}/{order}"
+                value = RESET if match["reset"] else parse(key, match[match.lastindex])
             except ValueError:
                 return None
+            return f"{key}/{grant_value(value)}/{date}/{order}"
     return None
 
 
@@ -154,13 +180,23 @@ register({
     "model_gateway_max_inflight": quota("Hosted model calls", 4, 1, 16,
                                        "in flight at once per alias; more wait up to 2 min",
                                        category="resources", effective="next model request"),
-    "telegram_streaming": on_off("Telegram streaming"),
+    "telegram_streaming": on_off("Telegram streaming", "Show live reply previews and Stop across Telegram chats"),
     "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)",
                                source="gpu_runtime_hours", category="cost", effective="next GPU boot"),
     "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
     "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
-    "dev_review_rounds": quota("Dev review rounds", 3, 1, 10, "per new dev job; review-only jobs get one",
-                               effective="next dev job"),
+    "dev_review_rounds": quota("Dev review rounds", 3, 1, MAX_DEV_ROUNDS,
+                               "per job unless specified at start. Review-only jobs get one",
+                               effective="next job queued"),
+    "dev_jobs_parallel": quota("Parallel dev jobs", 2, 1, 4, "at once, subject to memory and file leases",
+                               source="dev_jobs_parallel", category="resources",
+                               effective="next queue check. Running jobs continue"),
+    "dev_job_timeout_minutes": quota("Dev job timeout", 120, 1, 240, "minutes across all rounds",
+                                     category="resources", effective="next job started"),
+    "dev_jobs_auto_release_minutes": quota("Dev job file hold", 60, 0, 1440,
+                                           "minutes after a run (0 disables expiry)",
+                                           source="dev_jobs_auto_release_minutes", category="resources",
+                                           effective="next job started. Existing holds keep their deadlines"),
     "tasks_max": quota("Tasks and to-dos", 20, 0, 500, "live, including those awaiting confirmation",
                        source="tasks_max", commitment="schedules"),
     "tasks_min_interval": quota("Recurring schedules", 15, 1, 1440, "minutes between scheduled runs, minimum",
@@ -183,8 +219,8 @@ register({
     "raw_log_retention_days": quota("Raw CLI logs", 30, 7, 365,
                                     "days each agent CLI's session logs are kept after their last change",
                                     category="retention", effective="next nightly cleanup"),
-    "feed_private": on_off("Feed in private chats"),
-    "feed_non_private": on_off("Feed in non-private chats"),
+    "feed_private": on_off("Feed in private chats", "Include the Feed in private chat prompts"),
+    "feed_non_private": on_off("Feed in non-private chats", "Include the Feed in non-private chat prompts"),
     # The open-loops board (host/lib/board/, docs/architecture/open-loops.md).
     "board_items_per_turn": quota("Open-loops board", 8, 0, 50, "items shown in each owner turn (0 turns it off)",
                                   category="tokens", effective="next owner turn"),
@@ -243,12 +279,14 @@ def limit_text(key, value):
     return f"{display_value(value)} {spec.scope}"
 
 
-def limit_lines(snapshot):
+def limit_lines(snapshot, *, compact=False):
     lines = []
     for key, (value, source) in snapshot.items():
         spec = REGISTRY[key]
         if spec.scope:
-            lines.append(f"{spec.label} · {limit_text(key, value)} ({source})\n{key}")
+            title = key if compact else spec.label
+            suffix = "" if compact else f"\n{key}"
+            lines.append(f"{title} · {limit_text(key, value)} ({source}){suffix}")
     return lines
 
 
@@ -277,10 +315,11 @@ def local_reset(epoch, zone):
     return datetime.fromtimestamp(epoch, zone).strftime("%a %b %d %H:%M %Z") if epoch is not None else None
 
 
-def host_value(key, loader, fallback=None):
+def host_value(key, snapshot, fallback=None):
     """Read an operational setting. Supply a fallback only where offline operation is intentional."""
     try:
-        return loader().effective(key)[0]
+        store, state = snapshot()
+        return store.effective(key, state)[0]
     except Exception:  # noqa: BLE001 (both SDK and configuration failures)
         if fallback is not None:
             return fallback
@@ -309,6 +348,16 @@ def validate(key, value):
             or (spec.validator and not spec.validator(value))):
         raise ValueError(spec.invalid_message)
     return value
+
+
+def dev_install_default(key, settings):
+    """Bound the original agent_settings strings the same way on the host and wake bot."""
+    spec = REGISTRY[key]
+    try:
+        value = int(str(settings.get(key, "")))
+    except ValueError:
+        return spec.default
+    return validate(key, max(spec.minimum, min(spec.maximum, value)))
 
 
 def host_config(ssm, name):
@@ -393,6 +442,8 @@ class Store:
                 return installed
         if spec.default_source == "registry":
             return validate(key, spec.default)
+        if key in ("dev_jobs_parallel", "dev_jobs_auto_release_minutes"):
+            return dev_install_default(key, self.defaults)
         value = self.defaults.get(spec.default_source, spec.default)
         if spec.never and value == NEVER:
             return value
@@ -409,7 +460,11 @@ class Store:
             state, _ = self.read()
         values = state.get("values", {})
         if key in values:
-            return validate(key, values[key]), "stored"
+            value = values[key]
+            # The old registry allowed up to ten. Bound reads only, never new writes.
+            if key == "dev_review_rounds" and type(value) is int:
+                value = min(value, MAX_DEV_ROUNDS)
+            return validate(key, value), "stored"
         return self.default(key), "default"
 
     def preferences(self):
@@ -426,6 +481,20 @@ class Store:
         if state is None:
             state, _ = self.read()
         return {key: self.effective(key, state) for key in REGISTRY}
+
+    def _target(self, key, change):
+        """Use the same default validation as an unset key, including pre-existing install caps."""
+        if change is not RESET:
+            return validate(key, change)
+        policy(key)
+        return self.default(key)
+
+    @staticmethod
+    def _update_override(state, key, change):
+        if change is RESET:
+            state.get("values", {}).pop(key, None)
+        else:
+            state.setdefault("values", {})[key] = change
 
     def check_change(self, key, value, state):
         if not REGISTRY[key].commitment:
@@ -458,7 +527,7 @@ class Store:
         self._set(key, value, tuple(order), proposal_order=(issued, request_id), base_etag=base_etag)
 
     def _set(self, key, value, order, *, proposal_order=None, base_etag=None):
-        validate(key, value)
+        target = self._target(key, value)
         with self.guard(key):
             state, etag = self.read()
             if proposal_order is not None:
@@ -469,24 +538,28 @@ class Store:
                 state["proposal_order"] = proposal_order
             if order <= tuple(state.get("command_order", ())) or order[0] < state.get("last_applied_at", 0):
                 raise ValueError("This settings command is out of date.")
-            self.check_change(key, value, state)
+            self.check_change(key, target, state)
             state["command_order"] = order
             state.get("pending", {}).pop(key, None)
-            state.setdefault("values", {})[key] = value
+            self._update_override(state, key, value)
             self.write(state, etag)
 
     def stage(self, key, value, request_id, issued, now, trace_id):
-        validate(key, value)
+        target = self._target(key, value)
         state, etag = self.read()
         order = (issued, request_id)
         if order <= tuple(state.get("proposal_order", ())):
             raise ValueError("This settings request is out of date.")
-        current = self.effective(key, state)[0]
-        if value == current:
+        current, source = self.effective(key, state)
+        if value is RESET and source == "default":
+            raise ValueError("This setting already follows the default.")
+        if value is not RESET and target == current:
             raise ValueError("That value is already in use.")
-        self.check_change(key, value, state)
-        proposal = {"id": request_id, "current": current, "value": value, "expires": now + CARD_TTL,
+        self.check_change(key, target, state)
+        proposal = {"id": request_id, "current": current, "value": target, "expires": now + CARD_TTL,
                     "trace_id": trace_id}
+        if value is RESET:
+            proposal["reset"] = True
         state["proposal_order"] = order
         state.setdefault("pending", {})[key] = proposal
         self.write(state, etag)
@@ -497,7 +570,10 @@ class Store:
         with self.guard(key) if apply else nullcontext():
             proposal = state["pending"][key]
             if apply:
-                value = validate(key, proposal["value"])
+                change = RESET if proposal.get("reset") else proposal["value"]
+                value = self._target(key, change)
+                if value != proposal["value"]:
+                    raise Conflict()  # The default changed since the owner saw the preview.
                 try:
                     self.check_change(key, value, state)
                 except CommitmentConflict:
@@ -506,6 +582,6 @@ class Store:
                     self.write(state, etag)
                     raise
                 state["last_applied_at"] = now
-                state.setdefault("values", {})[key] = value
+                self._update_override(state, key, change)
             state["pending"].pop(key)
             self.write(state, etag)

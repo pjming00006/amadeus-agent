@@ -87,11 +87,11 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         texts = self.tg.texts()
         self.assertIn("Review only: one review, no fixes or pushes.", "\n".join(texts))
         self.assertIn("Merge, then /deploy.", texts[-1])
-        self.assertIn("approved after 1 round(s)", texts[-1])
+        self.assertIn("approved after 1 round", texts[-1])
         self.assertIn("· review only", dev_jobs.describe(job))
 
     def test_findings_are_posted_and_left_to_the_author(self):
-        # Exceed both limits of the decision digest and put advisory findings after the cutoff.
+        # Keep long findings and the advisory findings at the end of a large report.
         findings, expected = [], []
         for i, grade in enumerate(["major"] * 21 + ["minor", "followup"], 1):
             issue = ("A long explanation. " * 30 if i == 1 else "") + f"The loop skips item {i}."
@@ -107,7 +107,7 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         self.assertIn("\n".join(expected), published)
         self.assertEqual(job["review_reports"], [{"round": 1, "head": job["review_commit"],
                                                   "verdict": "changes", "findings": expected}])
-        self.assertLess(len(job["review_history"][0]["findings"][0]), len(findings[0]["issue"]))
+        self.assertEqual(job["open_findings"][0]["issue"], findings[0]["issue"])
         last = self.tg.texts()[-1]
         self.assertIn("review has findings", last.splitlines()[0])
         self.assertIn("The review is on the PR. The PR's author pushes the fixes", last)

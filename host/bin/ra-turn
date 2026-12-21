@@ -20,8 +20,9 @@ only what that turn may ask for (ra_common/signed.py).
                                  followup/move in a follow-up's run
   sudo ra-turn sign job          a new dev job's record (JSON on stdin) -> its "signed" stamp; refused in a jobfail turn.
                                  Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
-  sudo ra-turn sign decision     agent-dev decide: the owner's choice for a finished dev job ({"job",
-                                 "choice"} on stdin) -> the signed decision; refused where `sign job` is
+  sudo ra-turn control job       authorize a stop or replace the remaining rounds from the owner's chat turn
+  sudo ra-turn take job          the worker checks for a stop or takes a pending round change once
+  sudo ra-turn review job        the worker records or verifies the latest published review digest for a PR
   sudo ra-turn sign sub          pr-sub subscribe / agent-dev start --subscribe: a new PR subscription (JSON on stdin)
                                  -> root's signed copy, kept in SECRETS_DIR/pr-subscriptions/<id>.json (the one that
                                  counts). Only from the owner's own chat turn (no recorded kind, a quiet one
@@ -42,8 +43,6 @@ only what that turn may ask for (ra_common/signed.py).
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
   sudo ra-turn inspect job       same check for a queued dependency wait, without consuming the job's run-once ID
-  sudo ra-turn attest decision   the worker records a finished review point or a checked acceptance head.
-  sudo ra-turn check decision    the worker checks the signed choice against that review point.
   sudo ra-turn continue job      sign a continuation of an already checked job (dev-job worker main process only)
   sudo ra-turn migrate job       verify a legacy checkpoint digest or remove the retired digests after migration
 
@@ -61,7 +60,7 @@ exactly that path as root (sudoers), next to the other ra-* tools. Runs as root:
 (-I); shared code (ra_common: host/rootlib) comes only from agentctl's root-owned copy in
 /usr/local/lib/remote-agent. Every begin/sign/check writes one action event (tool "ra-turn", ra_common/trace.py:
 kind and action only); a refused one also an activity event (journal: `journalctl -t ra-turn`), and so does a
-decision the runner applies ("job decide done", the owner's choice).
+round change or stop requested from chat.
 """
 
 import json
@@ -144,11 +143,10 @@ CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
 CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
 KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
-DECISION_DIR = os.path.join(SECRETS_DIR, "dev-jobs-decision-points")
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
 END_REASONS = ("revoked", "cancelled", "merged", "closed", "session_gone", "no_pr", "card_failed", "unverified")
-SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "decision", "ended", "dev_completed", "review_completed")
+SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended", "dev_completed", "review_completed")
 # note sub: step -> activity outcome. matched: a turn will look at it; the rest: what became of it.
 SUB_STEPS = {"matched": "started", "suppressed": "noop", "delivered": "sent", "silent": "noop", "failed": "failed",
              "skipped": "noop", "notice": "done"}
@@ -175,11 +173,21 @@ def prune_kept_jobs(now):
     """Remove expired Retry copies. A durable stamp remains usable without its copy."""
     files.ensure_dir(SECRETS_DIR)
     files.ensure_dir(KEPT_DIR)
+    seen = None
     for name in os.listdir(KEPT_DIR):
         p = os.path.join(KEPT_DIR, name)
         try:
-            if now - os.lstat(p).st_mtime > KEPT_MAX_AGE:
-                os.unlink(p)
+            if now - os.lstat(p).st_mtime <= KEPT_MAX_AGE:
+                continue
+            # An unclaimed durable job can wait indefinitely. Keep its control and the
+            # matching copy together until claim refreshes the copy and the worker polls.
+            jid = name.partition(".")[0]
+            if os.path.lexists(os.path.join(KEPT_DIR, f"{jid}.control")):
+                if seen is None:
+                    seen = checked_jobs()
+                if jid not in seen or now - seen[jid] <= KEPT_MAX_AGE:
+                    continue
+            os.unlink(p)
         except OSError:
             pass
 
@@ -218,6 +226,10 @@ def in_bridge_turn():
     """The process that ran sudo runs under one of the chat bridge's turns (ra_common/turn.py bridge_turns)."""
     turns = set(turn.bridge_turns(turn.bridge_main_pid()))
     return bool(turns) and bool(turns & set(turn.ancestry(os.getpid())))
+
+
+def owner_chat_turn():
+    return turn.kind_of(quiet=True) is None and not turn.detached() and in_bridge_turn()
 
 
 def sub_subject(kept):
@@ -277,21 +289,15 @@ def cmd_sign(what, stdin, now):
             if id_ in profiles and not profiles[id_].retired:
                 req["profile_name"] = profiles[id_].name
         out = signed.sign_task(load_key(), req, kind, now, task=turn.task_of())
-    elif what == "decision":
-        trace.trace(job=job_id_of({"id": req.get("job")}))
-        out = signed.sign_decision(load_key(), req, kind, now)
-        with approval.Lock(CHECKED_LOCK):
-            kept = read_decision(os.path.join(DECISION_DIR, out["job"]))
-            if "decision" in kept:
-                raise Refused("this job already has a decision")
-        trace.trace(choice=out["choice"])
     elif what == "sub":
         out = cmd_sign_sub(req, kind, now)
     else:
         trace.trace(job=job_id_of(req))
         out = sign_review(req, kind, now) if kind == grants.SUB_KIND else signed.sign_job(load_key(), req, kind, now)
-        prune_kept_jobs(now)
-        keep_job(req, out["iat"])
+        files.ensure_dir(SECRETS_DIR)
+        with approval.Lock(CHECKED_LOCK):
+            prune_kept_jobs(now)
+            keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -318,10 +324,8 @@ def cmd_verify_sub(stdin):
 def cmd_end_sub(stdin, now):
     trace.trace("turn.end_sub")
     bridge = turn.sudo_caller() == turn.bridge_main_pid()
-    if not bridge:
-        kind = turn.kind_of(quiet=True)
-        if kind is not None or turn.detached() or not in_bridge_turn():
-            raise Refused("only the chat bridge or the owner's own chat turn ends a subscription")
+    if not bridge and not owner_chat_turn():
+        raise Refused("only the chat bridge or the owner's own chat turn ends a subscription")
     req = read_stdin(stdin)
     sid = req.get("id") if isinstance(req.get("id"), str) and signed.SUB_ID(req["id"]) else None
     reason = req.get("reason") if req.get("reason") in END_REASONS else None
@@ -462,82 +466,89 @@ def cmd_check_job(stdin, now, *, inspect_only=False):
     return 0
 
 
-def decision_file(req):
-    jid, digest = req.get("job"), req.get("digest")
-    if not (isinstance(jid, str) and signed.JOB_ID(jid)
-            and isinstance(digest, str) and signed.HEX64(digest)):
-        raise Refused("the decision needs a job ID and review digest")
-    trace.trace(job=jid)
-    return os.path.join(DECISION_DIR, jid)
-
-
-def read_decision(path, digest=None):
+def job_control(jid):
+    path = os.path.join(KEPT_DIR, f"{jid}.control")
     if not os.path.lexists(path):
-        raise Refused("root has no record of this review point")
-    try:
-        kept = json.loads(files.read_private(path, DECISION_DIR, text=True))
-    except ValueError:
-        raise Failed("the saved review point is invalid") from None
-    if digest is not None and kept["digest"] != digest:
-        raise Refused("the saved review point changed")
-    return kept
+        return path, {}
+    return path, json.loads(files.read_private(path, KEPT_DIR, text=True))
 
 
-def cmd_attest_decision(stdin):
-    """Only the worker can attest the review snapshot and a later checked merge head."""
-    trace.trace("turn.attest_decision")
-    require_job_worker()
+def cmd_control_job(stdin, now, *, take):
+    """Only the owner requests a change. Only the worker consumes it."""
+    trace.trace("turn.take_job" if take else "turn.control_job")
     req = read_stdin(stdin)
-    path = decision_file(req)
-    files.ensure_dir(DECISION_DIR)
+    rounds = req.get("rounds")
+    if take:
+        require_job_worker()
+    elif not (rounds == "stop" and turn.sudo_caller() == turn.bridge_main_pid()) and not owner_chat_turn():
+        raise Refused("only the owner's chat turn can change a job")
+    jid = job_id_of(req)
+    trace.trace(job=jid)
     with approval.Lock(CHECKED_LOCK):
-        if "head" in req:
-            kept = read_decision(path, req["digest"])
-            head = req["head"]
-            if (kept.get("decision", {}).get("choice") != "accept" or not isinstance(head, str)
-                    or not signed.GIT_OID(head)):
-                raise Refused("a checked merge head needs a verified acceptance")
-            if "followups" in kept:
-                raise Refused("this acceptance already finished")
-            kept["head"] = head
-            if "followups" in req:
-                if type(req["followups"]) is not int or req["followups"] < 0:
-                    raise Refused("the acceptance needs a follow-up count")
-                kept["followups"] = req["followups"]
-        else:
-            if os.path.lexists(path):
-                raise Refused("root already recorded this review point")
-            if req["job"] not in checked_jobs():
+        seen = checked_jobs()
+        job = read_kept_job(jid)
+        if not job and not take and isinstance(req.get("queued"), dict):
+            # The Retry copy may already have expired before the owner sent the command.
+            job = req["queued"]
+            if signed.check_job(load_key(), job, now, seen) != jid:
+                raise Refused("no matching queued job")
+            keep_job(job, job["signed"]["iat"])
+        if not job or not job.get("trace_id") or job["trace_id"] != req.get("trace_id"):
+            raise Refused("no matching signed job")
+        path, control = job_control(jid)
+        if control and control.get("trace_id") != job["trace_id"]:
+            raise Refused("the saved control belongs to a different job")
+        if take:
+            if jid not in seen:
                 raise Refused("this job never ran")
-            if type(req.get("since")) is not int:
-                raise Refused("the review point needs a start time")
-            kept = {"digest": req["digest"], "since": req["since"]}
-        files.write_private(path, json.dumps(kept))
+            rounds = control.get("rounds") if control.get("pending") else None
+            if req.get("stop_only") and rounds != "stop":
+                rounds = None
+            if rounds is not None:
+                # Retain the allocation for a possible signed conflict continuation.
+                files.write_private(path, json.dumps(dict(control, pending=False)))
+        else:
+            if control.get("rounds") == "stop":
+                raise Refused("the job is stopping")
+            if rounds != "stop":
+                signed.check_rounds({"max_rounds": rounds})
+                if job.get("review_only") or job.get("sync"):
+                    raise Refused("only development jobs can change rounds")
+            if rounds == "stop" and jid not in seen:
+                # Retire the queued stamp so restoring the old queue file cannot restart it.
+                files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: now}), sort_keys=True))
+                if control:
+                    os.unlink(path)
+            else:
+                files.write_private(path, json.dumps({"trace_id": job["trace_id"], "pending": True, "rounds": rounds}))
+    trace.trace(rounds=rounds)
+    if not take:
+        activity.record("job", "control", "started", jid, "owner", "",
+                        {"rounds": rounds, "trace_id": trace.current_trace_id()}, tool="ra-turn")
+    print(json.dumps({"rounds": rounds}))
     return 0
 
 
-def cmd_check_decision(stdin, now):
-    trace.trace("turn.check_decision")
+def cmd_review_job(stdin):
+    """Keep only the latest worker-attested digest per PR, including approvals."""
+    trace.trace("turn.review_job")
     require_job_worker()
     req = read_stdin(stdin)
-    path = decision_file(req)
+    jid, key, digest = job_id_of(req), req.get("pr_key"), req.get("digest")
+    if jid == "other" or not all(isinstance(v, str) and signed.HEX64(v) for v in (key, digest)):
+        raise Refused("invalid review record")
+    record = req.get("record") is True
+    trace.trace(job=jid, stage="record" if record else "verify")
+    directory = os.path.join(SECRETS_DIR, "dev-jobs-reviews")
+    path = os.path.join(directory, key)
     with approval.Lock(CHECKED_LOCK):
-        kept = read_decision(path, req["digest"])
-        resume = "decision" in kept
-        if resume:
-            if kept["decision"]["choice"] != "accept" or req.get("decision") != kept["decision"]:
-                raise Refused("this decision was already used (a decision counts once)")
-            stamp = kept["decision"]
-        else:
-            stamp = req.get("decision")
-            signed.check_decision(load_key(), dict(req, since=kept["since"]), now, {})
-            kept["decision"] = stamp
-            files.write_private(path, json.dumps(kept))
-    trace.trace(choice=stamp["choice"], resume=resume)
-    if not resume:
-        activity.record("job", "decide", "done", req["job"], "owner", "", {"choice": stamp["choice"]}, tool="ra-turn")
-    print(json.dumps({"job": req["job"], "choice": stamp["choice"], "iat": stamp["iat"],
-                      "head": kept.get("head"), "followups": kept.get("followups")}))
+        if record:
+            if jid not in checked_jobs():
+                raise Refused("this job never ran")
+            files.ensure_dir(directory)
+            files.write_private(path, digest)
+        elif not os.path.lexists(path) or files.read_private(path, directory, text=True) != digest:
+            raise Refused("no matching published review")
     return 0
 
 
@@ -586,7 +597,11 @@ def cmd_continue_job(stdin, now):
             source = json.loads(files.read_private(path, KEPT_DIR, text=True))["job"]
         except (Failed, OSError, ValueError, KeyError, TypeError):
             raise Refused("root has no signed copy of the original job") from None
-        signed.check_continuation(source, child)
+        _, control = job_control(jid)
+        allocation = control.get("rounds") if control.get("trace_id") == source.get("trace_id") else None
+        if allocation == "stop":
+            raise Refused("the job was stopped")
+        signed.check_continuation(source, child, allocation=allocation)
         if job_id_of(child) in seen:
             raise Refused("this job already ran (a signature runs once)")
         out = signed.sign_job(load_key(), child, None, now)
@@ -609,9 +624,9 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or \
-        (cmd == "sign" and args in (["task"], ["job"], ["decision"], ["sub"])) or \
-        (cmd in ("check", "inspect", "verify", "continue", "migrate") and args == ["job"]) or \
-        (cmd in ("attest", "check") and args == ["decision"]) or (cmd in ("verify", "end", "pin", "note") and args == ["sub"])
+        (cmd == "sign" and args in (["task"], ["job"], ["sub"])) or \
+        (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review") and args == ["job"]) or \
+        (cmd in ("verify", "end", "pin", "note") and args == ["sub"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -622,7 +637,11 @@ def run(argv, stdin=None, now=None):
     if cmd == "sign":
         return cmd_sign(args[0], stdin, now)
     if cmd == "check":
-        return cmd_check_decision(stdin, now) if args == ["decision"] else cmd_check_job(stdin, now)
+        return cmd_check_job(stdin, now)
+    if cmd in ("control", "take"):
+        return cmd_control_job(stdin, now, take=cmd == "take")
+    if cmd == "review":
+        return cmd_review_job(stdin)
     if cmd == "inspect":
         return cmd_check_job(stdin, now, inspect_only=True)
     if cmd == "verify":
@@ -635,8 +654,6 @@ def run(argv, stdin=None, now=None):
         return cmd_note_sub(stdin)
     if cmd == "continue":
         return cmd_continue_job(stdin, now)
-    if cmd == "attest":
-        return cmd_attest_decision(stdin)
     if cmd == "migrate":
         return cmd_migrate_job(stdin)
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.RECORD_KINDS else None)
@@ -654,13 +671,13 @@ def run(argv, stdin=None, now=None):
 
 # A refusal -> one activity event (source, action) for the owner's log: an attempt the turn wasn't allowed.
 REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "queue"),
-                  "turn.sign_decision": ("job", "decide"), "turn.check_decision": ("job", "decide"),
+                  "turn.control_job": ("job", "control"), "turn.take_job": ("job", "control"),
                   "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
                   "turn.continue_job": ("job", "queue"), "turn.migrate_job": ("job", "run"),
                   "turn.sign_sub": ("github", "subscribe"), "turn.end_sub": ("github", "unsubscribe"),
                   "turn.pin_sub": ("github", "pr_pin"),
                   "turn.begin": ("chat", "turn")}
-REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked (a decide: the agent ran it)
+REFUSAL_ACTORS = {"run": "system", "retry": "owner"}
 
 
 def record_refusal(error):

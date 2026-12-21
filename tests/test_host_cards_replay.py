@@ -1,9 +1,9 @@
-"""Replay host cards, including the summary-first PR sync and job decision layouts.
+"""Replay host cards, including the summary-first PR sync layouts.
 
 Each case drives the real code (the pinned overview, the per-group conversation card, and notice() cards with
 buttons from pr_sync, job_failures and dev_job_gates) through telegram_notices.TelegramNotices and a Bot API
 client that only records. tests/fixtures/host_cards.json holds what the code at BASELINE asked Telegram to do,
-except for the PR sync and job decision cards, refreshed for their new layout. Original recording procedure:
+except for the PR sync cards, refreshed for their new layout. Original recording procedure:
 
     git archive <BASELINE> | tar -x -C "$(mktemp -d)"     (call that directory BASE)
     cp tests/test_host_cards_replay.py BASE/tests/
@@ -239,11 +239,6 @@ def notice_cases():
     notices.send_text(owner_notice.Origin(OWNER), text, buttons=buttons)
     cases["pr_sync conflicts card"] = client.take()
 
-    job = {"id": "ab12cd", "pr_url": "https://github.com/o/r/pull/76?a=1&b=<2>",
-           "decision": {"kind": "early", "round": 1, "state": "waiting", "findings": [f"major: {ODD}", "minor: 设置 `x`"]}}
-    notices.send_text(owner_notice.Origin(OWNER), job_failures.decision_card(job, "🛠 Job ab12cd needs a decision"),
-                      buttons=job_failures.decision_buttons(job, "accept"))
-    cases["job_failures decision card"] = client.take()
     notices.send_dev(OWNER, job_failures.notice("🛠 Job ab12cd not investigated", ("Limit", "3 per day"),
                                                 "Ask about it in chat, or tap Retry."), OWNER, ("job", "ab12cd"), None,
                      buttons=job_failures.retry_buttons("ab12cd"))
@@ -427,7 +422,7 @@ class SameAsBeforeTest(unittest.TestCase):
         self.assertIn("editMessageText", methods("group card refresh"))
         self.assertIn("unpinChatMessage", methods("group card pause (/overview off)"))
         self.assertTrue(any(p.get("chat_id") == SECOND for _, p in cases["group card migration"]))
-        for name in ("pr_sync conflicts card", "job_failures decision card", "job_failures retry card",
+        for name in ("pr_sync conflicts card", "job_failures retry card",
                      "dev_job_gates release card"):
             self.assertIn("reply_markup", cases[name][-1][1], name)
             self.assertEqual(cases[name][-1][1]["entities"][0]["type"], "bold", name)

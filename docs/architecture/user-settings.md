@@ -28,14 +28,16 @@ Host install refreshes the snapshot.
 
 ## Agent requests
 
-Only the [two conversation list preferences](../setup/user-settings.md#recent-conversations) are
-eligible for direct changes. Time zones affect schedules and quota windows. Feed and streaming
+Only the [conversation list preferences](../setup/user-settings.md#recent-conversations) and the
+[finished job count](../setup/user-settings.md#dev-jobs) declare `DIRECT`. The registry's risk field
+controls both set and reset. Unknown policies fail closed.
+Time zones affect schedules and quota windows. Feed and streaming
 switches affect what appears in chats or prompts. Quotas, resources, costs, retention, board
 context, compaction and handoff history all require a tap, including changes back to defaults.
 
 1. Intake matches a whole owner message against `owner_request` and checks the current webhook
    credential. Replies, quotes, forwarded text, files and commands grant no agent authority.
-   The bridge queue carries the exact key, value and owner message order for a match.
+   The bridge queue carries the exact key, value or reset marker, and owner message order for a match.
 2. Before sending the prompt, the bridge records that request through `ra-turn begin owner_text`.
    Root checks the live provider process and its bridge parent. Only a matching request from
    that process tree gets the original order and current settings ETag in the signed request.
@@ -43,13 +45,17 @@ context, compaction and handoff history all require a tap, including changes bac
 3. The bot verifies the signature. Both the request and the original message must be less than
    five minutes old for a direct change. The shared store checks the key's risk again,
    validates the value and compares both owner and proposal order. One conditional write saves
-   the value and replay markers and invalidates any older card for that key. The tool reports
+   or removes the override, records replay markers and invalidates any older card for that key. The tool reports
    success only on a matching save receipt.
 
 Other signed proposals stage a change. A signed Apply or Discard button binds the proposal, action
 and preview to the owner's private chat. Apply consumes the proposal in the same conditional write
 that updates the setting. The adapter checks the owner on commands and taps. Settings events record
 the setting name, outcome and trace IDs without recording values.
+
+A reset carries no replacement value. The bot resolves the current default and shows it on the
+signed card. Apply checks it again and refuses a changed default. Removing the override lets
+later defaults take effect even when the saved value matched the default at approval time.
 
 Operational limits use the same registry and conditional settings write. Rolling counters stay
 with their tools and keep their original windows. Schedule, follow-up, repo and GPU admission use
