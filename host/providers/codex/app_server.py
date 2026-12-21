@@ -117,9 +117,16 @@ TOOLS = {"commandExecution": "command_execution", "fileChange": "file_change",
 
 
 def restricted(decision):
-    # Only an unmoderated answer without display instructions can pass.
-    return decision is not None and (not isinstance(decision, dict) or decision.get("moderated") is not False
-                                     or decision.get("display") is not None)
+    """Codex 0.173.0 display v1. Chat can't add annotations or check trusted contacts."""
+    if decision is None:
+        return False
+    if not isinstance(decision, dict) or decision.get("moderated") is not False:
+        return True
+    display = decision.get("display")
+    return display is not None and not (
+        isinstance(display, dict) and type(display.get("version")) is int
+        and {"annotation": None, **display} == {
+            "mode": "show", "version": 1, "annotation": None, "trustedContacts": "skip"})
 
 
 def excluded(item):
@@ -131,7 +138,7 @@ def excluded(item):
 
 def item_event(kind, item):
     """Only copy fields used by the reply selector and the existing tool tracer."""
-    name, key = item["type"], identifier(item["id"])
+    name, key = item["type"], item["id"]
     if name == "agentMessage":
         mapped = dict(type="agent_message", id=key, text=item["text"], phase=item.get("phase"))
     elif name in TOOLS:
@@ -204,7 +211,7 @@ class Client:
         self.pending = []
         self.previous_turns = set()
         self.usage = None
-        self.closed_items = set()
+        self.closed_items = {}
         self.failure = None
 
     def send(self, **message):
@@ -330,7 +337,7 @@ class Client:
                 if isinstance(decision, dict) and isinstance(decision.get("item_id"), str):
                     self.active = True
                     if restricted(decision):
-                        self.closed_items.add(decision["item_id"])
+                        self.restrict(decision["item_id"])
             elif method == "item/agentMessage/delta":
                 self.active = True
                 if data["itemId"] in self.closed_items:
@@ -357,24 +364,35 @@ class Client:
             elif method.startswith(("item/", "hook/")):
                 self.active = True
 
+    def restrict(self, key):
+        self.closed_items[key] = None
+        emit("item.restricted", id=key)
+
     def item(self, item, done):
         if item["type"] == "userMessage":
             return
         self.active = True
         key = identifier(item["id"])
+        assistant = item["type"] == "agentMessage"
+        if assistant and excluded(item):
+            self.restrict(key)
+            return
         if key in self.closed_items:
             return
-        if item["type"] == "agentMessage" and excluded(item):
-            # Keep this ID private even if the completion drops the exclusion.
-            self.closed_items.add(key)
-            return
         if done:
-            self.closed_items.add(key)
-        item_event("item.completed" if done else "item.started", item)
+            self.closed_items[key] = item if assistant else None
+        if assistant:
+            emit("item.preview", id=key, text=item["text"], done=done)
+        else:
+            item_event("item.completed" if done else "item.started", item)
 
     def finish(self, turn):
         for item in turn["items"]:
             self.item(item, True)
+        # A later restriction can still remove a completion from the ordered reply.
+        for item in self.closed_items.values():
+            if item:
+                item_event("item.completed", item)
         if turn["status"] == "completed":
             emit("turn.completed", usage=self.usage)
             return 0

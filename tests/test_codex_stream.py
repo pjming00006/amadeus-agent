@@ -12,7 +12,7 @@ import support
 from test_chat_fallback import GATEWAY_ADMISSION_REFUSAL
 from test_live_reply import Client
 from test_local_provider import GatewayChatHarness
-from chat import chat_reply, chat_turn, live_reply, owner_notice, telegram_preview, turn_core
+from chat import chat_reply, chat_turn, live_reply, owner_notice, provider_progress, telegram_preview, turn_core
 from ra_common.user_settings import Store
 
 TRACE = "t_0123456789abcdef"
@@ -145,6 +145,9 @@ if sys.argv[1] == "exec":
         send(type="item.completed", item=dict(id="cmd", type="command_execution", command="pwd",
              status="completed" if details["tool"] != "denied" else "declined", exit_code=0))
     send(type="item.completed", item=dict(id="item_0", type="agent_message", text="Ordinary answer."))
+    if scenario == "unsupported_stop":
+        (home / "running").touch()
+        signal.pause()
     send(type="turn.completed")
     sys.exit()
 assert sys.argv[-3:] == ["app-server", "--listen", "stdio://"]
@@ -298,15 +301,36 @@ for i, parts in enumerate([("<thi", "nk>hidden"), ("password=", "hidden"), ('{"i
         notify("item/agentMessage/delta", itemId=key, delta=part)
     item("completed", type="agentMessage", id=key, text="".join(parts), phase="commentary")
 answer = dict(type="agentMessage", id="msg_7", phase=None if os.environ.get("RA_GATEWAY_API_KEY") else "final_answer")
+show = dict(mode="show", version=1, trustedContacts="skip")
+hide = dict(mode="hide", version=1, replacement=dict(kind="wellbeingPromptHelpline"))
+block = dict(mode="block", version=1, reason=dict(kind="protection", protectionType="test"))
+def decide(key, **decision):
+    notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id=key, **decision)))
+
+if scenario.startswith("queued_"):
+    pending = answer | dict(id="pending")
+    item("started", **pending, text="")
+    notify("item/agentMessage/delta", itemId="pending", delta="Queued text.")
+    if scenario == "queued_item":
+        item("completed", **pending, text="Queued text.", moderation=dict(moderated=False, display=hide))
+    else:
+        if scenario == "queued_completed":
+            item("completed", **pending, text="Queued text.")
+        decide("pending", moderated=False, display=block)
+    notify("item/agentMessage/delta", itemId="pending", delta="hidden")
+    item("completed", **pending, text="Queued text.")
+    while not (home / "next").exists():
+        select.select([], [], [], .01)
 if scenario == "moderation":
     for index, decision in enumerate([
-        dict(moderated=True),
-        dict(moderated=False, display=dict(mode="hide", version=1, replacement=dict(kind="wellbeingPromptHelpline"))),
-        dict(moderated=False, display=dict(mode="show", version=1, trustedContacts="skip")),
+        dict(moderated=True, display=show), dict(moderated=False, display=hide), dict(moderated=False, display=block),
+        dict(moderated=False, display=dict(show, annotation=dict(kind="wellbeingHelpline", subject="answer"))),
+        dict(moderated=False, display=dict(show, trustedContacts="check")),
+        dict(moderated=False, display=dict(show, version=2)), dict(moderated=False, display=dict(show, mode="unknown")),
     ]):
         key = f"target{index}"
         item("started", **(answer | dict(id=key)), text="")
-        notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id=key, **decision)))
+        decide(key, **decision)
         notify("item/agentMessage/delta", itemId=key, delta="This is hidden.")
         # Even a completion that omits the marker must stay private.
         item("completed", **(answer | dict(id=key)), text="This is hidden.")
@@ -315,12 +339,14 @@ if scenario == "moderation":
     for other in (dict(threadId="child"), dict(turnId="old")):
         notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id="msg_7", moderated=True)),
                **other)
-    notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id="other", moderated=True)))
-    notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id="msg_7", moderated=False)))
+    decide("msg_7", moderated=False, display=show)
+    answer["moderation"] = dict(moderated=False, display=dict(show, annotation=None))
 for other in ({"threadId":"child"}, {"turnId":"old"}, {"itemId":"call_1"}):
     notify("item/agentMessage/delta", **(dict(itemId="msg_7", delta="hidden") | other))
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 notify("item/agentMessage/delta", itemId="msg_7", delta="The answer ")
+if scenario.startswith("queued_"):
+    decide("pending", moderated=True)
 notify("item/agentMessage/delta", itemId="msg_7", delta="is growing.")
 while not (home / "release").exists():
     if select.select([sys.stdin], [], [], .01)[0]:
@@ -353,8 +379,9 @@ class CodexStreamTest(GatewayChatHarness):
         publish = telegram_preview.Preview.publish
 
         def record(preview, kind, text, message=None):
-            self.updates.append((kind, text))
-            publish(preview, kind, text, message)
+            with preview.condition:
+                publish(preview, kind, text, message)
+                self.updates.append((kind, text))
 
         self.enterContext(patch.object(telegram_preview.Preview, "publish", record))
 
@@ -398,9 +425,9 @@ class CodexStreamTest(GatewayChatHarness):
                     if proc.poll() is None:
                         turn.abort()
 
-    def wait_for_answer(self, proc):
+    def wait_for_draft(self, proc, text="The answer is growing."):
         deadline = time.monotonic() + 6
-        while not any(p.get("text") == "The answer is growing." for p in self.client_api.delivered):
+        while not any(p.get("text") == text for p in self.client_api.delivered):
             if proc.poll() is not None:
                 self.fail(proc.communicate())
             self.assertLess(time.monotonic(), deadline, self.client_api.calls)
@@ -414,9 +441,9 @@ class CodexStreamTest(GatewayChatHarness):
         self.assertNotIn("hidden", out + err)
         return json.loads(out)
 
-    def check_route(self, provider):
-        with self.run_chat(provider) as (turn, proc):
-            self.wait_for_answer(proc)
+    def check_route(self, provider, scenario="normal"):
+        with self.run_chat(provider, scenario=scenario) as (turn, proc):
+            self.wait_for_draft(proc)
             observed = turn.preview.last[1]
             result = self.finish(proc)
             self.assertEqual(result["session_id"], SESSION)
@@ -428,6 +455,7 @@ class CodexStreamTest(GatewayChatHarness):
             self.assertEqual(reply.final, "The answer is growing. **Done.**")
             turn.preview.resolved(reply.final)
             self.assertEqual(turn.preview.stats["first_answer_ms"], observed)
+            self.assertIn("first_progress_ms", turn.preview.stats)
             final, process = turn_core.answer_of(reply)
             turn.preview.finalize(owner_notice.Origin(42), final, process=process)
         sent, = [p["text"] for m, p, _ in self.client_api.calls if m == "sendMessage"]
@@ -461,7 +489,7 @@ class CodexStreamTest(GatewayChatHarness):
                          [(provider, "shell", "ok"), (provider, "mcp", "ok"), (provider, "shell", "denied")])
         self.assertTrue(all(e["trace_id"] == TRACE for e in traces))
         self.assertTrue(any(e.get("action") == "bridge.app_server" and e["outcome"] == "ok" for e in traces))
-        self.assertEqual(self.updates, [("progress", "Checking now."), ("answer", "The answer "),
+        self.assertEqual(self.updates, [("answer", "Checking now."), ("answer", "The answer "),
                                         ("answer", "is growing.")])
         self.assertNotIn("hidden", str((traces, self.client_api.calls)))
         self.assertNotIn("The answer", str(traces))
@@ -476,19 +504,48 @@ class CodexStreamTest(GatewayChatHarness):
         self.check_route("deepseek")
 
     def test_targeted_moderation_retires_only_the_matching_answer(self):
-        with self.run_chat(scenario="moderation") as (_, proc):
-            self.wait_for_answer(proc)
-            reply = self.finish(proc)
-        self.assertEqual(reply["texts"], ["Checking now.", "The answer is growing. **Done.**"])
-        self.assertEqual(self.updates, [("progress", "Checking now."), ("answer", "The answer "),
-                                        ("answer", "is growing.")])
-        self.assertNotIn("hidden", str((self.traces(), self.client_api.calls)))
+        self.check_route("codex", "moderation")
+
+    def test_restriction_before_flush_clears_only_the_pending_answer(self):
+        start = telegram_preview.Preview.start
+        for scenario in ("queued_notice", "queued_item", "queued_completed"):
+            self.updates.clear()
+            self.client_api.delivered.clear()
+            with self.subTest(scenario=scenario), patch.object(telegram_preview.Preview, "start"), \
+                    self.run_chat(scenario=scenario) as (turn, proc):
+                preview = turn.preview
+                with preview.condition:
+                    self.assertTrue(preview.condition.wait_for(
+                        lambda p=preview: ("answer", "Queued text.") in self.updates and not p.text, timeout=5))
+                    self.assertEqual(preview.answer, "")
+                start(preview, retried=True)
+                self.wait_for_draft(proc, telegram_preview.WORKING)
+                draft = self.client_api.delivered[0]
+                self.assertEqual(draft["text"], telegram_preview.WORKING)
+                self.assertTrue(draft["can_stop"])
+                (self.tmp / "next").touch()
+                self.wait_for_draft(proc)
+                reply = self.finish(proc)
+                self.assertEqual(reply["texts"], ["Checking now.", "The answer is growing. **Done.**"])
+                self.assertNotIn("Queued text.", str(self.client_api.calls))
+                (self.tmp / "next").unlink()
+                (self.tmp / "release").unlink()
+
+    def test_gap_blocks_new_text_but_still_clears_the_pending_snapshot(self):
+        messages = provider_progress.Messages(str(support.ROOT / "host/providers/codex/progress.py"))
+        messages.accept('{"type":"item.preview","id":"one","text":"","done":false}')
+        delta = '{"type":"item.delta","id":"one","delta":"Part."}'
+        self.assertEqual(messages.accept(delta), "partial 1 Part.")
+        messages.missing()
+        self.assertIsNone(messages.accept(delta))
+        self.assertEqual(messages.accept('{"type":"item.restricted","id":"one"}'), "clear 1")
 
     def test_exec_and_stream_permissions(self):
         for session in ("", SESSION):
             for scenario, outcome in (("permissions", "allowed"), ("automatic", "reviewed")):
                 for enabled in (False, True):
                     with self.subTest(session=session, scenario=scenario, enabled=enabled):
+                        self.updates.clear()
                         (self.tmp / "calls").unlink(missing_ok=True)
                         with self.run_chat(session=session, scenario=scenario, enabled=enabled) as (_, proc):
                             reply = self.finish(proc)
@@ -508,6 +565,7 @@ class CodexStreamTest(GatewayChatHarness):
                             self.assertEqual("resume" in calls[-2]["argv"], bool(session))
                             self.assertFalse(any(c.get("method", "").startswith("thread/") for c in calls))
                             self.assertEqual(reply["text"], "Ordinary answer.")
+                            self.assertEqual(self.updates, [])
 
     def test_unverified_permissions_use_original_exec_before_dispatch(self):
         for session in ("", SESSION):
@@ -546,7 +604,7 @@ class CodexStreamTest(GatewayChatHarness):
             session = self.finish(proc)["session_id"]
         (self.tmp / "release").unlink()
         with self.run_chat(session=session) as (turn, proc):
-            self.wait_for_answer(proc)
+            self.wait_for_draft(proc)
             turn.abort("owner_stop")
             proc.communicate(timeout=6)
         deadline = time.monotonic() + 4
@@ -584,11 +642,27 @@ class CodexStreamTest(GatewayChatHarness):
                 if scenario in ("unsupported", "rules"):
                     self.assertEqual(calls[-1]["prompt"].strip(), "hidden prompt")
                     self.assertEqual(result["text"], "Ordinary answer.")
+                    self.assertEqual(self.updates, [])
                 else:
                     self.assertTrue(result["error"])
                 (self.tmp / "calls").unlink()
         self.assertTrue(any(e.get("reason") == "transport" for e in self.traces()))
         self.assertNotIn("hidden", str((self.traces(), self.client_api.calls)))
+
+    def test_stop_during_exec_fallback(self):
+        with self.run_chat(scenario="unsupported_stop") as (turn, proc):
+            deadline = time.monotonic() + 6
+            while not (self.tmp / "running").exists() or not self.client_api.delivered:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            draft = self.client_api.delivered[0]
+            self.assertEqual(draft["text"], telegram_preview.WORKING)
+            self.assertTrue(draft["can_stop"])
+            self.assertTrue(turn.stop_control.matches(str(draft["draft_id"]), None))
+            turn.abort("owner_stop")
+            proc.communicate(timeout=6)
+        self.assertEqual(self.updates, [])
+        self.assertFalse(any(m == "sendMessage" for m, _, _ in self.client_api.calls))
 
     def test_retry_requires_a_matching_error_code_and_message(self):
         for scenario, expected in (("model", "model_refused"), ("overloaded", "capacity"), ("unsupported_quoted", None),

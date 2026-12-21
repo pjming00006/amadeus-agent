@@ -21,33 +21,46 @@ def progress(event):
 
 
 class Partials:
-    """Only the open assistant item can grow. Completions still go through progress()."""
+    """Only App Server supplies live items. Exec completions belong to the ordered parser."""
 
     def __init__(self, limit):
         self.limit = limit
-        self.seen = set()
+        self.numbers = {}
         self.key = None
         self.finished = False
 
     def update(self, event, selected, completed):
-        kind = event.get("type")
-        if kind in ("turn.completed", "turn.failed"):
-            self.finished = True
+        kind, key = event.get("type"), event.get("id")
+        if selected or kind in ("turn.completed", "turn.failed"):
+            self.finished = True  # no previews from the ordered transcript, including exec fallback
         if self.finished:
             return None
+        if kind == "item.restricted" and key in self.numbers:
+            if key == self.key:
+                self.key = None
+                self.text = self.sent = ""
+            return self.numbers[key], None
         if kind in ("item.started", "item.completed"):
-            previous, self.key = self.key, None
-            item = event["item"]
-            key = item.get("id")
-            if previous and previous == key and selected and self.sent and selected[1].startswith(self.sent):
-                # Re-send only the last screened snapshot. A longer completion is
-                # authoritative for delivery, but mustn't reset first-answer timing.
-                return len(self.seen), self.sent
-            if (kind == "item.started" and public(item) and isinstance(key, str) and 0 < len(key) <= 256
-                    and key not in self.seen and len(self.seen) < self.limit):
-                self.seen.add(key)
-                self.key, self.text, self.sent = key, item["text"], ""
-        elif kind == "item.delta" and self.key and event.get("id") == self.key:
+            self.key = None  # tool boundary
+        if kind == "item.preview":
+            if key not in self.numbers:
+                if len(self.numbers) >= self.limit:
+                    return None
+                self.numbers[key] = len(self.numbers) + 1
+            elif not event["done"]:
+                self.key = None
+                return None
+            text = event["text"]
+            if event["done"]:
+                if key == self.key:
+                    self.key = None
+                    if self.sent and text.startswith(self.sent):
+                        return self.numbers[key], self.sent
+                if len(text) <= 4096 and text.strip() and public_text.allowed(text):
+                    return self.numbers[key], text
+            else:
+                self.key, self.text, self.sent = key, text, ""
+        elif kind == "item.delta" and self.key and key == self.key:
             delta = event.get("delta")
             if not isinstance(delta, str) or len(self.text) + len(delta) > 4096:
                 self.key = None
@@ -57,5 +70,5 @@ class Partials:
                 self.key = None
             elif delta and self.text.strip() and public_text.ready(self.text, partial=True):
                 self.sent = self.text
-                return len(self.seen), self.text
+                return self.numbers[key], self.text
         return None

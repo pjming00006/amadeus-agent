@@ -46,9 +46,12 @@ class Messages:
                 snapshot = self.partials.update(event, selected, self.messages)
                 if self.partials.finished:
                     return None
-                if snapshot and not self.gap:
+                if snapshot:
                     number, text = snapshot
-                    return f"partial {number} {text}"
+                    if text is None:
+                        return f"clear {number}"  # a gap blocks text, never a withdrawal
+                    if not self.gap:
+                        return f"partial {number} {text}"
             if selected is None:
                 return None
             key, text, final = selected  # identity, optional progress, final candidate

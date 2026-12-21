@@ -386,6 +386,8 @@ refusals never authorize replay.
 For each public fragment the relay sends `partial <number> <text>` with the screened prefix
 so far. The number identifies a message within this attempt. The reader can catch up after a dropped
 datagram. It forwards only new text to `answer_delta` and skips the matching completed copy.
+`clear <number>` drops that message from the reader and the next preview update,
+including refreshes and retries. Stop stays available. A newer message keeps its own text.
 The existing `delta <sequence> <text>` form starts at zero for a single answer. A gap retires that
 stream. If the relay loses raw events, the wrapper marks the stream incomplete to block automatic replay.
 
@@ -425,7 +427,8 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
   Resume lets the server restore the saved roots. The client checks the complete set and the
   sandbox's writable folders, network access and temporary directory settings before dispatch.
 - Startup failure, named permissions or any mismatch uses the original exec command with the
-  prompt still on stdin. That turn loses live text.
+  prompt still on stdin. Exec lacks item visibility information. It keeps Stop and normal final
+  delivery, including Earlier messages, and skips assistant text previews.
   Once `turn/start` can have reached the server, a disconnect or missing reply ends the attempt.
   Every interactive path requires a recognized refusal before work for an automatic profile switch.
   This includes previews switched off and failures to start the preview socket or reader.
@@ -442,19 +445,23 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
   lost connection can trigger an availability notice without authorizing another model run.
 - Stop signals the whole process group. The adapter also requests `turn/interrupt` while the turn ID
   and pipe are available, closes stdin and reaps the server. The group kill deadline still applies.
-- Only `item/agentMessage/delta` for the open assistant item on this thread and turn feeds partials.
+- Live fragments come only from `item/agentMessage/delta` for the open assistant item on this thread and turn.
   The [pinned v2 schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json)
   identifies each delta by `threadId`, `turnId` and `itemId`. Models can omit the message phase.
   A [moderation decision](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/session/turn.rs#L3696-L3702)
-  can arrive separately in `turn/moderationMetadata`. A restriction on the matching item stops
-  further previews and excludes its completion. The filter also skips explicit display instructions,
-  including `show`, so it can omit an otherwise public answer.
-  Completed items supply the answer and Earlier messages. Tool items go through the existing tracer.
+  can arrive separately in `turn/moderationMetadata`. Both paths follow the
+  [pinned display contract](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/items/display.rs#L50-L97).
+  Ordinary public answers and unmoderated v1 `show` with no annotation and `trustedContacts: skip`
+  can stream. Hide, block, required protections and unknown or conflicting instructions stop
+  that item, clear its pending preview and exclude it from the reply. Replacing a preview already
+  visible or in flight is best effort.
+  At turn end the adapter passes the remaining completed messages to the ordered reply parser.
+  Tool items go straight to the existing tracer.
   `thread/tokenUsage/updated` supplies thread totals. The usual post-turn observation still supplies
   context and per-turn cost. Live text never comes from stored sessions.
 - `bridge.app_server` records duration and a fixed failure reason. A buffered model or gateway may
-  supply only a completed message. Short answers can finish between preview updates. The relay
-  never splits a completed answer into simulated fragments.
+  supply only a completed message. It gets one numbered snapshot. Short answers can finish
+  between preview updates.
 
 Check the
 [Claude stream flags](https://code.claude.com/docs/en/cli-reference),
