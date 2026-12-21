@@ -277,7 +277,10 @@ class SettingsTest(unittest.TestCase):
         original = self.objects.body
         with mock.patch.object(self.objects, "put_object", side_effect=OSError):
             result = self.tap(card)
-        self.assertNotIn("Default restored", result["body"])
+        method, toast = self.sent[-1]
+        self.assertEqual(method, "answerCallbackQuery")
+        self.assertEqual(toast["text"], "Settings storage is unavailable.")
+        self.assertEqual(result["body"], "ok")  # Leave the card available for retry.
         self.assertEqual(self.objects.body, original)
         self.assertEqual(support.LAMBDA_ACTIVITY[-1]["outcome"], "failed")
         self.assertIn("300000 (stored)", self.tool("get", key)[1])
