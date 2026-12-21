@@ -194,7 +194,7 @@ class RepoCheckAfterSyncTest(JobTest):
         return [merge_main(), step, "merged"]
 
     def test_stop_after_sync_turn_skips_the_check(self):
-        self.steps = self.synced(self.slow_check(lambda: (self.tmp / "jobs/abcdef.cancel").write_text("")))
+        self.steps = self.synced(self.slow_check(lambda: dev_jobs.request_cancel("abcdef")))
         job = self.run_job()
         self.assertEqual(job["status"], "cancelled")
         self.assertEqual(checks("sync"), [])
@@ -309,6 +309,29 @@ class RepoCheckAfterDevTurnTest(JobTest):
         self.assertEqual(len(checks("dev")), 1)
         self.assertEqual(self.sh(self.origin, "show", f"{job['branch']}:check.txt"), "ok")
         self.assertEqual(job["dev_sessions"], ["s1", "s3", "s4"])
+
+    def test_stopped_fix_is_checked_on_resume_before_push(self):
+        self.steps = [self.dev(), REVIEW_CHANGES,
+                      [self.commit("unpublished fix"), lambda cwd: dev_jobs.request_cancel("abcdef"), "fixed"]]
+        stopped = self.run_job()
+        self.assertEqual(stopped["status"], "cancelled")
+        self.assertFalse(checks("fix"))
+        self.assertNotIn("unpublished fix", self.origin_log(stopped["branch"]))
+        support.FakeGitHub.prs = self.gh.created_prs
+        self.calls.clear()
+        self.steps = [REVIEW_APPROVE]
+        push = dev_jobs.Runner.push_branch
+
+        def checked_push(runner, *args, **kwargs):
+            self.assertEqual([e["outcome"] for e in checks("fix")], ["ok"])
+            return push(runner, *args, **kwargs)
+
+        with mock.patch.object(dev_jobs.Runner, "push_branch", checked_push):
+            resumed = self.run_job(id="second", continues={"pr": 7}, max_rounds=1)
+        self.assertEqual(resumed.get("verdict"), "approve", resumed.get("error"))
+        self.assertEqual(self.origin_log(stopped["branch"])[0], "unpublished fix")
+        self.assertEqual(self.roles(), ["review"])
+        self.assertIn(self.CHECK_LINE + "`make validate` passed", self.calls[0][0])
 
     def test_fix_turn_without_commits_is_not_checked_again(self):
         self.steps = [self.dev(), REVIEW_CHANGES, PR_BODY.format(what="described"), REVIEW_APPROVE]

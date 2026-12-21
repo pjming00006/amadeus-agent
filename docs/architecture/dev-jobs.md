@@ -171,10 +171,10 @@ two jobs plus two chat turns, hence the memory gate below.
   job reaches files held by an open PR, it waits for any running holders, pushes its branch and ends.
   An existing PR keeps its own lease and Release action. Files borrowed for that push stay with their holders.
   The worker saves a branch with no PR as-is.
-  The worker queues a fresh signed continuation with the same task, account, agent and scope and an
-  `--after` dependency on the holder. The notice names the PR and the new job ID. The continuation can start
-  after the holder's PR merges. It shows `Blocked` if that PR closes unmerged. This also applies if a
-  running holder ends with an open PR. A development continuation reviews the saved branch with only
+  The worker queues a signed continuation with the same task, account, agent and scope. The notice
+  names the PR and the new job ID. This continuation waits for the holder's PR to merge, even if the
+  owner stops the holder or releases its files. Closing the PR unmerged blocks it. An explicit
+  `--after` still blocks on a cancelled job. A development continuation reviews the saved branch with only
   the remaining rounds. A Sync continuation reviews a prepared merge against the base it merged.
   The final check syncs and reviews again if the current default branch conflicts. `/stopjob ID` cancels it.
   A blocked salvage push leaves the commits on the local branch. Files inside the
@@ -265,17 +265,20 @@ adds `Salvaged:` and the link. Salvage errors go to the job log and never replac
 
 **Continuing a PR.** `agent-dev start --continue PR_OR_BRANCH` queues a job with `continues` set. The
 worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
-branch that is on origin (never the default branch), checks the branch out in the job's worktree (a local
-branch left by an earlier job is kept if it's ahead, and pushed). With GitHub write credentials it reuses the
-open PR targeting the default branch or opens one with the task, existing commits and diff summary.
+branch that is on origin (never the default branch) and checks it out in the job's worktree. If a stopped
+fix left local commits ahead of origin, the runner checks them before pushing and gives the reviewer
+the result. With GitHub write credentials it reuses the open PR targeting the default branch or opens
+one with the task, existing commits and diff summary.
 An existing PR targeting a different branch stops the job. If creation fails, the worker
 looks again for an open PR before reporting the error with a compare link and a retry command. Without
 credentials, continue by branch name to review with a compare link.
 
-A continuation checks the latest full review against the repository, PR, branch, checkout and live head.
-Matching published blocking findings go to a fresh fix turn before the first review. Otherwise the job
-reviews the current tip first. Sync still runs before review if needed. `--task` defaults to the newest job's task for the PR or
-branch. The worker keeps the signed `continues` request intact for Retry and records the resolved branch
+After publishing a full or merge review, the worker records a digest with `ra-turn review job`.
+Root keeps only the latest digest per PR. It covers the job, repository, PR, branch, commit, review
+round and blocking findings. A continuation verifies it and checks both the checkout and live PR head.
+Matching findings go to a fresh fix turn before the first review. If evidence changed or the review
+has no digest, the job starts with a fresh review. Sync still runs before review if needed.
+`--task` defaults to the newest job's task for the PR or branch. The worker keeps the signed `continues` request intact for Retry and records the resolved branch
 and PR separately.
 
 **Staying mergeable** (`lib/devjobs/dev_job_sync.py`, a Runner mixin). Motivation: job fjwzoj (2026-12-01) fetched
@@ -521,13 +524,14 @@ Root checks the range at signing and execution. Review-only gets exactly one rev
 uses one round. Approval, exhaustion, failure or an owner stop ends the run.
 
 - `agent-dev rounds ID N` replaces the remaining count. `agent-dev cancel ID` requests a stop.
-  `ra-turn control job` requires the owner's interactive bridge turn and matches the job ID and trace
-  to the root-owned signed copy. It records the request in activity. `/stopjob` uses the existing
-  authenticated bridge cancellation path.
-- The queue lock serializes changes with claims and handoff to a deferred job. Only the worker can
-  consume the last root-held count once, via `ra-turn take job` for a checked job. The local `.rounds`
-  file signals a request and supplies status text. The worker applies changes between steps and
-  keeps the checkout and lease. A review in progress counts before a pending replacement takes effect.
+  `ra-turn control job` requires the owner's interactive bridge turn. The bridge itself can also
+  request a stop for `/stopjob`. Root matches the job ID and trace to its signed copy and records the
+  request in activity. Stopping a queued job retires its signature.
+- The queue lock serializes changes with claims and handoff to a deferred job. Root keeps pending
+  controls through long dependency waits. Only the worker can consume them with `ra-turn take job`.
+  It checks root between steps and keeps the checkout and lease. Local `.rounds` and `.cancel` files
+  only supply status text. During a review, including verdict and receipt retries, the worker checks
+  for stops and leaves a replacement pending until the review counts.
   Traces record job IDs, counts and outcomes without task or review text.
 
 #### Read-only turns

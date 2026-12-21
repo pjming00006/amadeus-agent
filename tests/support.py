@@ -197,6 +197,7 @@ def isolated_sub_root(test, path):
     path = pathlib.Path(path)
     rt.SECRETS_DIR, rt.SUB_DIR, rt.SUB_LOCK = map(str, (path, path / "subs", path / "subs.lock"))
     rt.KEPT_DIR = str(path / "kept")
+    rt.CHECKED_LOCK, rt.CHECKED_FILE = str(path / "lock"), str(path / "checked")
     rt.load_key = lambda: SIGN_KEY
     test.enterContext(mock.patch.object(rt.activity, "ACTIVITY_DIR", str(path / "activity")))
     test.enterContext(mock.patch.object(rt.turn, "sudo_caller", return_value=101))
@@ -335,6 +336,34 @@ def _migrate_job(checkpoint, trace_id=None):
 
 
 turn_record.migrate_job = _migrate_job
+
+
+# Worker commands normally use sudo. Keep their state in memory for offline runner tests.
+_real_root = turn_record._root
+JOB_CONTROLS, JOB_REVIEWS = {}, {}
+
+
+def _worker_root(argv, data, run=None, trace_id=None):
+    if argv == ["review", "job"]:
+        key = data["pr_key"]
+        if data["record"]:
+            JOB_REVIEWS[key] = data["digest"]
+        elif JOB_REVIEWS.get(key) != data["digest"]:
+            return None, "no matching review", True
+        return "", None, False
+    if argv in (["take", "job"], ["control", "job"]):
+        key = data["id"], data["trace_id"]
+        if argv[0] == "control":
+            rounds = JOB_CONTROLS[key] = data["rounds"]
+        elif data.get("stop_only") and JOB_CONTROLS.get(key) != "stop":
+            rounds = None
+        else:
+            rounds = JOB_CONTROLS.pop(key, None)
+        return json.dumps({"rounds": rounds}), None, False
+    return _real_root(argv, data, run, trace_id)
+
+
+turn_record._root = _worker_root
 
 
 def agent_actions(action=None):

@@ -27,6 +27,7 @@ started outlives it. Processes still under the bridge (the bridge, its own calls
 touched. Not covered: a process that left the service (`systemd-run --user`, the agent user has linger).
 """
 
+import hashlib
 import json
 import os
 import pathlib
@@ -232,9 +233,25 @@ def check_job(job, run=None, trace_id=None, *, inspect_only=False):
     return (True, None, False) if problem is None else (None, problem, refused)
 
 
-def control_job(job, rounds=None, *, take=False, trace_id=None):
-    req = {"id": job["id"], "trace_id": job["trace_id"], "rounds": rounds}
+def control_job(job, rounds=None, *, take=False, stop_only=False, trace_id=None):
+    req = {"id": job["id"], "trace_id": job.get("trace_id"), "rounds": rounds}
+    if not take and job.get("status") == "queued":
+        req["queued"] = job
+    if stop_only:
+        req["stop_only"] = True
     return _json_answer(*_root(["take" if take else "control", "job"], req, trace_id=trace_id))
+
+
+def review_evidence(job, *, record, trace_id):
+    """Bind a worker-published review to its PR, checkout and exact structured findings."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    fields = ("id", "repo", "github_repo", "pr_number", "branch", "review_commit", "published_round", "open_findings")
+    req = {"id": job["id"], "record": record, "pr_key": digest([job["github_repo"].lower(), job["pr_number"]]),
+           "digest": digest([job.get(k) for k in fields])}
+    _, problem, _ = _root(["review", "job"], req, trace_id=trace_id)
+    return problem is None
 
 
 def sign_continuation(job, trace_id=None):

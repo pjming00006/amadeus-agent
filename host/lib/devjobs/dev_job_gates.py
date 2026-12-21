@@ -74,11 +74,13 @@ def dependency_wait(job, by_id, state):
         dep = by_id.get(jid)
         if dep is None:
             return "Blocked", f"{jid} is missing"
-        if dep.get("status") == "cancelled":
+        key = pr_key(dep)
+        # A deferred push waits on the PR even when its holder stopped. An explicit
+        # prerequisite still requires owner intervention after cancellation.
+        if dep.get("status") == "cancelled" and not (job.get("continuation_of") and key):
             return "Blocked", f"{jid} cancelled"
         if jid in closed:
             return "Blocked", f"{jid} (#{closed[jid]} closed without merging)"
-        key = pr_key(dep)
         status = pr_status(state, key)
         if status == "closed":
             return "Blocked", f"{jid} (#{key[1]} closed without merging)"

@@ -130,7 +130,7 @@ def request_cancel(job_id, *, on_outcome=None):
     return reply
 
 
-def _cancel_job(job):
+def _cancel_job(job, *, authorized=False):
     job_id = job["id"]
     if job.get("finishing") and job["status"] == "running":
         job_action(job, "cancel", "refused", "finishing")
@@ -138,6 +138,12 @@ def _cancel_job(job):
     if job["status"] in ("done", "failed", "cancelled"):
         job_action(job, "cancel", "refused", "already_finished")
         return f"ℹ️ Job {job_id} already {job['status']}", "noop", "already_finished"
+    if not authorized:
+        _, problem, refused = turn_record.control_job(job, "stop", trace_id=tracing.current_trace_id())
+        if problem:
+            outcome, reason = ("refused", "root_refused") if refused else ("error", "root_unavailable")
+            job_action(job, "cancel", outcome, reason)
+            return f"Could not stop job {job_id}. {problem}", outcome, reason
     queued = job["status"] == "queued"
     try:
         # A worker finishing an earlier deploy's jobs can still be running the old claim code.
@@ -162,7 +168,7 @@ def request_control(job_id, rounds):
         with job_claim_lock():
             job = dj.load_job(job_id)
             if (job.get("id") != job_id or job.get("status") not in ("queued", "running")
-                    or job.get("finishing") or dj.cancelled(job_id)):
+                    or job.get("finishing")):
                 raise ValueError("the job has finished or is stopping")
             if not job.get("trace_id"):
                 raise ValueError("missing job trace")
@@ -171,8 +177,8 @@ def request_control(job_id, rounds):
                 job_action(job, action, "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
                 return None, problem
             if rounds == "stop":
-                return _cancel_job(job)[0], None
-            # The file is a hint for the worker and status. Only root supplies the value applied.
+                return _cancel_job(job, authorized=True)[0], None
+            # The file is for status only. The worker always polls root.
             host_config.write_json(dj.JOBS_DIR / f"{job_id}.rounds", rounds)
     except (ValueError, OSError) as error:
         job_action(job, action, "refused" if isinstance(error, (ValueError, FileNotFoundError)) else "error",
@@ -182,24 +188,27 @@ def request_control(job_id, rounds):
     return f"Job {job_id} will have {rounds} round{'s' if rounds != 1 else ''} left at the next step.", None
 
 
-def apply_rounds(job, *, locked=False):
-    """The running worker is the sole writer. Consume the latest owner request once."""
+def apply_control(job, *, locked=False, stop_only=False):
+    """Poll root at every boundary. Local status files never authorize or suppress a change."""
     dj = _dj()
-    path = dj.JOBS_DIR / f"{job['id']}.rounds"
-    if not path.exists() or job.get("review_only") or job.get("sync"):
-        return
     with nullcontext() if locked else job_claim_lock():
-        if not path.exists():
+        answer, problem, refused = turn_record.control_job(job, take=True, stop_only=stop_only,
+                                                            trace_id=job.get("trace_id"))
+        if problem:
+            job_action(job, "rounds", "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
+            raise dj.JobError("Could not verify job controls.")
+        rounds = answer["rounds"]
+        if rounds == "stop":
+            raise dj.Cancelled()
+        if stop_only:
             return
-        answer, problem, refused = turn_record.control_job(job, take=True, trace_id=job.get("trace_id"))
-        if problem and not refused:
-            job_action(job, "rounds", "error", "root_unavailable")
-            raise dj.JobError("Could not verify the remaining rounds.")
-        path.unlink(missing_ok=True)
-        rounds = (answer or {}).get("rounds")
-        if problem or type(rounds) is not int or not 1 <= rounds <= MAX_DEV_ROUNDS:
+        (dj.JOBS_DIR / f"{job['id']}.rounds").unlink(missing_ok=True)
+        if rounds is None:
+            return
+        if (type(rounds) is not int or not 1 <= rounds <= MAX_DEV_ROUNDS
+                or job.get("review_only") or job.get("sync")):
             job_action(job, "rounds", "refused", "invalid_control")
-            return
+            raise dj.JobError("Invalid round change.")
         job["review_rounds"] = job.get("completed_rounds", 0) + rounds
         dj.save_job(job)
         job_action(job, "rounds", "ok", "applied", rounds=rounds)

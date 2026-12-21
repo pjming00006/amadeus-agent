@@ -335,12 +335,20 @@ class QueueTraceTest(unittest.TestCase):
         self.assertTrue(dev_jobs.root_checked(queued, None, None))
         dev_jobs.claim(queued)
         path.write_text("5")
-        with mock.patch.object(agent_dev.turn_record, "control_job", return_value=(None, "no", True)):
-            agent_dev.job_queue.apply_rounds(queued)
+        (dev_jobs.JOBS_DIR / "can005.cancel").touch()
+        agent_dev.job_queue.apply_control(queued)
         self.assertFalse(path.exists())
         self.assertEqual(dev_jobs.load_job("can005")["review_rounds"], 1)
         events = [ev for ev in support.agent_actions("dev_job.rounds") if ev["trace_id"] == queued["trace_id"]]
-        self.assertEqual([e["reason"] for e in events], ["root_refused", "invalid_control"])
+        self.assertEqual([e["reason"] for e in events], ["root_refused"])
+
+    def test_worker_stops_if_it_cannot_verify_controls(self):
+        queued = job("can006", "queued", "", trace_id="t_adc0000000000006", max_rounds=5)
+        dev_jobs.claim(queued)
+        for refused in (False, True):
+            with (mock.patch.object(support.turn_record, "control_job", return_value=(None, "error", refused)),
+                  self.assertRaisesRegex(dev_jobs.JobError, "verify job controls")):
+                dev_jobs.apply_control(queued)
 
     def test_cli_refuses_read_only_cancel_on_the_job_trace(self):
         queued = job("can002", "queued", "", trace_id="t_adc0000000000002")

@@ -23,10 +23,10 @@ import host_config
 from devjobs import dev_job_git, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
-from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, finding_texts, format_findings
+from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import job_action
-from tracing import tracing
+from tracing import tracing, turn_record
 
 # Where review_turn found the verdict -> the dev_job.verdict trace event's "source".
 VERDICT_SOURCES = {FINAL: "final", EARLIER: "earlier", REASK: "reask"}
@@ -109,6 +109,8 @@ class ReviewSteps:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
         self.post_review(rnd, result, commit)
+        if not full:
+            self.check_cancel()
         if incomplete:
             raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
         return result
@@ -158,7 +160,10 @@ class ReviewSteps:
                 where = "the merge review" if rnd == "merge" else f"review round {rnd}"
                 self.fail(f"Could not publish {where} to GitHub (PR #{self.pr_number}). {str(e)[:300]}",
                           reason="review_publication")
-            self.update(review_published=True, review_reports=[*reviews, review])
+            self.update(review_published=True, review_reports=[*reviews, review], published_round=rnd,
+                        github_repo=self.gh_repo(), open_findings=blocking_findings(result))
+            if not turn_record.review_evidence(self.job, record=True, trace_id=self.job["trace_id"]):
+                self.note("Could not verify this review for a future continuation.")
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         else:
             # A Subscription by job can end with only a compare link.

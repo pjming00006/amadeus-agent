@@ -107,8 +107,9 @@ The result links to the PR and reports any remaining findings.
 
 **Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
 it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
-branch. If the latest published blocking findings match the current head, it fixes them before the
-first review. Otherwise it reviews the branch first. With GitHub write credentials it reuses or opens a PR.
+branch. It checks any unpublished commits from a stopped fix before pushing them. If it can verify
+the latest published blocking findings against the current head, it fixes them before the first review.
+This includes findings on a merge resolution. Otherwise it reviews the branch first. With GitHub write credentials it reuses or opens a PR.
 Without credentials, continue by branch name to get a compare link and the local review result.
 `--task` defaults to the earlier job's task. You can continue the repo's own `agent/*` branches. A PR must
 target the repository's default branch. If the branch conflicts with the default branch, the sync turn

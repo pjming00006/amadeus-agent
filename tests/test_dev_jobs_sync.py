@@ -113,7 +113,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.sh(self.clone, "commit", "--quiet", "-m", "Add review policy")
         self.sh(self.clone, "push", "--quiet", "origin", "main")
 
-    def defer_to_holder(self, *, running=False, mixed=False):
+    def defer_to_holder(self, *, running=False, mixed=False, cancel=False):
         holder = {"id": "hold01", "status": "running" if running else "done", "verdict": "changes",
                   "repo": "r", "pr_number": 193, "lease": ["f.txt"]}
         dev_jobs.save_job(holder)
@@ -134,7 +134,8 @@ class SyncInJobTest(MainMoves, GitJobTest):
             self.assertEqual(current["waiting"]["for"], "active" if mixed else "hold01")
             self.assertIn("abcdef", dev_jobs.active_ids())
             self.assertEqual(self.origin_log(current["branch"]), [])
-            dev_jobs.finish_job(dev_jobs.load_job("active") if mixed else holder, "done", "ok", verdict="changes")
+            dev_jobs.finish_job(dev_jobs.load_job("active") if mixed else holder,
+                                "cancelled" if cancel else "done", "ok", verdict="changes")
 
         with mock.patch.object(dev_job_leases, "time", mock.Mock(wraps=time, sleep=wait)), \
                 mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)) as sign, \
@@ -188,6 +189,21 @@ class SyncInJobTest(MainMoves, GitJobTest):
                          ([], {child["id"]: "after hold01 (#193 not merged)"}))
         dev_job_gates.record_pr_states("r", {193: "merged"}, 1, None)
         self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs())[0], [child])
+
+    def test_stopped_holder_waits_for_merge_even_if_released(self):
+        child = self.defer_to_holder(running=True, cancel=True)
+        jobs = dev_jobs.list_jobs()
+        by_id = {j["id"]: j for j in jobs}
+        for released in (False, True):
+            if released:
+                support.release_job("hold01", "lease", None)
+            self.assertEqual(list(dev_job_gates.waiting_prs(jobs)), [(child, {("r", 193)})])
+            merged = dict(dev_job_gates.load(), prs={"r": {"193": "merged"}})
+            self.assertIsNone(dev_job_gates.dependency_wait(child, by_id, merged))
+            explicit = dict(child, continuation_of=None)
+            self.assertEqual(dev_job_gates.dependency_wait(explicit, by_id, merged), ("Blocked", "hold01 cancelled"))
+        dev_job_gates.record_pr_states("r", {193: "merged"}, 1, None)
+        self.assertEqual(dev_jobs.startable(jobs)[0], [child])
 
     def test_deferred_push_still_waits_for_a_running_holder(self):
         self.defer_to_holder(mixed=True)
@@ -466,6 +482,14 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual([r["round"] for r in job["review_reports"]], [1, "merge"])
         self.assertIn("off-by-one in loop", job["review_reports"][-1]["findings"][0])
         self.assertIn("off-by-one in loop", self.tg.texts()[-1])
+        FakeGitHub.prs = self.gh.created_prs
+        self.calls.clear()
+        self.steps = [[self.commit("fix merge"), PR_BODY.format(what="fixed")], REVIEW_APPROVE]
+        resumed = self.run_job(id="second", continues={"pr": 7}, max_rounds=1)
+        self.assertEqual(resumed.get("verdict"), "approve", resumed.get("error"))
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertIn("after the merge review", self.calls[0][0])
+        self.assertIn("off-by-one in loop", self.calls[0][0])
 
     def test_needs_decision_stops_for_the_owner(self):
         self.steps = [[edit_f("branch version\n", "the change"), self.moves_main(), PR_BODY.format(what="x")],
@@ -519,6 +543,18 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.assertIn("This is a continued PR", self.calls[1][0])
         self.assertIn("merge commit", self.calls[1][0])
         self.assertEqual(job["status"], "done")
+
+    def test_owner_continuation_fixes_published_sync_findings(self):
+        self.move_main()
+        self.steps = [[merge_main(), "merged"], REVIEW_CHANGES]
+        job = self.run_job(continues={"pr": 49, "branch": self.BRANCH}, sync=True)
+        self.assertEqual(job["verdict"], "needs attention")
+        self.calls.clear()
+        self.steps = [[self.commit("fix merge"), PR_BODY.format(what="fixed")], REVIEW_APPROVE]
+        resumed = self.run_job(id="second", continues={"pr": 49}, max_rounds=1)
+        self.assertEqual(resumed.get("verdict"), "approve", resumed.get("error"))
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertIn("off-by-one in loop", self.calls[0][0])
 
     def test_sync_job_merges_and_reviews_only_the_resolution(self):
         self.move_main()

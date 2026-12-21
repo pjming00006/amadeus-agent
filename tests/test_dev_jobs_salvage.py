@@ -203,12 +203,10 @@ class ControlTest(GitJobTest):
             self.assertIn("1 round", message)
             self.assertIn("Rounds requested: 1", dev_jobs.describe(dev_jobs.load_job("abcdef")))
             (self.tmp / "jobs/abcdef.rounds").write_text("5")
-        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [change, REVIEW_CHANGES],
-                      [self.commit("fix"), PR_BODY.format(what="fixed")], REVIEW_CHANGES]
-        with mock.patch.object(job_queue.turn_record, "control_job", return_value=({"rounds": 1}, None, False)) as root:
-            job = self.run_job(max_rounds=1)
-        self.assertEqual(root.call_count, 2)
-        self.assertTrue(root.call_args.kwargs["take"])
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [change, "Missing verdict."],
+                      REVIEW_CHANGES, [self.commit("fix"), PR_BODY.format(what="fixed")], REVIEW_CHANGES]
+        job = self.run_job(max_rounds=1)
+        self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [False, True, True, False, True])
         self.assertEqual((job["status"], job.get("completed_rounds")), ("done", 2))
         self.assert_actions(job, "rounds", ("ok", "requested", {"rounds": 1}), ("ok", "applied", {"rounds": 1}))
 
@@ -216,13 +214,22 @@ class ControlTest(GitJobTest):
         def change(cwd):
             self.assertIsNone(job_queue.request_control("abcdef", 1)[1])
             self.assertEqual(dev_jobs.load_job("abcdef")["lease"], ["*.txt"])
+            (self.tmp / "jobs/abcdef.rounds").unlink()
         self.steps = [[self.commit("first"), change, PR_BODY.format(what="first")], REVIEW_CHANGES]
-        with mock.patch.object(job_queue.turn_record, "control_job", return_value=({"rounds": 1}, None, False)):
-            job = self.run_job(max_rounds=5, scope=["*.txt"])
+        job = self.run_job(max_rounds=5, scope=["*.txt"])
         self.assertEqual((job["status"], job.get("round"), job["lease"]), ("done", 1, ["*.txt"]))
         self.assertIn("done with findings", self.tg.texts()[-1])
         self.assertIn(job["pr_url"], self.tg.texts()[-1])
         self.assertIn(job["open_findings"][0]["issue"], self.tg.texts()[-1])
+
+    def test_owner_stop_prevents_a_verdict_retry(self):
+        def stop(cwd):
+            self.assertIsNone(job_queue.request_control("abcdef", "stop")[1])
+            (self.tmp / "jobs/abcdef.cancel").unlink()
+        self.steps = [[self.commit("first"), PR_BODY.format(what="first")], [stop, "Missing verdict."]]
+        job = self.run_job(max_rounds=5)
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(len(self.calls), 2)
 
     def test_owner_stop_finishes_review_and_keeps_lease(self):
         def stop(cwd):
@@ -230,6 +237,7 @@ class ControlTest(GitJobTest):
             live = dev_jobs.load_job("abcdef")
             self.assertEqual(live["status"], "running")
             self.assertIn("Stopping after", dev_jobs.describe(live))
+            (self.tmp / "jobs/abcdef.cancel").unlink()
             proc = mock.Mock()
             proc.communicate.side_effect = [subprocess.TimeoutExpired("agent", 1), ("done", "")]
             with mock.patch.object(dev_jobs.os, "killpg") as kill:
@@ -411,6 +419,26 @@ class ContinueTest(GitJobTest):
         self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [False, True])
         self.assertIn("Also handle zero.", self.calls[0][0])
         self.assertIn(first["open_findings"][0]["issue"], self.calls[0][0])
+
+    def test_edited_or_rejected_review_record_cannot_supply_a_fix(self):
+        self.steps = [REVIEW_CHANGES]
+        prior = self.run_job(continues={"pr": 49}, max_rounds=1)
+        prior["open_findings"][0]["issue"] = "invented finding"
+        dev_jobs.save_job(prior)
+        for jid in ("second", "third1"):
+            if jid == "third1":
+                rejected = dict(prior, id="badjob", status="queued")
+                dev_jobs.save_job(rejected)
+                self.assertFalse(dev_jobs.root_checked(rejected, None, None))
+                self.assertEqual(dev_jobs.load_job("badjob")["status"], "failed")
+                for old in ("abcdef", "second"):
+                    (self.tmp / f"jobs/{old}.json").unlink()
+            self.calls.clear()
+            self.steps = [REVIEW_APPROVE]
+            job = self.run_job(id=jid, continues={"pr": 49}, max_rounds=1)
+            self.assertEqual(job.get("verdict"), "approve", job.get("error"))
+            self.assertTrue(self.calls[0][1]["RA_READONLY"])
+            self.assertNotIn("invented finding", self.calls[0][0])
 
     def test_moved_head_starts_with_review(self):
         self.steps = [REVIEW_CHANGES]

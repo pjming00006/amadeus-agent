@@ -494,7 +494,8 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
                             rebuilds from it). For Subscriptions, sign/verify/pin/note/end sub keep the binding,
                             observed heads, review eligibility and final PR event with root.
-                            `control job` checks chat authority and `take job` consumes a pending round change
+                            `control job` checks chat authority, `take job` checks stops and round changes,
+                            `review job` records and verifies published review digests
                             The bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start

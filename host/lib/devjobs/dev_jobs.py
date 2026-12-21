@@ -72,7 +72,7 @@ from tracing import tracing
 from devjobs import dev_job_cards, dev_job_gates, dev_job_git
 from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
-from devjobs.job_queue import (apply_rounds, claim, ensure_job_trace, finish_job, job_action, job_claim_lock, queue_job,  # noqa: F401
+from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, job_action, job_claim_lock, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.notice_format import Detailed
@@ -394,16 +394,14 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         raise JobError(msg, reason=reason)
 
     def check_cancel(self):
-        if cancelled(self.job["id"]):
-            raise Cancelled()
-        apply_rounds(self.job)
+        reviewing = (self.phase and self.phase[0] == "review"
+                     and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
+        apply_control(self.job, stop_only=bool(reviewing))
 
     def finish_steps(self, *, exhausted=False):
         """Serialize the last control check with closing the run or handing it to a deferred job."""
         with job_claim_lock():
-            if cancelled(self.job["id"]):
-                raise Cancelled()
-            apply_rounds(self.job, locked=True)
+            apply_control(self.job, locked=True)
             if exhausted and dev_job_cards.remaining(self.job):
                 return False
             self.update(finishing=True)
@@ -694,6 +692,8 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             continuation_id, retained_lease = runner.defer_for_pr(
                 holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
         if not continuation_id:
+            if not job.get("finishing"):
+                runner.finish_steps()
             target = job.get("pr_url") or job.get("compare_url")
             published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
                                   and job.get("review_published"))

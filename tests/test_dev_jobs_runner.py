@@ -40,7 +40,7 @@ class OwnerControlTest(unittest.TestCase):
         path = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "root"
         rt = self.rt = support.isolated_sub_root(self, path)
         self.enterContext(mock.patch.object(rt.files, "is_root", return_value=True))
-        rt.CHECKED_LOCK, rt.CHECKED_FILE = str(path / "lock"), str(path / "checked")
+        self.enterContext(mock.patch.object(rt.turn, "bridge_main_pid", return_value=202))
         self.kind = self.enterContext(mock.patch.object(rt.turn, "kind_of", return_value=None))
         self.enterContext(mock.patch.object(rt.turn, "detached", return_value=False))
         self.enterContext(mock.patch.object(rt, "in_bridge_turn", return_value=True))
@@ -92,9 +92,79 @@ class OwnerControlTest(unittest.TestCase):
         with mock.patch.object(self.rt.turn, "unit_main_pid", return_value=202), self.assertRaises(self.rt.Refused):
             self.control(None, "take")
         self.assertEqual(self.control(None, "take"), 1)
-        with self.assertRaises(self.rt.Refused):
-            self.control(None, "take")
+        self.assertIsNone(self.control(None, "take"))
         self.trace.assert_any_call("turn.take_job")
+
+    def test_root_controls_survive_missing_status_files_and_review_reasks(self):
+        from devjobs import job_queue
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        path = pathlib.Path(self.rt.SECRETS_DIR).parent / "jobs"
+        self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", path))
+        self.job.update(status="running", review_rounds=5)
+        dev_jobs.save_job(self.job)
+
+        def via_root(argv, data, **kwargs):
+            with mock.patch("builtins.print") as out:
+                self.rt.run(argv, io.BytesIO(json.dumps(data).encode()), now=123)
+            return out.call_args.args[0], None, False
+
+        self.enterContext(mock.patch.object(support.turn_record, "_root", via_root))
+        self.assertIsNone(job_queue.request_control("abcdef", 1)[1])
+        (path / "abcdef.rounds").unlink()
+        job_queue.apply_control(self.job, stop_only=True)
+        self.assertEqual(self.job["review_rounds"], 5)
+        job_queue.apply_control(self.job)
+        self.assertEqual(self.job["review_rounds"], 1)
+        self.assertIsNone(job_queue.request_control("abcdef", "stop")[1])
+        (path / "abcdef.cancel").unlink()
+        with self.assertRaises(self.rt.Refused):
+            self.control(5)
+        with self.assertRaises(dev_jobs.Cancelled):
+            job_queue.apply_control(self.job, stop_only=True)
+
+    def test_control_survives_pruning_and_claim_after_a_long_dependency_wait(self):
+        rt = self.rt
+        self.job["signed"] = rt.signed.sign_job(support.SIGN_KEY, self.job, None, 1)
+        self.control(1)
+        for path in pathlib.Path(rt.KEPT_DIR).iterdir():
+            os.utime(path, (1, 1))
+        late = rt.KEPT_MAX_AGE + 100
+        rt.prune_kept_jobs(late)
+        with mock.patch.object(rt.turn, "proc_cgroup", return_value=rt.JOBS_CGROUP), mock.patch("builtins.print"):
+            rt.run(["check", "job"], io.BytesIO(json.dumps(self.job).encode()), now=late)
+        rt.prune_kept_jobs(late + 1)
+        self.assertEqual(self.control(None, "take"), 1)
+        self.assertIsNone(self.control(None, "take"))
+
+    def test_bridge_can_stop_a_durable_queued_job_after_retry_copy_expires(self):
+        rt = self.rt
+        job = dict(self.job, signed=rt.signed.sign_job(support.SIGN_KEY, self.job, None, 1))
+        pathlib.Path(rt.KEPT_DIR, "abcdef.json").unlink()
+        with mock.patch.object(rt.turn, "bridge_main_pid", return_value=101), mock.patch.object(rt, "in_bridge_turn", return_value=False):
+            with self.assertRaises(rt.Refused):
+                self.control(5, queued=job)
+            with self.assertRaises(rt.Refused):
+                self.control("stop", queued=dict(job, max_rounds=5))
+            self.assertEqual(self.control("stop", queued=job), "stop")
+        with self.assertRaisesRegex(rt.Refused, "already ran"):
+            rt.signed.check_job(support.SIGN_KEY, job, 123, rt.checked_jobs())
+
+    def test_only_worker_can_attest_a_checked_jobs_latest_review(self):
+        def review(record, digest):
+            req = {"id": "abcdef", "pr_key": "a" * 64, "digest": digest, "record": record}
+            self.rt.run(["review", "job"], io.BytesIO(json.dumps(req).encode()))
+        with self.assertRaises(self.rt.Refused):
+            review(True, "1" * 64)
+        self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({"abcdef": 1}))
+        with mock.patch.object(self.rt.turn, "unit_main_pid", return_value=202), self.assertRaises(self.rt.Refused):
+            review(True, "1" * 64)
+        review(True, "1" * 64)
+        review(False, "1" * 64)
+        review(True, "2" * 64)
+        with self.assertRaises(self.rt.Refused):
+            review(False, "1" * 64)
+        self.trace.assert_any_call("turn.review_job")
+        self.assertNotIn("1" * 64, str(self.trace.mock_calls))
 
     def test_signed_limits_at_admission_execution_and_deferral(self):
         signed, key = self.rt.signed, support.SIGN_KEY

@@ -270,26 +270,30 @@ class ContinueSteps:
         self.note(f"continuing {branch}" + (f" (PR #{pr['number']})" if pr else ""))
         return branch, pr
 
-    def continued_pr(self):
-        """Find or open the PR for a checked-out branch. Return (PR or None, created here)."""
+    def compare_url(self):
+        return f"https://github.com/{self.gh_repo()}/compare/{self.base}...{self.branch}"
+
+    def lookup_continued_pr(self):
+        """Find the open PR before running any check fix on recovered commits."""
         job, gh = self.job, self.gh
         action, trace = "dev_job.open_continued_pr", job.get("trace_id")
-        compare = f"https://github.com/{self.gh_repo()}/compare/{self.base}...{self.branch}"
         if not gh:
             tracing.write_action("dev_job", action, "refused", "no_github_identity", trace, job_id=job["id"])
-            self.update(compare_url=compare)
-            return None, False
+            self.update(compare_url=self.compare_url())
+            return None
         try:
             pr = gh.open_pr_for(self.branch)
         except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
-            self.update(compare_url=compare)
+            self.update(compare_url=self.compare_url())
             self.fail(f"Could not look up the open PR on GitHub. {str(e)[:300]}", reason="pr_lookup")
-        if pr:
-            return pr, False
-        if job.get("sync"):
-            self.update(compare_url=compare)
-            return None, False
+        if not pr and job.get("sync"):
+            self.update(compare_url=self.compare_url())
+        return pr
 
+    def open_continued_pr(self):
+        """Open a PR after checking the lease. Return (PR, created here)."""
+        job, gh = self.job, self.gh
+        action, trace = "dev_job.open_continued_pr", job.get("trace_id")
         summary = self.continued_pr_body()
         title = job.get("title") or shorten(job["task"], 70)
         try:
@@ -304,7 +308,7 @@ class ContinueSteps:
                 tracing.write_action("dev_job", action, "ok", trace_id=trace, job_id=job["id"], reused=True)
                 return pr, False
             tracing.write_action("dev_job", action, "error", "github_error", trace, job_id=job["id"])
-            self.update(compare_url=compare)
+            self.update(compare_url=self.compare_url())
             self.fail(f"Could not open the PR on GitHub. {str(e)[:300]}", reason="pr_creation")
         tracing.write_action("dev_job", action, "ok", trace_id=trace, job_id=job["id"], reused=False)
         return pr, True
