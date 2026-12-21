@@ -170,6 +170,12 @@ bridge's wake adds its `bridge.gpu_wake` action with the result).
 A confirmed quota rejection such as HTTP 429 sets `limited`. Gateway profiles have no plan reset
 time to report. A bad request or a full context window stays a plain error.
 
+For [HTTP 500](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-api/src/api_bridge.rs#L227-L228),
+App Server reports `internalServerError` and exec reports
+[high demand](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L243-L244).
+Both give the same server error notice in chat. The bridge keeps the unanswered message
+without switching profiles, even if no tool ran.
+
 **The box went away mid-turn.** With a stopped box Codex said only "We're currently experiencing high demand".
 So after a failed turn on a self-hosted alias, provider_chat asks `sudo -n ra-gpu status --json` once. Not
 `healthy` (stopped, stopping, starting, running without vLLM):

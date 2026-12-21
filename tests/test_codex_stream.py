@@ -56,6 +56,8 @@ quota = "You’ve hit your usage limit. Try again at 9:05 PM."
 gateway_errors = {
     "gateway_quota": ("unexpected status 429 Too Many Requests: hidden", {"httpConnectionFailed": {"httpStatusCode": 429}}),
     "gateway_proxy": (proxy + " hidden", {"httpConnectionFailed": {"httpStatusCode": 503}}),
+    # Codex 0.173.0 replaces HTTP 500 with a fixed message and a unit variant.
+    "gateway_500": ("We’re currently experiencing high demand, which may cause temporary errors.", "internalServerError"),
     "gateway_backend": ("unexpected status 502 Bad Gateway: hidden", {"httpConnectionFailed": {"httpStatusCode": 502}}),
     "gateway_stream": ("stream disconnected before completion: hidden", {"responseStreamDisconnected": {"httpStatusCode": None}}),
 }
@@ -89,6 +91,7 @@ if sys.argv[1] == "exec":
     send(type="turn.started")
     failure = scenario.removeprefix("unsupported_")
     messages = {"proxy": proxy, "quoted": proxy + " (model_not_found)", "quota": quota,
+                "early_500": gateway_errors["gateway_500"][0] + " (hidden details: 503)",
                 "http_quota": gateway_errors["gateway_quota"][0],
                 "model": "The model 'model' does not exist.", "admission": os.environ.get("ADMISSION"),
                 "late_quota": "You’ve hit your usage limit. Try again at Jan 2nd, 2027 9:05 PM."}
@@ -214,6 +217,8 @@ if scenario == "model":
     fail("The model 'model' does not exist.", "modelNotFound")
 if scenario == "http_quota":
     fail("unexpected status 429 Too Many Requests: hidden", dict(httpConnectionFailed=dict(httpStatusCode=429)))
+if scenario == "early_500":
+    fail(*gateway_errors["gateway_500"])
 if scenario == "disconnected":
     fail("You’ve hit your usage limit.", dict(responseStreamDisconnected=dict(httpStatusCode=429)))
 if scenario in ("proxy", "admission"):
@@ -553,8 +558,8 @@ class CodexStreamTest(GatewayChatHarness):
 
     def check_gateway_routes(self, profile, provider):
         cases = [(mode, failure) for mode in ("on", "off")
-                 for failure in ("gateway_quota", "gateway_proxy", "gateway_backend", "gateway_stream",
-                                 "proxy", "http_quota", "admission")]
+                 for failure in ("gateway_quota", "gateway_proxy", "gateway_500", "gateway_backend",
+                                 "gateway_stream", "early_500", "proxy", "http_quota", "admission")]
         self.check_routes(profile, provider, cases)
 
     def check_routes(self, profile, provider, cases):
@@ -620,9 +625,10 @@ class CodexStreamTest(GatewayChatHarness):
                 if provider != "codex" and not retry:
                     notices = [p["text"] for m, p, _ in self.client_api.calls[first_call:] if m == "sendMessage"]
                     expected = {"gateway_quota": "Usage limit reached", "gateway_stream": "couldn't be reached",
-                                "gateway_backend": "server error"}.get(failure, "503")
+                                "gateway_proxy": "503", "proxy": "503"}.get(failure, "server error")
                     self.assertEqual(len(notices), 1)
                     self.assertIn(expected, notices[0])
+                    self.assertNotIn("high demand", notices[0])
                     self.assertEqual(state["42"]["stalled"]["text"], "Please check.")
                     self.assertIsNone(state["42"]["stalled"]["resets"])
                 elif failure == "late_quota":

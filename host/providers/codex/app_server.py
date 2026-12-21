@@ -155,6 +155,8 @@ def failure_kind(error):
         return "model_refused"
     if info == "serverOverloaded":
         return "capacity"
+    if info == "internalServerError":
+        return "server"
     if info == {"httpConnectionFailed": {"httpStatusCode": 503}}:
         # codex_parse still requires the exact gateway admission response.
         return "gateway"

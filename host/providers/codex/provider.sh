@@ -476,6 +476,9 @@ codex_parse() {
        else null end) as $status
       | if $status == "503" then "gateway"
       elif $status != null then (if ($status | startswith("5")) then "server" else null end)
+      # Codex 0.173.0 replaces HTTP 500 with this message. Exec can append details.
+      elif $interactive and startswith("We\u2019re currently experiencing high demand, which may cause temporary errors.") then
+        "server"
       elif test("\\b503\\b|service unavailable"; "i") then "gateway"
       elif test("\\b50[0248]\\b|bad gateway|gateway time-?out|internal server error"; "i") then "server"
       elif test("connection refused|error sending request|failed to connect|connection reset|stream disconnected|timed out"; "i") then
