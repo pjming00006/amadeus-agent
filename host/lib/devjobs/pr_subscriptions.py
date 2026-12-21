@@ -30,7 +30,8 @@ import host_config  # same directory
 from chat import dev_chat
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
 from devjobs.pr_sub_binding import (
-    SHA, Refused, agent_pr_problem, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup, pr_facts,
+    SHA, Refused, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
+    job_base, job_failures, job_pr, lookup, pr_facts, running_job, terminal_without_pr,
 )
 from ra_common import signed as ra_signed
 from tracing import tracing, turn_record
@@ -110,10 +111,6 @@ def snapshot():
 
 def live(sub):
     return isinstance(sub, dict) and sub.get("status") in LIVE and sub.get("id") not in _ending
-
-
-def bound_pr(sub):
-    return (sub.get("pr") or {}).get("number")
 
 
 def bind_label(bind):
@@ -349,38 +346,6 @@ def new_event(kind, trigger, origin_trace_id, sub, **fields):
     return {"id": secrets.token_hex(4), "kind": kind, "trace_id": trace_id, "at": int(time.time()), **fields}
 
 
-def follows(repo, number, branch):
-    """A job-like record for dev_job_leases.same_pr: a known PR number wins over the branch."""
-    return {"repo": repo, "pr_number": number, "branch": branch}
-
-
-def running_job(repo, number, branch, head=None, since=0):
-    """The job responsible for a push. Its final head remains attributable across the terminal save."""
-    me = follows(repo, number, branch)
-    finished = queued = None
-    active = dev_job_leases.active_ids(dev_jobs().JOBS_DIR)
-    for j in dev_jobs().list_jobs():
-        if not dev_job_leases.same_pr(j, me):
-            continue
-        if j.get("status") == "running" or (head and j["id"] in active):
-            return j["id"]
-        if j.get("status") == "queued":
-            queued = queued or j["id"]
-        # The final head is saved with terminal status. A scan between that save and job_ended
-        # still attributes the push to the job. A later ready transition is independent.
-        if (head and head == j.get("finished_head") and branch == j.get("branch")
-                and job_failures().finished_at(j) >= since):
-            finished = j["id"]
-    return finished or queued
-
-
-def finished_before_open(job, facts):
-    """A job can account for the branch head without having seen the PR that later used it."""
-    created = facts.get("created_at")
-    return (type(created) is int and job is not None and job.get("status") in ("done", "failed", "cancelled")
-            and 0 < job_failures().finished_at(job) < created)
-
-
 def commit_count(repo, old, new):
     dj = dev_jobs()
     if not (old and new and SHA.fullmatch(old) and SHA.fullmatch(new)):
@@ -579,18 +544,6 @@ def job_result(job):
     if job.get("verdict") == NEEDS_DECISION:
         return "decision"
     return "approved" if job.get("verdict") in ("approve", ACCEPTED, "clean") else "findings"
-
-
-def terminal_without_pr(kept, job):
-    """Only the signed job binding can end without a PR. Never take finality from a queued event."""
-    return bool(job and kept["bind"].get("job") == job.get("id") and job.get("repo") == kept["repo"]
-                and (job.get("expected_repo") or kept["full_name"]).lower() == kept["full_name"].lower()
-                and not (ra_signed.bound_pr(kept) or kept.get("initial") or job_pr(job))
-                and job.get("status") in ("done", "cancelled", "failed"))
-
-
-def job_base(job):
-    return job.get("initial_head") if job.get("continues") else job.get("base_sha")
 
 
 def covers(sub, job, *, progress=False):
