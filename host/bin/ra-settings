@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Show runtime user settings or ask the owner to approve a change."""
+"""Show or request runtime settings. Only verified owner chat can change display preferences directly."""
 
 import os
 import json
@@ -144,9 +144,23 @@ def run(argv):
     secret = approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"), SECRETS_DIR)
     request = {"setting": key, "value": value, "id": secrets.token_hex(16), "issued": time.time_ns(),
                "trace_id": trace.current_trace_id()}
+    order = turn.owner_text_order(key, value) if user_settings.policy(key) == user_settings.DIRECT else None
+    if order:
+        trace.trace("settings.direct")
+        try:
+            _, etag = user_settings.host_store(*approval.aws(ENV_FILE)).read()
+        except Exception:  # noqa: BLE001 (no change without a current snapshot)
+            raise Failed("Settings storage is unavailable.") from None
+        request.update(owner_order=order, base_etag=etag)
     trace.trace(request_id=request["id"])
     request["sig"] = signed.mac(secret, user_settings.PROPOSAL_DOMAIN, signed.canonical(request))
-    approval.invoke_bot({"settings_proposal": request}, ENV_FILE)
+    reply = approval.invoke_bot({"settings_proposal": request}, ENV_FILE)
+    expected = "applied" if order else "waiting"
+    if reply.get("status") != expected or reply.get("id") != request["id"]:
+        raise Failed("Could not confirm the settings change. Check the current value.")
+    if order:
+        print(f"✅ Applied {key} = {value}.")
+        return
     spec = user_settings.REGISTRY[key]
     shown = user_settings.limit_text(key, value) if spec.scope else value
     print(f"⏳ Waiting for your approval to set {key} to {shown}.")

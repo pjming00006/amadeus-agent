@@ -1,7 +1,11 @@
 # User settings
 
 The owner can change runtime preferences for the whole install. The registry in
-`ra_common/user_settings.py` defines each setting's type, validation, default source and approval risk.
+`ra_common/user_settings.py` defines each setting's category, type, bounds or choices, default source,
+risk and effective time. Add a domain with a `register({...})` block. Duplicate keys fail at load.
+The host and the wake bot package the same file. Numeric bounds drive validation. Time zones
+use the installed IANA database. The registry supplies defaults unless a descriptor key names
+an install default.
 The time zone uses an IANA name. `feed_private` and `feed_non_private` each take `on` (default) or `off`.
 The platform adapter selects the switch for each owner conversation. The time header, [Feed](telegram.md#feed)
 and [Open loops](open-loops.md) share one settings read per turn. If storage is unavailable, the Feed uses
@@ -22,10 +26,30 @@ invocation. Root tools read once per process and pass the resolved zone to app c
 Offline readers, including trace writers, can use the snapshot in `/var/lib/remote-agent/timezone.json`.
 Host install refreshes the snapshot.
 
-The Telegram adapter checks the owner on commands and taps. A root-signed proposal only stages a change.
-A signed Apply or Discard button binds the proposal, action and preview to the owner's private chat.
-Apply consumes the proposal in the same conditional write that updates the setting. Settings events
-record the setting name, outcome and trace IDs in activity without recording the values.
+## Agent requests
+
+Only the [two conversation list preferences](../setup/user-settings.md#recent-conversations) are
+eligible for direct changes. Time zones affect schedules and quota windows. Feed and streaming
+switches affect what appears in chats or prompts. Quotas, resources, costs, retention, board
+context, compaction and handoff history all require a tap, including changes back to defaults.
+
+1. Intake matches a whole owner message against `owner_request` and checks the current webhook
+   credential. Replies, quotes, forwarded text, files and commands grant no agent authority.
+   The bridge queue carries the exact key, value and owner message order for a match.
+2. Before sending the prompt, the bridge records that request through `ra-turn begin owner_text`.
+   Root checks the live provider process and its bridge parent. Only a matching request from
+   that process tree gets the original order and current settings ETag in the signed request.
+   Missing or ambiguous evidence leaves the approval path in place. Read-only turns stay blocked.
+3. The bot verifies the signature. Both the request and the original message must be less than
+   five minutes old for a direct change. The shared store checks the key's risk again,
+   validates the value and compares both owner and proposal order. One conditional write saves
+   the value and replay markers and invalidates any older card for that key. The tool reports
+   success only on a matching save receipt.
+
+Other signed proposals stage a change. A signed Apply or Discard button binds the proposal, action
+and preview to the owner's private chat. Apply consumes the proposal in the same conditional write
+that updates the setting. The adapter checks the owner on commands and taps. Settings events record
+the setting name, outcome and trace IDs without recording values.
 
 Operational limits use the same registry and conditional settings write. Rolling counters stay
 with their tools and keep their original windows. Schedule, follow-up, repo and GPU admission use

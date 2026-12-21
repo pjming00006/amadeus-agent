@@ -283,6 +283,17 @@ done
         self.assertIsNone(self.runs[-1][0].poll())
         return next(p for p in self.client.delivered if p.get("text") == text)
 
+    def test_owner_text_is_recorded_before_the_prompt_with_the_turn_trace(self):
+        trace = "t_12345678"
+        with patch.object(tb.turn_record, "record") as record:
+            record.side_effect = lambda *_args, **_kwargs: self.assertFalse(self.prompts)
+            grant = "chats_recent_count/6/100/3"
+            self.queue.send("Set /chats to show 6 recent chats.", chat_id=42, trace_id=trace, setting_request=grant)
+            self.bridge.poll(wait=0)
+            self.wait(lambda: self.prompts)
+            record.assert_called_once_with("owner_text", self.runs[0][0].pid, origin=grant, trace_id=trace)
+            self.complete()
+
     def test_claude_partial_before_block_end_then_tool_and_final(self):
         self.use_claude()
         self.begin(42)

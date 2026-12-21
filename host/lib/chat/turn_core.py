@@ -325,6 +325,12 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
             return start_failure(agent, e, unattended, ordered and not task_kind)
         if turn:
             turn.started(p)
+            body = getattr(turn, "body", None) or {}
+            request = body.get("setting_request")
+            if (reply_texts and not task_kind and isinstance(request, str) and turn.kind == "chat"
+                    and not images and not any(body.get(k) for k in ("reply_to", "command", "file", "files"))):
+                # Only the bridge can register this child. Missing evidence leaves settings behind a tap.
+                turn_record.record(turn_record.OWNER_TEXT, p.pid, origin=request, trace_id=trace_id)
         prompt = "" if check_abort and turn.aborted else with_now(text, chat_id, turn_platform())
         if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
             return blocked

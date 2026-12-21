@@ -16,12 +16,13 @@ import handler as h
 import inbound
 import reasoning_control
 from commands import HELP
+from ra_common import user_settings
 from tgfmt import notice
 
 
 def handle(event, headers):
-    """One event (None: nothing the bot handles) -> the webhook's answer. headers: the verified request's, only for
-    the command that checks its secret once more (/settings)."""
+    """One event (None: nothing the bot handles) -> the webhook's answer. headers: the verified request's, checked
+    again before granting settings authority."""
     if isinstance(event, inbound.Message):
         return handle_message(event, headers)
     if isinstance(event, inbound.Reaction):
@@ -65,12 +66,24 @@ def handle_message(event, headers):
     if text.startswith("/") and h.command_name(text) == "reasoning":
         return cards.answer(event.destination, notice("❌ Reasoning unchanged", "Send the command directly."))
     if not text.startswith("/"):
+        # Only the authenticated intake can grant this provenance on the bridge queue.
+        if (not (event.as_chat or event.quoted_or_forwarded or event.replies or event.quote)
+                and (request := user_settings.owner_request(text, event.date, event.order)) and from_owner(event)):
+            try:
+                if cards.adapter(event.destination.platform).authentic_request(headers):
+                    group_order["setting_request"] = request
+            except Exception:  # noqa: BLE001 (chat still works, settings need a tap)
+                pass
         return forward_to_chat(event, **group_order)  # chat: the agent answers, in order
     where, run = h.COMMANDS.get(h.command_name(text), (None, None))
     if where != h.BRIDGE:
         observe(event)
     if where == h.LAMBDA:
         if run is h.cmd_settings:
+            if (event.as_chat or event.quoted_or_forwarded) and text.split()[1:2] == ["set"]:
+                import telegram_settings
+                telegram_settings.record("set", "refused", h.who(user_id), reason="indirect_command")
+                return cards.answer(event.destination, notice("⛔ Settings unchanged", "Send the command directly."))
             return run(text, chat_id, user_id, event.date, event.order, headers)
         if run is h.cmd_peer:
             return run(text, chat_id, user_id, event.date, event.order)

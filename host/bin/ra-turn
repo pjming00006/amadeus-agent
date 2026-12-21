@@ -12,7 +12,8 @@ only what that turn may ask for (ra_common/signed.py).
                                  SUB/PR/HEAD (prsub, the bridge's separate review command): the subscription,
                                  PR and head SHA whose pr.review grant the turn may use (sign job: once per head).
                                  decision (a deploy decision turn) is recorded only so a PR subscription can't be
-                                 set from it; it restricts nothing else (turn.QUIET_KINDS)
+                                 set from it. For owner_text the bridge supplies SETTING/VALUE/DATE/ORDER
+                                 for the exact display preference the owner requested.
   sudo ra-turn status [PID]      the recorded kind PID (default: the caller) runs in, or "none"
   sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
                                  wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
@@ -638,7 +639,7 @@ def run(argv, stdin=None, now=None):
         return cmd_attest_decision(stdin)
     if cmd == "migrate":
         return cmd_migrate_job(stdin)
-    trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
+    trace.trace("turn.begin", kind=args[0] if args[0] in turn.RECORD_KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
     extra = args[2] if len(args) == 3 else None  # a task kind's firing task id, a prsub's SUB/PR/HEAD, else the origin

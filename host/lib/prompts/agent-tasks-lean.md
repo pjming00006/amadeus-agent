@@ -31,7 +31,7 @@ one of these, read its file first:
 - `agent-tasks checkin`: read checkins.md when the owner mentions a dated plan worth asking about.
 - `agent-dev`: background coding jobs that open a PR: dev-jobs.md
 - Inspect routing and profiles or propose changes for owner approval with `sudo ra-routes`. Read routing.md
-- View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
+- View settings or request an owner-directed change with `sudo ra-settings`: settings.md
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,
   the owner's calendar (anything that leaves the host waits for the owner's tap): email.md, mail.md, drive.md,
   calendar.md

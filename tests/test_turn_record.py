@@ -485,6 +485,13 @@ class BridgeRecordsTest(unittest.TestCase):
         self.assertIsNone(turn_record.record("jobfail", 123, run))
         self.assertEqual(seen, [["sudo", "-n", "/usr/local/bin/ra-turn", "begin", "jobfail", "123"]])
 
+    def test_owner_text_passes_only_the_setting_request_and_trace(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "recorded", ""))
+        grant = "chats_recent_count/6/100/3"
+        self.assertIsNone(turn_record.record(turn.OWNER_TEXT, 123, run, grant, "t_12345678"))
+        self.assertEqual(run.call_args.args[0][-4:], ["begin", "owner_text", "123", grant])
+        self.assertEqual(run.call_args.kwargs["env"]["RA_TRACE_ID"], "t_12345678")
+
     def test_a_peer_mail_turn_passes_its_conversation(self):
         seen = []
 
@@ -638,6 +645,29 @@ class BridgeTurnsTest(unittest.TestCase):
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         return p
+
+    def test_owner_text_needs_one_record_and_a_live_bridge_session(self):
+        child = self.spawn(start_new_session=True)
+        helper = self.spawn()
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        with (mock.patch.object(turn, "bridge_main_pid", return_value=os.getpid()) as main,
+              mock.patch.object(turn, "TURNS_DIR", os.path.join(directory, "turns")),
+              mock.patch.object(turn, "ROOT_UID", os.geteuid())):
+            def order(pid, key="chats_title_chars", value=20):
+                return turn.owner_text_order(key, value, pid)
+
+            for proc in (child, helper):
+                turn.begin(turn.OWNER_TEXT, proc.pid, os.geteuid(), os.getpid(), caller=os.getpid(),
+                           origin="chats_title_chars/20/100/3")
+            self.assertEqual(order(child.pid), [100, 3])
+            self.assertIsNone(order(child.pid, value=19))
+            self.assertIsNone(order(child.pid, key="chats_recent_count"))
+            self.assertIsNone(turn.kind_of(child.pid, quiet=True))
+            self.assertIsNone(order(helper.pid))
+            with live_turn("mail"):
+                self.assertIsNone(order(child.pid), "ambiguous ancestry")
+            main.return_value = 0
+            self.assertIsNone(order(child.pid))
 
     def test_counts_children_that_lead_their_own_session(self):
         turn_a, turn_b = self.spawn(start_new_session=True), self.spawn(start_new_session=True)

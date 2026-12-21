@@ -323,6 +323,8 @@ def invoke_bot(payload, env_file, cfg=None):
                 isinstance(out, dict) and out.get("ok") is False and out.get("fallback_safe") is True):
             raise Failed("couldn't confirm notice delivery")
         reason = out.get("error") if isinstance(out, dict) else None
+        if "settings_proposal" in payload and not (isinstance(out, dict) and out.get("status") == "refused"):
+            raise Failed(reason or "Could not confirm the settings request.")
         raise Refused(f"the Telegram bot didn't take it: {reason or 'no confirmation'}")
     return out
 

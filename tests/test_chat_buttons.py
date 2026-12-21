@@ -92,7 +92,7 @@ class RealCardsTest(unittest.TestCase):
 
     def test_chats_report_go(self):
         chat = {}
-        with mock.patch.object(cv, "recent", lambda chat: [
+        with mock.patch.object(cv, "recent", lambda chat, n: [
                 {"conv_id": "a1b2c3d4", "agent": "claude", "turns": [{"prompt": "Hotel"}], "last_active": 1},
                 {"conv_id": "e5f6a7b8", "agent": "claude", "turns": [{"prompt": "Taxes"}], "last_active": 2}]):
             text, buttons = cv.chats_report(chat)

@@ -47,6 +47,7 @@ from ra_common import turn  # noqa: E402
 
 RA_TURN = "/usr/local/bin/ra-turn"
 RECORDED = turn.KINDS
+OWNER_TEXT = turn.OWNER_TEXT
 READ_ONLY = turn.READ_ONLY
 TASK_KINDS = turn.TASK_KINDS
 SUB_KINDS = turn.SUB_KINDS
@@ -78,8 +79,8 @@ def sub_arg(env):
 
 def record(kind, pid, run=None, origin=None, trace_id=None):
     """Record provider_chat process `pid` as a `kind` turn (origin: its conversation, ORIGIN_KINDS only; or the
-    firing task's id, TASK_KINDS only). -> None, or why it couldn't."""
-    extra = origin and kind in (*turn.ORIGIN_KINDS, *turn.TASK_KINDS, *turn.SUB_KINDS)
+    firing task's id, or the exact display request for OWNER_TEXT). -> None, or why it couldn't."""
+    extra = origin and kind in (*turn.ORIGIN_KINDS, *turn.TASK_KINDS, *turn.SUB_KINDS, OWNER_TEXT)
     argv = ["sudo", "-n", RA_TURN, "begin", kind, str(pid)] + ([origin] if extra else [])
     try:
         p = (run or subprocess.run)(argv, capture_output=True, text=True, timeout=TIMEOUT,

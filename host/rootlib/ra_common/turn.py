@@ -62,6 +62,11 @@ BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
 KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin", "prsub", "decision")
+# Positive evidence for settings only. Keep this out of kind_of(), including quiet=True:
+# other tools treat an ordinary chat as an unrecorded turn.
+OWNER_TEXT = "owner_text"
+SETTING_REQUEST = re.compile(r"([a-z_]{1,64})/([0-9]{1,3})/([0-9]{1,15})/([0-9]{1,20})")
+RECORD_KINDS = (*KINDS, OWNER_TEXT)
 # Recorded only so root can tell them apart (ra-routes: no routing proposals from email or scheduled turns); they
 # restrict nothing else, so a match on one of the original kinds always wins over them (kind_of()).
 PLAIN_KINDS = ("mail", "task")
@@ -253,7 +258,7 @@ def records(turns_dir=None, proc=None):
         except (OSError, ValueError) as e:
             raise Failed(f"can't read {p} ({e}); not using it") from None
         pid, start = int(m.group(1)), int(m.group(2))
-        if not isinstance(r, dict) or r.get("kind") not in KINDS or r.get("pid") != pid or r.get("start") != start:
+        if not isinstance(r, dict) or r.get("kind") not in RECORD_KINDS or r.get("pid") != pid or r.get("start") != start:
             continue
         st = proc_stat(pid, proc)
         if st is None or st[1] != start:
@@ -280,12 +285,29 @@ def kind_of(pid=None, turns_dir=None, proc=None, quiet=False):
     wins when two match. QUIET_KINDS only with quiet=True (is this the owner's own chat turn?). Failed when the
     records can't be trusted."""
     under, detached_ = _matching(pid, turns_dir, proc)
-    found = [r["kind"] for r in under + detached_ if quiet or r["kind"] not in QUIET_KINDS]
+    found = [r["kind"] for r in under + detached_
+             if r["kind"] != OWNER_TEXT and (quiet or r["kind"] not in QUIET_KINDS)]
     found = [k for k in found if k not in PLAIN_KINDS] or found
     for k in READ_ONLY:
         if k in found:
             return k
     return found[0] if found else None
+
+
+def owner_text_order(key, value, pid=None, turns_dir=None, proc=None):
+    """Require one live bridge turn by ancestry and its positive record. Never grant via cgroup."""
+    under, detached_ = _matching(pid, turns_dir, proc)
+    if detached_ or len(under) != 1 or under[0]["kind"] != OWNER_TEXT:
+        return None
+    record = under[0]
+    grant = SETTING_REQUEST.fullmatch(str(record.get("setting_request")))
+    if not grant or grant[1] != key or grant[2] != str(value):
+        return None
+    main = bridge_main_pid()
+    if (main == record.get("parent") and (record["pid"], record["start"]) in bridge_turns(main, proc)
+            and (main, record.get("parent_start")) in ancestry(os.getpid() if pid is None else pid, proc)):
+        return [int(grant[3]), int(grant[4])]
+    return None
 
 
 def origin_of(pid=None, turns_dir=None, proc=None):
@@ -361,8 +383,13 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
     ORIGIN_KINDS; origin_of() reads it back). task: the firing task's id (only for TASK_KINDS; task_of()).
     sub: "SUB/PR/HEAD" of a PR subscription's event (only for SUB_KINDS; sub_of()).
     -> the record. Prunes records of turns that are over."""
-    if kind not in KINDS:
-        raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
+    if kind not in RECORD_KINDS:
+        raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(RECORD_KINDS)})")
+    setting_request = None
+    if kind == OWNER_TEXT:
+        if not SETTING_REQUEST.fullmatch(origin or ""):
+            raise Refused("Invalid settings request.")
+        setting_request, origin = origin, None
     if origin is not None and kind not in ORIGIN_KINDS:
         raise Refused(f"a {kind} turn has no origin")
     if task is not None and (kind not in TASK_KINDS or not TASK_ID.fullmatch(str(task))):
@@ -401,6 +428,8 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
     parent = proc_stat(st[0], proc)
     r = {"v": 1, "kind": kind, "pid": pid, "start": st[1], "cgroup": proc_cgroup(pid, proc),
          "parent": st[0], "parent_start": parent[1] if parent else None, "at": int(now or time.time())}
+    if setting_request:
+        r["setting_request"] = setting_request
     if origin:
         r["origin"] = origin
     if task:

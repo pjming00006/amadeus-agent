@@ -103,7 +103,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - Email the owner forwards or sends to the bot, `~/mail/archive/` and `sudo ra-mail`: mail.md
 - The bot's Google Drive, `sudo ra-drive` (shares and links wait for the owner): drive.md
 - Inspect routing and profiles or propose changes for owner approval with `sudo ra-routes`. Read routing.md
-- View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
+- View settings or request an owner-directed change with `sudo ra-settings`: settings.md
 - The owner's Google Calendar, `sudo ra-calendar` (add, move, delete wait for the owner): calendar.md
 - The owner's apps with secrets use `sudo ra-app`. Read ra-app.md
 - A new private GitHub repo, `sudo ra-repo`: ra-repo.md

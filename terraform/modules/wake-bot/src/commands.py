@@ -15,7 +15,7 @@ MENU = [
     ("agent", "Current profile, fallback and readiness"),
     ("profiles", "List, create or rename profiles"),
     ("where", "Which conversation this chat is in"),
-    ("chats", "Recent 5 conversations; tap one to switch"),
+    ("chats", "Recent conversations. Tap one to switch"),
     ("here", "Reply with /here <text>: answer here, don't switch"),
     ("tasks", "Scheduled tasks"),
     ("cancel", "Delete a task: /cancel <id>"),
@@ -55,7 +55,7 @@ HELP = (
     "/profiles create PROFILE NAME | rename PROFILE NAME  request approval\n"
     "/reasoning  show effort, or use once LEVEL [task], set LEVEL or reset\n"
     "/where  the current conversation and its profile\n"
-    "/chats  the 5 most recent conversations with their first message; tap a number (or /chats 2) to switch\n"
+    "/chats  recent conversations with their first message. Tap a number or send /chats 2 to switch\n"
     "/here [text]  (sent as a reply) answer in the current conversation, with the quote as context; "
     "without text, the quote goes with your next message\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"

@@ -40,10 +40,12 @@ Pure functions on the chat dict: the bridge holds its state lock and saves.
 import secrets
 import time
 from datetime import datetime
+from typing import NamedTuple
 
 import host_config  # same directory
 from chat import chat_selection
 from chat.notice_format import BUTTON, notice
+from ra_common import user_settings
 
 CONV_KEYS = ("profile_id", "conv_id", "session", "title", "created", "last_active", "last_reply",
              "history", "stalled", "ctx", "context_nudge", "gateway_work", "handoff",
@@ -476,30 +478,40 @@ def add_turn(chat, conv_id, session, prompt, reply, message_ids, t=None):
 
 
 # --- /chats: the recent conversations, numbered, and switching by number or tap ------------------
-# "/chats" lists the RECENT_MAX newest conversations (current + parked, empty ones left out) by last
-# activity, each with its first prompt cut to SHORT_CHARS, and a button per number. The numbers are
-# remembered ("recent"), so "/chats 2" means number 2 of the list the owner last saw, even if another
-# conversation was active since. Buttons carry the conversation id itself (chat:go:<conv_id>).
-
-RECENT_MAX = 5
-SHORT_CHARS = 15
+# Remember the numbering the owner saw even after the order or display preferences change.
+# Buttons carry the conversation id itself (chat:go:<conv_id>).
 
 
-def recent(chat, n=RECENT_MAX):
+class ChatDisplay(NamedTuple):
+    count: int = user_settings.REGISTRY["chats_recent_count"].default
+    title_chars: int = user_settings.REGISTRY["chats_title_chars"].default
+
+
+def chat_display():
+    """Read both preferences outside the state lock, sharing the time zone's snapshot."""
+    try:
+        store, state = host_config.owner_settings_snapshot()
+        return ChatDisplay(store.effective("chats_recent_count", state)[0],
+                           store.effective("chats_title_chars", state)[0])
+    except Exception:  # noqa: BLE001 (the list remains usable offline)
+        return ChatDisplay()
+
+
+def recent(chat, n=ChatDisplay().count):
     """The n most recently active non-empty conversations, newest first. -> [conv]."""
     convs = [current(chat)] + list((chat.get("convs") or {}).values())
     convs = [c for c in convs if c.get("conv_id") and nonempty(c)]
     return sorted(convs, key=lambda c: c.get("last_active") or c.get("created") or 0, reverse=True)[:n]
 
 
-def short_title(conv):
-    text = title(conv).rstrip("…")
-    return text if len(text) <= SHORT_CHARS else text[:SHORT_CHARS].rstrip() + "…"
+def short_title(conv, length=ChatDisplay().title_chars):
+    text = title(conv)
+    return text if len(text) <= length else text[:length].rstrip().rstrip("…") + "…"
 
 
-def chats_report(chat, tz=None, default_agent=None, *, menu=False):
+def chats_report(chat, tz=None, default_agent=None, *, menu=False, display=ChatDisplay()):
     """The recent list and buttons. Only /chats remembers the numbering and shows other agents."""
-    convs = recent(chat)
+    convs = recent(chat, display.count)
     if not menu:
         chat["recent"] = [c["conv_id"] for c in convs]
     if not convs:
@@ -507,7 +519,7 @@ def chats_report(chat, tz=None, default_agent=None, *, menu=False):
     cur, lines = chat.get("conv_id"), []
     for i, c in enumerate(convs, 1):
         who = destination_label(c, default_agent)
-        fields = [f"{i}. {short_title(c)}", stamp(c.get("last_active") or c.get("created"), tz)]
+        fields = [f"{i}. {short_title(c, display.title_chars)}", stamp(c.get("last_active") or c.get("created"), tz)]
         if not menu:
             fields.append(who)
         lines.append(" · ".join(fields) + (" ← current" if c["conv_id"] == cur else ""))
@@ -516,10 +528,10 @@ def chats_report(chat, tz=None, default_agent=None, *, menu=False):
     return notice("💬 Recent conversations", *lines, hint), buttons
 
 
-def pick_recent(chat, number):
+def pick_recent(chat, number, count=ChatDisplay().count):
     """"/chats <number>" -> the conv_id it stood for in the last list (a fresh list when none was
     shown yet), or None."""
-    ids = chat.get("recent") or [c["conv_id"] for c in recent(chat)]
+    ids = chat.get("recent") or [c["conv_id"] for c in recent(chat, count)]
     return ids[number - 1] if 1 <= number <= len(ids) else None
 
 

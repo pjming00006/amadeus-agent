@@ -37,3 +37,7 @@ principle". Each line gives the principle, then the reason for it.
 10. **No compatibility with in-flight state across deploys.** Pending cards and buttons are cleared
    before a deploy, so new code doesn't need to handle old ones. *Why:* compatibility shims add code
    and tests for a state that doesn't occur.
+11. **Consider runtime preferences for every feature.** Let owners adjust useful preferences
+    without a deploy. Bound resource choices and require approval for sensitive changes. Keep
+    core model design, immutable safety rules and protocol constraints fixed. *Why:* owners
+    can tune daily use while the system keeps its guarantees.

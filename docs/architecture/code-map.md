@@ -89,11 +89,11 @@ host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe firs
 host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit, structured: a chat turn's
                             "texts" as a Reply, final + deduped process; capped_process) + the NO_UPDATE rule
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
-host/bin/ra-settings             Show runtime settings or propose an owner-approved change
+host/bin/ra-settings             Show settings, apply verified display requests or ask for approval
 host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host
 wake-bot/src/settings_runtime.py  Read owner settings and guard schedule, repo and GPU admission
 wake-bot/src/settings_host.py     Fence host proposal admission and read signed pending counts
-wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
+wake-bot/src/telegram_settings.py  Settings commands, signed agent requests and owner decisions
 wake-bot/src/cards.py           Send port for owner cards, command replies and notices: the neutral card and tap model
                                 (adapter picked by platform: cards.ADAPTERS; a bare chat id is Telegram's; none: refused)
 wake-bot/src/telegram_cards.py  Telegram adapter for the send port: buttons, taps, replies, long-answer split, group check, moved notice
