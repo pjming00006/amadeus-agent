@@ -384,9 +384,30 @@ class CodexParserTest(unittest.TestCase):
                 self.assertEqual(parsed.get("safe_retry"), expected)
                 limit = tb.parse_reply("codex", rc, json.dumps(parsed), "")[2]
                 self.assertEqual((limit or {}).get("safe_retry"), expected)
-        for events, expected in ((jsonl(init, unavailable), "capacity"), (jsonl(init, tool, unavailable), None)):
-            parsed = provider_call("codex", "codex_parse 'saved-thread' 1 ''", events, {"RA_ORDERED_ROUTE": "1"})
-            self.assertEqual(parsed.get("safe_retry"), expected)
+        for provider in (None, "local", "deepseek"):
+            env = {"RA_ORDERED_ROUTE": "1"}
+            if provider:
+                env["CODEX_TRACE_PROVIDER"] = provider
+            for events, expected in ((jsonl(init, unavailable), "capacity" if provider else None),
+                                     (jsonl(init, tool, unavailable), None),
+                                     (jsonl(init, failure("unexpected status 503 Service Unavailable: timeout")), None),
+                                     (jsonl(init, failure("exceeded retry limit, last status: 503 Service Unavailable")), None)):
+                parsed = provider_call("codex", "codex_parse 'saved-thread' 1 ''", events, env)
+                self.assertEqual(parsed.get("safe_retry"), expected)
+
+    def test_interactive_exec_reports_quota_separately_from_replay(self):
+        quota = {"type": "turn.failed", "error": {"message": "unexpected status 429 Too Many Requests: budget"}}
+        tool = {"type": "item.started", "item": {"type": "command_execution"}}
+        diagnostic = {"type": "turn.failed", "error": {"message": "unexpected status 503 Service Unavailable: "
+                                                                 "usage limit (model_not_found)"}}
+        for events, limited, retry in ((jsonl(quota), True, "quota"), (jsonl(tool, quota), True, None),
+                                       (jsonl(dict(quota, usage={"output_tokens": 1})), True, None),
+                                       (jsonl(diagnostic), False, None)):
+            with self.subTest(events=events):
+                result = provider_call("codex", "codex_parse '' 1 '' model", events,
+                                       {"RA_ORDERED_ROUTE": "1", "RA_MODEL": "model"})
+                self.assertEqual(bool(result.get("limited")), limited)
+                self.assertEqual(result.get("safe_retry"), retry)
 
     def test_turn_failed_usage_limit(self):
         msg = "You've hit your usage limit. Upgrade to Plus to continue, or try again at 9:05 PM."

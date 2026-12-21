@@ -19,12 +19,8 @@
 # A provider that sources this file (providers/deepseek) reads the same settings under its own name
 # (LOCAL_AGENT below: deepseek_model_alias, ...).
 #
-# Not available -> fallback: when the gateway is off or not answering (after waiting while it is still starting:
-# local_gateway_wait), the alias isn't set up (or the gateway answers 5xx, e.g. its 503), the GPU box doesn't
-# become healthy, or the turn times out, provider_chat prints its JSON line with "unavailable": "<plain reason>"
-# (and "error"); the bridge then runs the turn on agent_settings.chat_fallback with one line saying why
-# (lib/chat/telegram_bridge.py). There are no usage limits: "limited" is never reported, and /usage says "not
-# applicable" (usage.py).
+# The bridge reports "unavailable" for a gateway or backend failure and "limited" for a confirmed quota
+# rejection. Only a separate safe_retry allows another profile to run the same prompt.
 #
 # No provider_native_memory: the bridge appends the shared-memory rules (lib/agent_memory.py).
 #
@@ -285,24 +281,22 @@ local_unavailable() {
       | if $ENV.RA_ORDERED_ROUTE == "1" then . + {safe_retry: "provider_preflight"} else . end'
 }
 
-# local_finish RC TIMEOUT_MIN: codex_chat's JSON line (stdin) -> the local provider's. No usage limits
-# ("limited"/"resets" dropped: an error text that looks like one is still just an error). A turn that timed
-# out (RC 124/137 from timeout) or failed on the gateway or model (5xx, no connection, a cut stream) gets
-# "unavailable"; other errors (4xx: a bad request, a full context window) stay plain errors.
+# local_finish RC TIMEOUT_MIN: consume the gateway failure category even after work.
+# Gateway quotas have no local reset time. Keep the existing unattended retry signals.
 local_finish() {
   jq -c --arg rc "$1" --arg min "$2" '
-    del(.limited, .resets)
+    .gateway_failure as $failure
+    | del(.gateway_failure, .limited, .resets)
     | (.error // "") as $e
     | if ($rc == "124" or $rc == "137") and $e != "" then
         del(.safe_retry) | . + {unavailable: "the turn took longer than \($min) min"}
       elif $e == "" then .
-      elif .safe_retry == "quota" then . + {limited: true}
+      elif $failure == "quota" or .safe_retry == "quota" then . + {limited: true}
+      elif $failure == "capacity" then . + {unavailable: "the model is at capacity"}
       elif .safe_retry == "capacity" then . + {unavailable: "the model gateway returned 503"}
-      elif ($e | test("\\b503\\b|service unavailable"; "i")) then . + {unavailable: "the model gateway says the model isn'"'"'t ready (503)"}
-      elif ($e | test("\\b50[0248]\\b|bad gateway|gateway time-?out|internal server error"; "i")) then
-        . + {unavailable: "the model backend failed (server error)"}
-      elif ($e | test("connection refused|error sending request|failed to connect|connection reset|stream disconnected|timed out"; "i")) then
-        . + {unavailable: "the model gateway couldn'"'"'t be reached"}
+      elif $failure == "gateway" then . + {unavailable: "the model gateway is unavailable (503)"}
+      elif $failure == "server" then . + {unavailable: "the model backend failed (server error)"}
+      elif $failure == "connection" then . + {unavailable: "the model gateway couldn'"'"'t be reached"}
       else . end'
 }
 
@@ -439,6 +433,13 @@ provider_chat() {
   elif ! local_write_config >&2; then
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
+  fi
+  if codex_interactive_chat; then
+    # A 503 can follow real work. Let codex_parse decide on fallback before
+    # another request, on both transports. Leave the shared account file alone.
+    provider_args+=(-c "model_providers.$LOCAL_PROVIDER_ID.request_max_retries=0"
+                    -c "model_providers.$LOCAL_PROVIDER_ID.stream_max_retries=0"
+                    -c features.unbounded_connection_retries=false)
   fi
   local minutes tmp item configured_window="" window_args trace_args=()
   minutes=$(local_turn_minutes)

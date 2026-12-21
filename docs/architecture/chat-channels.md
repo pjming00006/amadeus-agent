@@ -362,7 +362,7 @@ Claude can emit a completed assistant block before its `content_block_stop`. Onl
 feed Earlier messages and answer repair. The selector joins blocks with the same message ID before
 the lossy write. An excluded or oversized message stays excluded, including later continuations. Events with
 no usable ID cannot supply Claude progress. A broken line invalidates open IDs. Claude progress
-resumes with a fresh ID after a top-level tool result. Codex supplies completed message items.
+resumes with a fresh ID after a top-level tool result.
 Each attempt tracks up to 256 progress messages of 16,384 characters each. Live snapshots are
 limited to 4,096 characters. The ordered Claude parser also keeps one candidate answer outside
 those limits. For an empty or damaged result it checks the message ID and event count against the
@@ -383,9 +383,11 @@ Record the refusal under the chat lock before waiting on preview cleanup. Stop a
 refusals never authorize replay.
 
 `RA_PROGRESS_FD` carries nonblocking local datagrams. Completed snapshots use `progress <text>`.
-For each public Claude fragment the relay sends `partial <number> <text>` with the screened prefix
+For each public fragment the relay sends `partial <number> <text>` with the screened prefix
 so far. The number identifies a message within this attempt. The reader can catch up after a dropped
 datagram. It forwards only new text to `answer_delta` and skips the matching completed copy.
+`clear <number>` drops that message from the reader and the next preview update,
+including refreshes and retries. Stop stays available. A newer message keeps its own text.
 The existing `delta <sequence> <text>` form starts at zero for a single answer. A gap retires that
 stream. If the relay loses raw events, the wrapper marks the stream incomplete to block automatic replay.
 
@@ -396,6 +398,70 @@ launching the CLI. The relay runs outside Codex's tool sandbox and needs no file
 network access or extra permissions. Scheduled, mail, decision, subscription and dev or review turns
 use the ordinary parser without a live tap. Remote Control, the separate Slack service and
 `ra-sandbox` do not run the relay.
+
+**Codex, DeepSeek and local models**
+
+The pinned [Codex exec JSONL processor](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs)
+publishes completed assistant messages. For live chat the three profiles share
+`providers/codex/app_server.py`. It starts one [App Server](https://developers.openai.com/codex/app-server/)
+on stdio per attempt. It opens no listener. There is no new service. Codex uses the profile's login.
+DeepSeek and local models keep the gateway alias, key exclusion, trace headers, budget and timeout.
+All three keep the same account directory, model settings, compaction, images, instructions and tools.
+With previews off or on unattended turns the wrapper still runs `exec --json`.
+
+- The client checks the account and reads the project's layered settings with `config/read`.
+  It opts into the pinned server's experimental fields for the configured reviewer and runtime roots.
+  It calls `thread/start` or `thread/resume` with the saved ID.
+  New threads inherit the wrapper's working directory. Passing it explicitly can
+  [save project trust](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1532-L1562).
+  The client checks the effective directory, sandbox, requested model and provider before dispatch.
+  On native resume it supplies the
+  [provider as exec does](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L1712-L1725).
+  This keeps the previous turn's model and one-time reasoning effort from replacing the current defaults.
+- For ordinary user review the client checks that the thread uses exec's headless `never` policy
+  and the user reviewer. The turn inherits both. [AutoReview](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L858-L891)
+  goes through exec so project trust can require review. Configured rules and MCP tools still work.
+  The client grants no requests for extra permissions.
+- A fresh workspace uses [exec's roots](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/config/mod.rs#L3962-L3992)
+  from the working directory, wrapper additions and configured writable folders.
+  Resume lets the server restore the saved roots. The client checks the complete set and the
+  sandbox's writable folders, network access and temporary directory settings before dispatch.
+- Startup failure, named permissions or any mismatch uses the original exec command with the
+  prompt still on stdin. Exec lacks item visibility information. It keeps Stop and normal final
+  delivery, including Earlier messages, and skips assistant text previews.
+  Once `turn/start` can have reached the server, a disconnect or missing reply ends the attempt.
+  Every interactive path requires a recognized refusal before work for an automatic profile switch.
+  This includes previews switched off and failures to start the preview socket or reader.
+  App Server also requires a matching [provider error code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L600-L626).
+  On either path a 503 qualifies only on a gateway profile with the exact pre-call budget rejection.
+  Both gateway profiles [turn off Codex retries](local-provider.md#how-a-turn-runs) for interactive calls.
+- Resume requests include turns so the [pinned server can restore usage](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4683-L4744).
+  The adapter keeps only previous turn IDs. A rate-limit update can repeat those historical
+  counts under the new turn ID. The adapter checks both total and last-call counters against
+  the snapshot received before the new turn starts. Changed or unverifiable counts block replay.
+- Usage limits still save the unanswered message after work starts. Native profiles report a
+  recognized reset time. DeepSeek and local profiles report a confirmed gateway quota without a
+  reset time. The shared parser classifies gateway failures before removing diagnostics. A 5xx or
+  lost connection can trigger an availability notice without authorizing another model run.
+- Stop signals the whole process group. The adapter also requests `turn/interrupt` while the turn ID
+  and pipe are available, closes stdin and reaps the server. The group kill deadline still applies.
+- Live fragments come only from `item/agentMessage/delta` for the open assistant item on this thread and turn.
+  The [pinned v2 schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json)
+  identifies each delta by `threadId`, `turnId` and `itemId`. Models can omit the message phase.
+  A [moderation decision](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/session/turn.rs#L3696-L3702)
+  can arrive separately in `turn/moderationMetadata`. Both paths follow the
+  [pinned display contract](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/items/display.rs#L50-L97).
+  Ordinary public answers and unmoderated v1 `show` with no annotation and `trustedContacts: skip`
+  can stream. Hide, block, required protections and unknown or conflicting instructions stop
+  that item, clear its pending preview and exclude it from the reply. Replacing a preview already
+  visible or in flight is best effort.
+  At turn end the adapter passes the remaining completed messages to the ordered reply parser.
+  Tool items go straight to the existing tracer.
+  `thread/tokenUsage/updated` supplies thread totals. The usual post-turn observation still supplies
+  context and per-turn cost. Live text never comes from stored sessions.
+- `bridge.app_server` records duration and a fixed failure reason. A buffered model or gateway may
+  supply only a completed message. It gets one numbered snapshot. Short answers can finish
+  between preview updates.
 
 Check the
 [Claude stream flags](https://code.claude.com/docs/en/cli-reference),
@@ -487,8 +553,15 @@ Failure notices do not count as answers. Traces store no text.
 4. On an install with a cold model, tap **Stop** on **Working** before readiness. Check that no provider
    starts. If a profile hits a limit, tap **Stop** during the switch or cooldown. Check that
    no fallback starts. An old tap must leave the next turn alone.
-5. Turn streaming off, repeat in both chats and confirm the normal formatted reply arrives with no live
-   preview. Restore the previous setting.
+5. For each configured Codex, DeepSeek and local profile, repeat steps 2 and 3 with harmless sample
+   text and a read-only tool such as `pwd`. Use an already running local model. Gateway turns can cost
+   money. Check the tool and usage counts under the same trace ID. For a gateway profile also check
+   the model call and budget entry. A startup error on `bridge.app_server` means exec handled the attempt.
+6. Ask the chat to remember a sample word. Turn streaming off, ask for the word and check that the
+   ordinary reply arrives without a draft. Switch it back on and ask again in the same conversation.
+   On a native profile with CLI defaults, send `/reasoning once high` and two short prompts.
+   Check that only the first uses high effort. Restore the previous setting.
+   These checks still need a live install.
 
 ## Other Telegram callers
 

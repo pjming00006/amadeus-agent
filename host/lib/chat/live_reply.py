@@ -75,6 +75,9 @@ def receive(reader, done, preview):
                     text = data.decode()
                     if text != partial and text.strip() and len(text) <= 4096 and public_text.allowed(text):
                         preview.progress(text)
+                elif kind == b"clear" and partial and data == str(message).encode():
+                    preview.invalidate(message)
+                    message, partial = message + 1, ""
                 elif kind == b"partial":
                     # Snapshots survive a lost datagram. A fresh message starts a new
                     # answer candidate, even if it shares a prefix with the last one.

@@ -500,10 +500,28 @@ done
         preview = self.filtered([b"partial 1 First ", b"partial 1 First two words.",
                                  b"progress First two words.", b"partial 2 First again.",
                                  b"partial 1 First two words. stale", b"partial 2 First again.",
-                                 b"partial 2 First again. token=hidden", b"partial 3 <analysis>hidden"])
+                                 b"partial 2 First again. token=hidden", b"partial 3 <analysis>hidden",
+                                 b"clear 1", b"clear 2", b"partial 2 First again. stale", b"partial 3 Next."])
         self.assertEqual([(c.args[0], c.kwargs["message"]) for c in preview.answer_delta.call_args_list],
-                         [("First ", 1), ("two words.", 1), ("First again.", 2)])
+                         [("First ", 1), ("two words.", 1), ("First again.", 2), ("Next.", 3)])
+        preview.invalidate.assert_called_once_with(2)
         preview.progress.assert_called_once_with("Visible note.")
+
+    def test_paused_draft_never_refreshes_a_withdrawn_message(self):
+        target = telegram_preview.Private(self.client, 42)
+        target.interval, target.refresh = .01, .05
+        preview = telegram_preview.Preview(target, None, "trace", time.monotonic())
+        self.addCleanup(preview.close)
+        preview.answer_delta("First.", message=1)
+        preview.start()
+        self.wait(lambda: self.client.delivered)
+        preview.pause()
+        preview.invalidate(1)
+        before = len(self.client.delivered)
+        self.wait(lambda: len(self.client.delivered) >= before + 2)
+        for draft in self.client.delivered[before:]:
+            self.assertEqual(draft["text"], telegram_preview.WORKING)
+            self.assertTrue(draft["can_stop"])
 
     def test_filter_never_offers_control_frames_to_the_adapter(self):
         preview = self.filtered([b"reasoning hidden", b"progress NO_UPDATE", b"progress [Now: hidden]",
@@ -1978,6 +1996,7 @@ class WrapperTest(GatewayChatHarness):
         self.events(events)
         (self.tmp / "final").write_text("".join(json.dumps(e) + "\n" for e in final))
         self.fake("claude" if provider == "claude" else "codex",
+                  '[[ " $* " != *" app-server "* ]] || exit 2\n'  # exec-only installation
                   'cat >/dev/null\ntest -z "${RA_PROGRESS_FD:-}" || exit 9\n'
                   'cat "$HOME/events"\nread -r _ <"$HOME/release"\ncat "$HOME/final"\n')
         os.mkfifo(self.tmp / "release")
@@ -1990,24 +2009,29 @@ class WrapperTest(GatewayChatHarness):
             env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work),
                        RA_LAUNCH_SETTINGS='{"tool_trace":"off"}', RA_ACCOUNT_DIR=str(self.tmp / self.ACCOUNT_DIR),
                        RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"), RA_GPU_TOOL=str(self.gpu),
-                       RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_PROGRESS_FD=str(tx.fileno()), RA_MODEL=model)
+                       RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_PROGRESS_FD=str(tx.fileno()), RA_MODEL=model,
+                       RA_TRACES=str(self.tmp / "traces"))
             with subprocess.Popen(["bash", "-euo", "pipefail", "-c", script], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(tx.fileno(),),
                                   start_new_session=True) as proc:
                 try:
-                    done, preview = threading.Event(), Mock()
-                    preview.progress.side_effect = lambda text: done.set() if text == "Visible note." else None
-                    receiver = threading.Thread(target=live_reply.receive, args=(rx, done, preview), daemon=True)
-                    receiver.start()
-                    receiver.join(5)
-                    self.assertFalse(receiver.is_alive(), proc.poll())
-                    shown = [c.args[0] for c in preview.progress.call_args_list]
-                    self.assertEqual(shown, (["Checking "] if provider == "claude" else [])
-                                     + ["Checking the docs.", "Visible note."])
-                    preview.answer_delta.assert_not_called()
-                    self.assertIsNone(proc.poll())
+                    if provider == "claude":
+                        done, preview = threading.Event(), Mock()
+                        preview.progress.side_effect = lambda text: done.set() if text == "Visible note." else None
+                        receiver = threading.Thread(target=live_reply.receive, args=(rx, done, preview), daemon=True)
+                        receiver.start()
+                        receiver.join(5)
+                        self.assertFalse(receiver.is_alive(), proc.poll())
+                        shown = [c.args[0] for c in preview.progress.call_args_list]
+                        self.assertEqual(shown, ["Checking ", "Checking the docs.", "Visible note."])
+                        preview.answer_delta.assert_not_called()
+                        self.assertIsNone(proc.poll())
                     os.write(gate, b"go\n")
                     out, err = proc.communicate(timeout=10)
+                    if provider != "claude":
+                        # The exec-only relay has exited. No optional text, even from completions.
+                        with self.assertRaises(BlockingIOError):
+                            rx.recv(1, socket.MSG_DONTWAIT)
                 finally:
                     if proc.poll() is None:
                         chat_turn.kill_group(proc)

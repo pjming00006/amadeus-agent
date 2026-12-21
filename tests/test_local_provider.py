@@ -290,8 +290,17 @@ class GatewayChatHarness(unittest.TestCase):
         seconds after its first probe (None: never), then 200; from the second probe on it waits STALL seconds
         before answering. self.probe_hits: the time of each probe."""
         hits = self.probe_hits = []
+        gateway = self
+        self.gateway_posts = []
+        self.gateway_refusal = b"upstream request timed out"
 
         class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                gateway.gateway_posts.append(self.path)
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(gateway.gateway_refusal)
+
             def do_GET(self):
                 hits.append(time.monotonic())
                 if stall and len(hits) > 1:
@@ -515,6 +524,23 @@ class LocalChatTest(GatewayChatHarness):
         self.assertIs(out["limited"], True)
         self.assertEqual(out["safe_retry"], "quota")
         self.assertNotIn("resets", out)
+
+    def test_interactive_gateway_failure_after_work_keeps_only_the_notice(self):
+        for message, field in (("unexpected status 429 Too Many Requests: hidden", "limited"),
+                               ("error sending request for url (hidden)", "unavailable"),
+                               ("unexpected status 507 Insufficient Storage: hidden", "unavailable"),
+                               ("unexpected status 400 Bad Request: hidden usage limit (503)", None)):
+            with self.subTest(message=message):
+                self.events([{"type": "item.completed", "item": {"type": "command_execution", "id": "cmd"}},
+                             {"type": "turn.failed", "error": {"message": message}}])
+                out = self.chat(FAKE_CODEX_RC="1", RA_ORDERED_ROUTE="1")
+                self.assertTrue(out["error"])
+                self.assertNotIn("hidden", json.dumps(out) + self.stderr)
+                self.assertNotIn("gateway_failure", out)
+                self.assertNotIn("safe_retry", out)
+                self.assertNotIn("resets", out)
+                self.assertEqual(bool(out.get("limited")), field == "limited")
+                self.assertEqual(bool(out.get("unavailable")), field == "unavailable")
 
     def finish(self, line, rc, minutes="15"):
         script = f". '{ROOT}/host/lib/common.sh'; . '{LOCAL}/provider.sh'; local_finish {rc} {minutes}"

@@ -206,6 +206,15 @@ class Preview:
     def answer_delta(self, text, *, message=None):
         self.publish("answer", text, message)
 
+    def invalidate(self, message):
+        with self.condition:
+            if message == self.message:
+                self.text = self.answer = ""
+                if self.first is self.last:
+                    self.first = None
+                self.last = self.message = None
+                self.condition.notify()
+
     def publish(self, kind, text, message=None):
         with self.condition:
             if self.closed or self.paused:
@@ -261,7 +270,9 @@ class Preview:
             while True:
                 with self.condition:
                     while not self.closed:
-                        text = (last if self.paused else self.text) or WORKING
+                        text = self.text or WORKING
+                        if self.paused and text != last:
+                            text = WORKING
                         if self.paused and self.target.message:
                             return  # the group's existing button persists without refresh
                         if last is None:
