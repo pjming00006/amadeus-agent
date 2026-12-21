@@ -37,9 +37,32 @@ next refresh of the pinned **Conversations** menu across your chats. Saved title
 Numbers still refer to the last list you saw.
 
 The agent confirms a saved change without an approval card. Other wording, replies, forwards
-and attachments need a tap if the agent proposes a change. All other settings still need a tap
-for agent requests. You can always send a command yourself, such as
+and attachments need a tap if the agent proposes a change. You can always send a command yourself, such as
 `/settings set chats_recent_count 6`.
+
+## Dev jobs
+
+Ask “How many jobs can run together?”, “Give new dev jobs 90 minutes” or “Restore the default
+file hold.” The agent checks the value with `sudo ra-settings get KEY` on the host. Changes and
+resets to these limits wait for **Apply**. Ask again after approval to verify the value and source.
+
+- `dev_review_rounds` sets 1 to 5 rounds, default 3. New jobs take this budget when queued.
+  An explicit `--rounds` wins. Review-only jobs get one review.
+- `dev_jobs_parallel` allows 1 to 4 jobs at once, default 2. The next queue check uses it.
+  Running jobs continue. Memory, file leases and merge dependencies still govern starts.
+- `dev_job_timeout_minutes` allows 1 to 240 minutes across all rounds, default 120.
+- `dev_jobs_auto_release_minutes` holds a PR's files for 1 to 1440 minutes after a run,
+  default 60. Set 0 to disable expiry. An explicit `--keep-hold` always disables expiry for that job.
+
+The worker saves the timeout and hold duration when each job starts. Queued jobs pick up changes.
+Running jobs and existing holds keep their limits. Resetting parallelism or hold duration restores
+the installation's `agent_settings` value if set, within the bounds above.
+See [Dev jobs](dev-jobs.md#control-a-run) for one-job controls.
+
+“Set /jobs to show 3 finished jobs” changes `dev_jobs_recent_count` for the next job list.
+Choose 1 to 20, default 5. All running and queued jobs stay visible. This display preference
+uses the same [standalone message rule](#recent-conversations) as conversation lists.
+Say “Reset dev_jobs_recent_count” to restore the default.
 
 ## Live chat replies
 

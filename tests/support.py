@@ -621,6 +621,7 @@ _quota_approval.quota_admission = lambda scope, *_: tuple(
     _quota_settings.REGISTRY[f"{scope}_{key}"].default for key in ("pending", "proposals")
 )
 _quota_approval.quota_values = lambda _env, *keys: tuple(_quota_settings.REGISTRY[key].default for key in keys)
+real_operational_limit = _host_config.operational_limit
 _host_config.operational_limit = lambda key, fallback=None: _quota_settings.REGISTRY[key].default
 
 

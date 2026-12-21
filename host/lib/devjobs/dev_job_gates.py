@@ -11,6 +11,7 @@ from devjobs import dev_job_leases as leases
 from devjobs.dev_job_cards import parse_time
 from devjobs.job_queue import job_action, job_claim_lock
 import host_config
+from ra_common import user_settings
 from tracing import tracing
 
 
@@ -192,21 +193,30 @@ def hold_started(holder, jobs):
     return max(times) if times else None
 
 
+def hold_minutes(holder, installed):
+    """Legacy records lack the duration. A malformed record must not break the worker loop."""
+    if "hold_minutes" not in holder:
+        return installed
+    try:
+        return user_settings.validate("dev_jobs_auto_release_minutes", holder["hold_minutes"])
+    except ValueError:
+        return installed
+
+
 def auto_release_due(jobs, state, minutes):
     """[(holder, release time in epoch seconds)] for held leases the auto-release applies to: not --keep-hold, and
-    no continuation or Sync of that PR queued or running (the owner acted). minutes <= 0: none."""
-    if minutes <= 0:
-        return []
+    no continuation or Sync of that PR queued or running. minutes is the fallback for older holds."""
     # Only owner work can pause or restart the release timer.
     jobs = [job for job in jobs if not job.get("expected_head")]
     out = []
     for holder in held_leases(jobs, state):
-        if holder.get("keep_hold"):
+        duration = hold_minutes(holder, minutes)
+        if holder.get("keep_hold") or duration <= 0:
             continue
         started = hold_started(holder, jobs)
         if started is None:
             continue
-        until = started + minutes * 60
+        until = started + duration * 60
         # A continuation submitted after expiry must acquire normally, even on the first poll after wake.
         if any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)
                and (not (created := parse_time(j.get("created"))) or created.timestamp() < until) for j in jobs):
@@ -281,8 +291,8 @@ def auto_release_line(job, jobs, state, minutes=None):
     """The held lease's auto-release, for /job ID and agent-dev show: kept (--keep-hold), off, or when."""
     if job.get("keep_hold"):
         return "Auto-release: off for this job (--keep-hold)"
-    minutes = leases.auto_release_minutes() if minutes is None else minutes
-    if minutes <= 0:
+    minutes = leases.legacy_hold_minutes() if minutes is None else minutes
+    if hold_minutes(job, minutes) <= 0:
         return "Auto-release: off"
     due = next((at for holder, at in auto_release_due(jobs, state, minutes) if holder["id"] == job["id"]), None)
     if due is None:
@@ -439,6 +449,8 @@ def startable(jobs, mem_mb=None, limit=None):
         else:
             ready.append(dict(job, lease=inherited_scope(job, held)))
     running = running_jobs(jobs)
+    if not ready:
+        return [], waits
     start, lease_waits = leases.schedule(ready, running, limit or leases.max_parallel(), mem_mb,
                                         leases.min_free_mb(), held=held)
     # The worker sends the unchanged, signed queue record to root before claiming it.

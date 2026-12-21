@@ -9,7 +9,7 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   ~/workspace). For new jobs, inspect the repo and repeat `--scope` for the files or small modules you expect
   to edit, including specific tests and docs. Use repo-relative paths. Leave out files you only read.
   Omitting scope reserves the whole repo. Use broad globs only for changes that span that area.
-  Two jobs can run together when their scopes are disjoint. The runner checks unexpected edits before
+  Jobs with disjoint scopes can run together within the parallel limit. The runner checks unexpected edits before
   push and sync, widening the lease for free files or waiting for conflicts to clear.
 - Add `--subscribe` when the owner wants a Subscription to the new job's PR in this conversation. See
   `pr-subscriptions.md` for the optional note and review grant.
@@ -67,8 +67,11 @@ Rules:
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.
 
+For defaults across jobs, use `sudo ra-settings` as described in `settings.md`. Check the current
+values before reporting them. A change to one job leaves the defaults alone.
+
 Add `--rounds N` to a start or continuation for 1 to 5 rounds. Omit it for the configured default
 (capped at 5) or for review only. The job stops on approval, exhaustion, failure or an owner stop.
 Use `agent-dev show ID` to check rounds left. For a queued or running development job, use
-`agent-dev rounds ID N` to replace the remaining count with 1 to 5. Use `agent-dev cancel ID` to stop.
+`agent-dev rounds ID N` to replace the remaining count, up to five rounds total. Use `agent-dev cancel ID` to stop.
 Both take effect between steps. A review in progress finishes before the new count applies.

@@ -36,13 +36,13 @@ import re
 import secrets
 
 from ra_common.trace import current_trace_id
+from ra_common.user_settings import MAX_DEV_ROUNDS
 from ra_common import Refused, grants, turn
 
 TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
 DURABLE_JOB_DOMAIN = "ra-dev-job/v2"
 GPU_DOMAIN = "ra-gpu-request/v1"
-MAX_DEV_ROUNDS = 5
 SUB_DOMAIN = "ra-pr-sub/v1"
 GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
@@ -172,7 +172,7 @@ def check_rounds(job):
         n = job["max_rounds"]
         if type(n) is not int or not 1 <= n <= MAX_DEV_ROUNDS or (job.get("review_only") and n != 1):
             raise Refused("choose 1 to 5 rounds, or one for review only")
-    if {"review_rounds", "completed_rounds", "finishing"} & job.keys():
+    if {"review_rounds", "completed_rounds", "finishing", "timeout_minutes", "hold_minutes"} & job.keys():
         raise Refused("only the runner records progress")
 
 

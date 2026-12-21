@@ -70,6 +70,7 @@ resource "aws_lambda_function" "bot" {
       TIMEZONE                = var.timezone
       MAX_TASKS               = tostring(var.max_tasks)
       SETTINGS_COUNT_DOCUMENT = aws_ssm_document.settings_count.name
+      DEV_JOB_DEFAULTS        = jsonencode(var.dev_job_defaults)
       HOSTED_BUDGET_DEFAULTS  = jsonencode(var.hosted_budget_defaults)
       DEPLOY_PROJECT          = try(var.deploy.project, "")
       DEPLOY_PARAMETERS       = try(var.deploy.parameter_prefix, "")

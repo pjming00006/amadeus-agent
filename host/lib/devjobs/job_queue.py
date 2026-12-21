@@ -20,7 +20,7 @@ import fcntl
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
-from ra_common.signed import MAX_DEV_ROUNDS
+from ra_common.user_settings import MAX_DEV_ROUNDS, REGISTRY
 from chat import chat_elsewhere, dev_chat
 from chat.notice_format import notice
 import host_config
@@ -185,7 +185,8 @@ def request_control(job_id, rounds):
                    "invalid_job" if isinstance(error, ValueError) else "job_io")
         raise
     job_action(job, action, "ok", "requested", rounds=rounds)
-    return f"Job {job_id} will have {rounds} round{'s' if rounds != 1 else ''} left at the next step.", None
+    return (f"Job {job_id} will have up to {rounds} round{'s' if rounds != 1 else ''} left at the next step"
+            f" ({MAX_DEV_ROUNDS} total at most)."), None
 
 
 def apply_control(job, *, locked=False, stop_only=False):
@@ -209,7 +210,9 @@ def apply_control(job, *, locked=False, stop_only=False):
                 or job.get("review_only") or job.get("sync")):
             job_action(job, "rounds", "refused", "invalid_control")
             raise dj.JobError("Invalid round change.")
-        job["review_rounds"] = job.get("completed_rounds", 0) + rounds
+        completed = job.get("completed_rounds", 0)
+        rounds = min(rounds, MAX_DEV_ROUNDS - completed)
+        job["review_rounds"] = completed + rounds
         dj.save_job(job)
         job_action(job, "rounds", "ok", "applied", rounds=rounds)
 
@@ -230,6 +233,9 @@ def claim(job, locked=False):
             from devjobs import dev_job_gates as gates
             held = gates.held_leases(dj.list_jobs(), gates.load())
             job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
+            key = "dev_job_timeout_minutes"
+            job["timeout_minutes"] = host_config.operational_limit(key, REGISTRY[key].default)
+            job["hold_minutes"] = dj.leases.auto_release_minutes()
             if not job.get("review_only"):
                 from devjobs.dev_job_cards import default_rounds
                 budget = job.get("max_rounds")

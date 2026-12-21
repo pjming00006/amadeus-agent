@@ -1182,7 +1182,7 @@ class AutoReleaseTest(JobsDirTest):
 
         with mock.patch.object(dev_jobs.dev_chat, "send", lambda tg, chat, text, *a, **k: sent.append((chat, text))), \
                 mock.patch.object(dev_job_gates.time, "time", lambda: self.now), \
-                mock.patch.object(leases, "auto_release_minutes", lambda cfg=None: 120):
+                mock.patch.object(leases, "legacy_hold_minutes", return_value=120):
             WorkerTest.run_main(self, steps, tg=support.FakeTelegram())
         self.assertEqual(seen["running"], ["next01"])
         self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "auto"})
@@ -1220,7 +1220,7 @@ class AutoReleaseTest(JobsDirTest):
             with mock.patch.object(awake_holds, "sync", sync), \
                     mock.patch("devjobs.dev_job_worker.AWAKE"), \
                     mock.patch.object(dev_job_gates.time, "time", lambda: self.now - 3600), \
-                    mock.patch.object(leases, "auto_release_minutes", lambda cfg=None: 120), \
+                    mock.patch.object(leases, "legacy_hold_minutes", return_value=120), \
                     mock.patch.object(dev_jobs, "active_ids", lambda: []):
                 from devjobs import dev_job_worker
                 dev_job_worker.keep_awake(stop)
@@ -1284,9 +1284,9 @@ class AutoReleaseTest(JobsDirTest):
         self.assertEqual(self.release(minutes=0, now=self.now + 30 * 86400), [])
         self.assertEqual(dev_job_gates.awake_wanted(dev_jobs.list_jobs(), 0, now=self.now), ({}, {}))
         with mock.patch.object(host_config_mod(), "settings", lambda cfg=None: {"dev_jobs_auto_release_minutes": "0"}):
-            self.assertEqual(leases.auto_release_minutes(), 0)
+            self.assertEqual(leases.legacy_hold_minutes(), 0)
         with mock.patch.object(host_config_mod(), "settings", lambda cfg=None: {}):
-            self.assertEqual(leases.auto_release_minutes(), 60)
+            self.assertEqual(leases.legacy_hold_minutes(), 60)
 
     def test_keep_hold_flag_is_signed_and_inherited_by_continuations(self):
         def start(*extra):

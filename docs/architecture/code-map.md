@@ -388,7 +388,7 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             lib/devjobs/dev_job_steps.py: publish and review stages;
                             lib/devjobs/dev_job_worker.py: the worker loop (one thread per job, restart after a
                             deploy once no job runs);
-                            lib/devjobs/dev_job_leases.py: parallel jobs (agent_settings.dev_jobs_parallel, default
+                            lib/devjobs/dev_job_leases.py: parallel jobs (dev_jobs_parallel, default
                             2) on file-scope leases (agent-dev --scope): scheduler (repo + glob overlap, memory gate),
                             lease widen/pause at pushes and syncs, per-job jobs/active/<id>
                             markers (agentctl, ra-sleep, /host), per-repo git lock /tmp/ra-git-<repo>.lock;

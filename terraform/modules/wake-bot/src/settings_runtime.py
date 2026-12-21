@@ -20,6 +20,7 @@ def defaults():
     return {"timezone": os.environ.get("TIMEZONE", "UTC"),
             "tasks_max": int(os.environ.get("MAX_TASKS", "20") or 20),
             "gpu_runtime_hours": float(os.environ.get("GPU_RUNTIME_DEFAULT", "4")),
+            **json.loads(os.environ.get("DEV_JOB_DEFAULTS", "{}")),
             **json.loads(os.environ.get("HOSTED_BUDGET_DEFAULTS", "{}"))}
 
 

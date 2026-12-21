@@ -6,13 +6,13 @@ from datetime import datetime, timezone
 from chat import chat_selection
 import accounts  # same directory
 import host_config  # same directory
-from ra_common.signed import MAX_DEV_ROUNDS
+from ra_common.user_settings import MAX_DEV_ROUNDS, REGISTRY
 from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
 from chat.notice_format import Detailed, compact_duration, notice, shorten
 from ra_common.text import one_line
 
-MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
+MAX_ROUNDS = REGISTRY["dev_review_rounds"].default  # jobs admitted before per-job budgets
 
 
 def default_rounds():
@@ -22,7 +22,7 @@ def default_rounds():
 def review_rounds(job):
     if job.get("review_only"):
         return 1
-    return job.get("review_rounds", job.get("max_rounds", MAX_ROUNDS))
+    return min(MAX_DEV_ROUNDS, job.get("review_rounds", job.get("max_rounds", MAX_ROUNDS)))
 
 
 def remaining(job):
@@ -40,7 +40,6 @@ def remaining(job):
 JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
 VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly",
                  "accepted": "accepted with follow-ups"}
-RECENT_FINISHED = 5
 
 
 def job_account(job):
@@ -217,6 +216,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     for label, value in (*route,
                          ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
+                         ("Timeout", f"{job['timeout_minutes']} min" if job.get("timeout_minutes") else None),
                          ("Keep hold", "yes" if job.get("keep_hold") else None),
                          ("Mode", "review only (one review, no fixes or pushes)" if job.get("review_only") else None),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
