@@ -1,7 +1,7 @@
 # Subscription and PR Subscription Feed
 
 Part of the [architecture reference](../ARCHITECTURE.md). A Subscription links one conversation to one PR.
-The PR Subscription Feed brings PR events and dev job results back to that conversation.
+The PR Subscription Feed brings PR events, dev job progress and results back to that conversation.
 See [adding a repo](../setup/pr-subscriptions.md) for setup.
 
 ## Setting one up
@@ -70,17 +70,28 @@ includes repos followed by live Subscriptions. No periodic polling fallback is i
   so delivery can finish during a GitHub outage. A queued event alone cannot end a Subscription.
 - A waiting `--branch` or `--job` Subscription gets one `ready` event if the PR opens ready for review.
   This works with or without a grant. An existing PR or a draft sets the baseline. When a running job
-  opens the PR, its result covers the opening and there is no separate turn or review. If the job
+  opens the PR, its first progress update covers the opening without a separate ready event or review. If the job
   finished before the PR opened, the Subscription still gets the event even on the same SHA.
 - Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
   commit count when available, and old and new heads. A newly opened PR uses the job base when known,
   whether the opened scan or job completion arrives first. A continuation uses the branch's initial remote
   head. The worker saves the final remote head with terminal status so a concurrent scan can attribute it.
   Beyond twenty pushes the prompt shows the first and last ten and totals for the rest.
+- The worker calls `pr_subscriptions.job_progress` after opening the PR and after each published fix.
+  Each `dev_completed` event saves that step's summary, check result and commit. A successful edit to
+  the PR description counts even when the commit stays the same. A check fix goes with the step it fixed.
+- Before the worker starts another fix, `review_completed` saves the independent review's round, verdict,
+  reviewed commit and full findings. The final review travels with the job result, including a clean
+  approval and any merge review. Each review keeps its own commit.
+- The worker only queues progress. It never waits for an assessment, delivery or reply. The bridge
+  checks the saved job and PR binding before resuming the conversation. It uses the queued step even
+  if the next fix has changed the PR description or a later review has replaced the job's report.
+  Progress cannot request a review, control the job or count as delivery of the final result.
 - `job_queue` calls `pr_subscriptions.job_ended` for job results. Approval, findings or failure produces
   one event. A failed job's event replaces the investigation. Its reply or fallback notice carries **Retry**.
   The investigation waits on the spool during activation. If the FYI card fails, normal failure handling resumes.
-- When a job needs a decision the oldest Subscription resumes its conversation for the assessment. The owner
+- When a job needs a decision the oldest Subscription resumes its conversation for the assessment
+  after taking any earlier progress events for that job. The owner
   gets the usual card and choices in that chat. Other Subscriptions report where the decision is pending.
   A skipped assessment leaves one card with the findings, reason and buttons. Only the owner chooses.
   The Subscription that took the decision gets the outcome in the same chat, including retries and
@@ -102,7 +113,7 @@ the original conversation. The prompt includes the owner's note, repo, PR, event
 and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
 Subscribed decisions read that context before the decision request.
 
-After posting a review, `dev_job_review.py` saves the round, verdict and every graded finding in the job's
+After posting a review, `dev_job_review.py` saves the round, commit, verdict and every graded finding in the job's
 `review_reports`. The PR Subscription Feed gets the latest full round and any later merge review,
 including suggested fixes and advisory findings even on approval. It includes the job's followup count
 when present. If a job ends with only a compare link, the same review is marked unpublished.

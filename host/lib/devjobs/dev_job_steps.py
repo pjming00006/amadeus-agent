@@ -9,6 +9,7 @@ review, ends the job "needs attention", never "ready to merge".
 
 from chat.notice_format import shorten
 from ra_common.text import one_line
+from devjobs import pr_subscriptions
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines, fix_turn_fields
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
@@ -162,6 +163,7 @@ class JobSteps:
                 raise
             job_action(job, "open_pr", "ok", pr=pr["number"])
             self.record_pr(pr)
+            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, summary=summary, check=self.check_line)
         else:
             job_action(job, "open_pr", "refused", "no_github_identity")
             self.update(compare_url=f"https://github.com/{self.gh_repo()}/compare/{self.base}...{branch}")
@@ -216,6 +218,8 @@ class JobSteps:
                 return NEEDS_DECISION, result
             if rnd == rounds:
                 break
+            # A review followed by more work needs its own turn. The last review travels with the result.
+            pr_subscriptions.job_progress(job, "review_completed")
             self.run_review_fix(rnd, summary, result)
             summary = self.summary
         self.phase = None
@@ -268,5 +272,7 @@ class JobSteps:
         self.update(**fix_turn_fields(job, fix_session, rnd, "review", fix or body or ""))
         self.note(f"dev fix {rnd}:\n{summary}")
         self.turn_check("fix", rnd, head)
-        self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary)
+        if self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
+            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, fix_round=rnd,
+                                          summary=fix or body, check=self.check_line)
         self.summary = summary

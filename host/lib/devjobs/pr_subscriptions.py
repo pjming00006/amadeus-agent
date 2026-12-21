@@ -6,6 +6,7 @@ copy. The bridge pins a job or branch to one same-repo PR with root before deliv
 counts afterwards, even if another PR uses the branch.
 
 observe() checks for PR changes on each pr_sync scan. Pushes during a job wait for the next event.
+job_progress() queues a published step without taking responsibility for the job's result.
 job_ended() records the result and assigns any decision to the oldest subscription following the PR.
 pr_sub_turns handles activation, delivery and decision turns in the subscribing conversation. See
 docs/architecture/pr-subscriptions.md for the lifecycle, tracing and activity records.
@@ -41,6 +42,7 @@ NO_UPDATE = "NO_UPDATE"  # the whole reply, exactly (spaces around it aside): no
 ID = re.compile(r"[0-9a-f]{8}")
 LIVE = ("new", "active")
 REVIEW_EVENTS = ("push", "ready")  # events whose turn may use pr.review
+PROGRESS_EVENTS = ("dev_completed", "review_completed")
 ENDED_KEPT = 7 * 86400
 log = host_config.log
 _lock = threading.Lock()  # the bridge's threads (rescan, main, workers); the file lock covers the worker process
@@ -289,10 +291,10 @@ def discard(sid, trace_id=None):
 
 
 def adopt(sub, facts, base=None):
-    """Use the job base for a newly opened PR so the first push reaches the next prompt."""
+    """Start at the job base when known. Only changed() consumes a merge or close, even on the first lookup."""
     baseline = base if SHA.fullmatch(base or "") else facts["head"]
     sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title", "created_at")}
-    sub["seen"] = {"head": baseline, "draft": facts["draft"], "state": facts["state"]}
+    sub["seen"] = {"head": baseline, "draft": facts["draft"], "state": "open"}
     if baseline and baseline not in sub["shas"]:
         sub["shas"].append(baseline)
 
@@ -515,7 +517,6 @@ def changed(kept, facts, ended, trigger, scan_trace):
             job = job_failures().load(busy) if busy else None
             opened_ready = ra_signed.opened_ready(kept, facts) and (not busy or finished_before_open(job, facts))
             adopt(sub, facts, job_base(job or {}))
-            sub["seen"]["state"] = "open"
         seen, changes = sub["seen"], []
         old = seen.get("head")
         pushes = []
@@ -592,10 +593,10 @@ def job_base(job):
     return job.get("initial_head") if job.get("continues") else job.get("base_sha")
 
 
-def covers(sub, job):
+def covers(sub, job, *, progress=False):
     """sub follows the PR `job` worked on: the job it was set for, or the same PR (a known number on both sides
     wins over the branch: dev_job_leases.same_pr). An unbound --branch subscription matches by the branch only once
-    its PR is found (resolve_branch())."""
+    its PR is found (resolve_branch()). Progress can queue a candidate for the bridge to verify first."""
     if not live(sub) or sub.get("repo") != job.get("repo"):
         return False
     if job.get("expected_repo") and job["expected_repo"].lower() != sub["full_name"].lower():
@@ -603,6 +604,8 @@ def covers(sub, job):
     number = bound_pr(sub) or sub["bind"].get("pr")
     if sub["bind"].get("job") == job.get("id"):
         return not number or not job_pr(job) or job_pr(job) == number
+    if progress and not number:
+        return bool(job.get("branch") and sub["bind"].get("branch") == job["branch"])
     # The bridge may already have adopted a PR that opened after this job's terminal save.
     if not number or (not job_pr(job) and finished_before_open(job, sub.get("pr") or {})):
         return False
@@ -688,9 +691,8 @@ def job_ended(job):
         log(f"PR subscriptions: job {job.get('id')}: {e!r}")
 
 
-def add_job_event(sub, job, result, head, decision_turn=False):
-    if job["id"] in sub["jobs"]:
-        return
+def record_job_head(sub, job, head):
+    """Share the first PR match and push accounting across progress, rescans and the final result."""
     if not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job_pr(job):
         sub["pr"] = {"number": job_pr(job), "url": job.get("pr_url") or "", "branch": job.get("branch") or "",
                      "author": "", "title": job.get("title") or ""}
@@ -704,6 +706,50 @@ def add_job_event(sub, job, result, head, decision_turn=False):
                                   "new": head})
     if head and sub.get("seen"):
         sub["seen"]["head"] = head
+    return old
+
+
+def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check=None):
+    """Worker only. Snapshot the published step before the next turn replaces the report or advances HEAD."""
+    try:
+        if not job.get("pr_number") or not any(covers(s, job, progress=True) for s in snapshot().values()):
+            return
+        if kind == "dev_completed":
+            head = dev_jobs().git(dev_dir, "rev-parse", "HEAD")
+            fields = {"stage": "dev" if fix_round is None else "fix", "round": fix_round,
+                      "summary": summary, "check": check}
+            fixes = job.get("fix_summaries") or []
+            if fixes and fixes[-1]["stage"] == fields["stage"] + "_check":
+                fields["check_fix"] = fixes[-1]["summary"]
+        else:
+            report = job["review_reports"][-1]
+            head = report["head"]
+            fields = {"report": report, **pr_sub_context.job_summary(job)}
+        if not SHA.fullmatch(head):
+            raise ValueError("missing step commit")
+        with locked() as st:
+            for sub in st["subs"].values():
+                if not covers(sub, job, progress=True):
+                    continue
+                # An unverified branch hint must not claim the PR, its pushes or its terminal result.
+                waiting = not sub.get("pr") and "branch" in sub["bind"]
+                old = job_base(job) if waiting else record_job_head(sub, job, head)
+                ev = new_event(kind, "job_step", job.get("trace_id"), sub, job=job["id"], pr=job_pr(job),
+                               head=head, old=old, pushes=[] if waiting else sub["pushes"], **fields)
+                if not waiting:
+                    sub["pushes"] = []
+                sub["events"].append(ev)
+                if not waiting and sub["status"] == "active":
+                    pr_sub_context.board(sub, ev["trace_id"], ev)
+    except Exception as exc:  # noqa: BLE001 (a failed progress update never stops the job)
+        trace("progress", "error", type(exc).__name__, job.get("trace_id"), job_id=job["id"], event=kind)
+        log(f"PR subscriptions: job {job['id']} progress failed ({type(exc).__name__})")
+
+
+def add_job_event(sub, job, result, head, decision_turn=False):
+    if job["id"] in sub["jobs"]:
+        return
+    old = record_job_head(sub, job, head)
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
                    old=old, pushes=sub["pushes"], last=no_pr, decision_turn=decision_turn,
@@ -760,10 +806,16 @@ def reported(job_id):
 def awaiting_delivery(job_id, decide):
     """A pending subscription cannot yet take responsibility for a failure or decision."""
     try:
-        return any((not decide or sub["status"] == "new" or pending_end(sub["id"]))
-                   and any(ev.get("job") == job_id and (ev.get("decision_turn") if decide else ev.get("result") == "failed")
-                           for ev in sub["events"])
-                   for sub in snapshot().values())
+        for sub in snapshot().values():
+            events = [ev for ev in sub["events"] if ev.get("job") == job_id]
+            if not decide and any(ev.get("result") == "failed" for ev in events):
+                return True
+            if decide and any(ev.get("decision_turn") for ev in events):
+                # The decision has its own spool. Don't let it overtake this subscriber's earlier steps.
+                if (sub["status"] == "new" or pending_end(sub["id"])
+                        or any(ev["kind"] in PROGRESS_EVENTS for ev in events)):
+                    return True
+        return False
     except (OSError, ValueError):
         return False  # a broken subscription store must not stall the normal failure spool
 

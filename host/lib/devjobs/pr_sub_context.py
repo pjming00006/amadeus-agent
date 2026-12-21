@@ -76,7 +76,9 @@ def words(event, *, board=False):
         return f"{reason}, subscription ended" if reason else "subscription ended"
     if kind == "decision":
         return DECISIONS.get(event.get("decision"), "decision update")
-    if kind == "job":
+    if kind == "dev_completed":
+        return "development step published"
+    if kind in ("job", "review_completed"):
         result = event.get("outcome")
         outcome = RESULTS.get(result, "job ended")
         rnd, count = event.get("round"), event.get("findings")

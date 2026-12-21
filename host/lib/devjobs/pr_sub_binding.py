@@ -69,7 +69,8 @@ def branch_pr(gh, branch):
 def verify_branch_job(kept, candidate, job, trace_id):
     """A worker match is a hint. Check the saved result and the original job before trusting the association."""
     branch, number = kept["bind"]["branch"], candidate.get("number")
-    if (not job or job.get("status") not in ("done", "failed", "cancelled")
+    if (not job or job.get("status") not in ("running", "done", "failed", "cancelled")
+            or (job.get("status") == "running" and job_pr(job) != number)
             or job.get("repo") != kept["repo"] or candidate.get("branch") != branch
             or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()
             or (job.get("branch") or (job.get("continues") or {}).get("branch")) != branch

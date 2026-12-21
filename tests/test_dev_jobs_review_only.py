@@ -105,7 +105,8 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         published = self.gh.comments()[-1]
         self.assertIn("round 1/1: 🔁 Changes requested", published)
         self.assertIn("\n".join(expected), published)
-        self.assertEqual(job["review_reports"], [{"round": 1, "verdict": "changes", "findings": expected}])
+        self.assertEqual(job["review_reports"], [{"round": 1, "head": job["review_commit"],
+                                                  "verdict": "changes", "findings": expected}])
         self.assertLess(len(job["review_history"][0]["findings"][0]), len(findings[0]["issue"]))
         last = self.tg.texts()[-1]
         self.assertIn("review has findings", last.splitlines()[0])

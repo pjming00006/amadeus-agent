@@ -146,7 +146,8 @@ class ReviewSteps:
         # The decision digest shortens blocking findings and drops the rest. Keep the full round
         # for the PR Subscription Feed. A later merge review only covers the resolution.
         reviews = self.job.get("review_reports", []) if rnd == "merge" else []
-        review = {"round": rnd, "verdict": result["verdict"], "findings": finding_texts(result["findings"])}
+        review = {"round": rnd, "head": commit, "verdict": result["verdict"],
+                  "findings": finding_texts(result["findings"])}
         if self.gh and self.pr_number:
             self.update(review_published=False, review_commit=commit)
             self.verify_pr("publish")

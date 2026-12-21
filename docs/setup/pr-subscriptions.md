@@ -21,12 +21,18 @@ A Subscription lets one conversation follow a PR of any repo cloned in `~/worksp
 
 Without a webhook, subscribed PRs are checked only when the chat bridge starts (it scans every repo a dev job ran on
 or a live Subscription follows). There is no polling timer. For same-repo `agent/*` PRs, the PR Subscription Feed reports new
-commits, readiness, merges, closures and dev job results, including review findings. CI results, PR comments
+commits, readiness, merges, closures and dev job progress and results. CI results, PR comments
 and GitHub reviews alone don't trigger events.
+
+During a dev job, the conversation gets each published change with its check result and commit,
+plus the findings from each review. It can stay silent when work is on track or flag drift and
+repeated findings. The last review comes with the result. If the job runs out of rounds, the
+conversation recommends a next step. These read-only assessments use the subscribed session
+and its usage allowance. The job keeps running even if an update fails.
 
 Follow a branch or job before its PR exists to get one event when the PR opens ready for review.
 With `pr.review`, that event can start a review once per commit SHA. An existing PR waits for the next
-change. A draft sends a ready event when it leaves draft. If a running job opens the PR, its result
+change. A draft sends a ready event when it leaves draft. If a running job opens the PR, its first update
 covers the opening without a separate ready event or review.
 
 In chat, ask for it in your own words, for example "follow PR 12 in web-app and tell me when it's ready for review".
