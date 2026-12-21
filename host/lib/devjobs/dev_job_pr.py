@@ -163,7 +163,7 @@ def format_review_reports(job):
     count = chars = 0
     for review in reviews:
         findings = review.get("findings") or []
-        if not findings:
+        if not findings and not review.get("head"):
             continue
         rnd = review.get("round", job.get("round", "?"))
         label = "Merge review" if rnd == "merge" else f"Review round {rnd}"
@@ -173,6 +173,8 @@ def format_review_reports(job):
             label += f" (older digest, may be incomplete) · job verdict: {job.get('verdict') or 'unknown'}"
         else:
             label += f" · verdict: {review['verdict']}"
+        if review.get("head"):
+            label += f" · reviewed head: {review['head']}"
         parts.extend([label, *findings])
         count += len(findings)
         chars += sum(map(len, findings))

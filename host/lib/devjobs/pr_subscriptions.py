@@ -6,6 +6,7 @@ copy. The bridge pins a job or branch to one same-repo PR with root before deliv
 counts afterwards, even if another PR uses the branch.
 
 observe() checks for PR changes on each pr_sync scan. Pushes during a job wait for the next event.
+job_progress() queues a published step without taking responsibility for the job's result.
 job_ended() records the result for each subscription following the PR.
 pr_sub_turns handles activation and delivery in the subscribing conversation. See
 docs/architecture/pr-subscriptions.md for the lifecycle, tracing and activity records.
@@ -28,7 +29,8 @@ import time
 import host_config  # same directory
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
 from devjobs.pr_sub_binding import (
-    SHA, Refused, agent_pr_problem, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup, pr_facts,
+    SHA, Refused, adopt, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
+    job_base, job_failures, job_pr, lookup, pr_facts, running_job, terminal_without_pr,
 )
 from ra_common import signed as ra_signed
 from tracing import tracing, turn_record
@@ -40,6 +42,7 @@ NO_UPDATE = "NO_UPDATE"  # the whole reply, exactly (spaces around it aside): no
 ID = re.compile(r"[0-9a-f]{8}")
 LIVE = ("new", "active")
 REVIEW_EVENTS = ("push", "ready")  # events whose turn may use pr.review
+PROGRESS_EVENTS = ("dev_completed", "review_completed")
 ENDED_KEPT = 7 * 86400
 log = host_config.log
 _lock = threading.Lock()  # the bridge's threads (rescan, main, workers); the file lock covers the worker process
@@ -107,10 +110,6 @@ def snapshot():
 
 def live(sub):
     return isinstance(sub, dict) and sub.get("status") in LIVE and sub.get("id") not in _ending
-
-
-def bound_pr(sub):
-    return (sub.get("pr") or {}).get("number")
 
 
 def bind_label(bind):
@@ -286,15 +285,6 @@ def discard(sid, trace_id=None):
     trace("cancel", "ok", "job_not_queued", trace_id, sub=sid)
 
 
-def adopt(sub, facts, base=None):
-    """Use the job base for a newly opened PR so the first push reaches the next prompt."""
-    baseline = base if SHA.fullmatch(base or "") else facts["head"]
-    sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title", "created_at")}
-    sub["seen"] = {"head": baseline, "draft": facts["draft"], "state": facts["state"]}
-    if baseline and baseline not in sub["shas"]:
-        sub["shas"].append(baseline)
-
-
 def public(sub):
     """A record as `pr-sub list` shows it."""
     return {"id": sub["id"], "repo": sub["repo"], "bind": sub["bind"], "pr": bound_pr(sub), "status": sub["status"],
@@ -343,38 +333,6 @@ def new_event(kind, trigger, origin_trace_id, sub, **fields):
     trace("received", "ok", None, trace_id, trigger=trigger, origin_trace_id=tracing.valid_trace_id(origin_trace_id))
     trace("matched", "ok", None, trace_id, sub=sub["id"], event=kind, pr=bound_pr(sub))
     return {"id": secrets.token_hex(4), "kind": kind, "trace_id": trace_id, "at": int(time.time()), **fields}
-
-
-def follows(repo, number, branch):
-    """A job-like record for dev_job_leases.same_pr: a known PR number wins over the branch."""
-    return {"repo": repo, "pr_number": number, "branch": branch}
-
-
-def running_job(repo, number, branch, head=None, since=0):
-    """The job responsible for a push. Its final head remains attributable across the terminal save."""
-    me = follows(repo, number, branch)
-    finished = queued = None
-    active = dev_job_leases.active_ids(dev_jobs().JOBS_DIR)
-    for j in dev_jobs().list_jobs():
-        if not dev_job_leases.same_pr(j, me):
-            continue
-        if j.get("status") == "running" or (head and j["id"] in active):
-            return j["id"]
-        if j.get("status") == "queued":
-            queued = queued or j["id"]
-        # The final head is saved with terminal status. A scan between that save and job_ended
-        # still attributes the push to the job. A later ready transition is independent.
-        if (head and head == j.get("finished_head") and branch == j.get("branch")
-                and job_failures().finished_at(j) >= since):
-            finished = j["id"]
-    return finished or queued
-
-
-def finished_before_open(job, facts):
-    """A job can account for the branch head without having seen the PR that later used it."""
-    created = facts.get("created_at")
-    return (type(created) is int and job is not None and job.get("status") in ("done", "failed", "cancelled")
-            and 0 < job_failures().finished_at(job) < created)
 
 
 def commit_count(repo, old, new):
@@ -513,7 +471,6 @@ def changed(kept, facts, ended, trigger, scan_trace):
             job = job_failures().load(busy) if busy else None
             opened_ready = ra_signed.opened_ready(kept, facts) and (not busy or finished_before_open(job, facts))
             adopt(sub, facts, job_base(job or {}))
-            sub["seen"]["state"] = "open"
         seen, changes = sub["seen"], []
         old = seen.get("head")
         pushes = []
@@ -575,22 +532,10 @@ def job_result(job):
     return "approved" if job.get("verdict") in ("approve", "clean") else "findings"
 
 
-def terminal_without_pr(kept, job):
-    """Only the signed job binding can end without a PR. Never take finality from a queued event."""
-    return bool(job and kept["bind"].get("job") == job.get("id") and job.get("repo") == kept["repo"]
-                and (job.get("expected_repo") or kept["full_name"]).lower() == kept["full_name"].lower()
-                and not (ra_signed.bound_pr(kept) or kept.get("initial") or job_pr(job))
-                and job.get("status") in ("done", "cancelled", "failed"))
-
-
-def job_base(job):
-    return job.get("initial_head") if job.get("continues") else job.get("base_sha")
-
-
-def covers(sub, job):
+def covers(sub, job, *, progress=False):
     """sub follows the PR `job` worked on: the job it was set for, or the same PR (a known number on both sides
     wins over the branch: dev_job_leases.same_pr). An unbound --branch subscription matches by the branch only once
-    its PR is found (resolve_branch())."""
+    its PR is found (resolve_branch()). Progress can queue a candidate for the bridge to verify first."""
     if not live(sub) or sub.get("repo") != job.get("repo"):
         return False
     if job.get("expected_repo") and job["expected_repo"].lower() != sub["full_name"].lower():
@@ -598,6 +543,8 @@ def covers(sub, job):
     number = bound_pr(sub) or sub["bind"].get("pr")
     if sub["bind"].get("job") == job.get("id"):
         return not number or not job_pr(job) or job_pr(job) == number
+    if progress and not number:
+        return bool(job.get("branch") and sub["bind"].get("branch") == job["branch"])
     # The bridge may already have adopted a PR that opened after this job's terminal save.
     if not number or (not job_pr(job) and finished_before_open(job, sub.get("pr") or {})):
         return False
@@ -680,27 +627,72 @@ def job_ended(job):
         log(f"PR subscriptions: job {job.get('id')}: {e!r}")
 
 
-def add_job_event(sub, job, result, head):
-    if job["id"] in sub["jobs"]:
-        return
+def record_job_head(sub, job, head):
+    """Share the first PR match and push accounting across progress, rescans and the final result."""
     if not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job_pr(job):
         sub["pr"] = {"number": job_pr(job), "url": job.get("pr_url") or "", "branch": job.get("branch") or "",
                      "author": "", "title": job.get("title") or ""}
         sub["seen"] = {"head": None, "draft": False, "state": "open"}
-    seen = sub.get("seen") or {}
-    old = seen.get("head") or job_base(job) or (head if job.get("continues") else None)
-    if head and head not in sub["shas"]:
-        sub["shas"].append(head)
+    if not sub.get("pr") and "branch" in sub["bind"]:
+        # Keep the candidate's history separate until a lookup confirms this PR. The bridge can
+        # already have taken the previous event for verification when the worker publishes again.
+        shas = sub.setdefault("candidate_heads", {}).setdefault(str(job_pr(job)), [])
+        previous = shas[-1] if shas else None
+        pushes = []
+    else:
+        shas = sub["shas"]
+        previous = (sub.get("seen") or {}).get("head")
+        pushes, sub["pushes"] = sub["pushes"], []
+    old = previous or job_base(job) or (head if job.get("continues") else None)
+    if head and head not in shas:
+        shas.append(head)
         if head != old:
-            sub["pushes"].append({"job": job["id"], "commits": commit_count(sub["repo"], old, head), "old": old,
-                                  "new": head})
+            pushes.append({"job": job["id"], "commits": commit_count(sub["repo"], old, head), "old": old, "new": head})
     if head and sub.get("seen"):
         sub["seen"]["head"] = head
+    return old, pushes
+
+
+def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check=None, check_fix=None):
+    """Worker only. Snapshot the published step before the next turn replaces the report or advances HEAD."""
+    try:
+        if not job.get("pr_number") or not any(covers(s, job, progress=True) for s in snapshot().values()):
+            return
+        if kind == "dev_completed":
+            head = dev_jobs().git(dev_dir, "rev-parse", "HEAD")
+            fields = {"stage": "dev" if fix_round is None else "fix", "round": fix_round,
+                      "summary": summary, "check": check}
+            if check_fix:
+                fields["check_fix"] = check_fix
+        else:
+            report = job["review_reports"][-1]
+            head = report["head"]
+            fields = {"report": report, **pr_sub_context.job_summary(job)}
+        if not SHA.fullmatch(head):
+            raise ValueError("missing step commit")
+        with locked() as st:
+            for sub in st["subs"].values():
+                if not covers(sub, job, progress=True):
+                    continue
+                old, pushes = record_job_head(sub, job, head)
+                ev = new_event(kind, "job_step", job.get("trace_id"), sub, job=job["id"], pr=job_pr(job),
+                               head=head, old=old, pushes=pushes, **fields)
+                sub["events"].append(ev)
+                if sub.get("pr") and sub["status"] == "active":
+                    pr_sub_context.board(sub, ev["trace_id"], ev)
+    except Exception as exc:  # noqa: BLE001 (a failed progress update never stops the job)
+        trace("progress", "error", type(exc).__name__, job.get("trace_id"), job_id=job["id"], event=kind)
+        log(f"PR subscriptions: job {job['id']} progress failed ({type(exc).__name__})")
+
+
+def add_job_event(sub, job, result, head):
+    if job["id"] in sub["jobs"]:
+        return
+    old, pushes = record_job_head(sub, job, head)
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
-                   old=old, pushes=sub["pushes"], last=no_pr,
+                   old=old, pushes=pushes, last=no_pr,
                    **pr_sub_context.job_summary(job))
-    sub["pushes"] = []
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)
     if sub["status"] == "active":

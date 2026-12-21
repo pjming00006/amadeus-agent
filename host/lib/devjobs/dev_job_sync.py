@@ -337,6 +337,7 @@ class SyncSteps:
         stop the job: the reviewer gets the result and grades it. head: the commit before a fix turn; a fix turn
         that made no commits and left nothing uncommitted is not checked again. -> one line for the review
         prompt (self.check_line)."""
+        self.check_fix_summary = None  # Only the current step's progress event gets this reply.
         cmd = self.turn_check_cmd(stage, rnd)
         if not cmd:
             return self.check_line
@@ -353,6 +354,7 @@ class SyncSteps:
         session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
         self.update(dev_sessions=[*self.job.get("dev_sessions", []), session])
         self.note(f"check fix after the {stage} turn:\n{reply}")
+        self.check_fix_summary = reply.strip()[:700]
         ok, out = self.run_check(cmd, rnd, 2, stage)
         if ok:
             self.check_line = f"`{shown}` passed after a check fix turn (it failed right after the {stage} turn)"

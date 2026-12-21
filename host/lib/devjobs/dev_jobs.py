@@ -349,6 +349,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.unread_patches = []
         self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
+        self.pending_fix = None  # a checked fix may publish through defer_for_pr instead of publish_fix
+        self.pending_review = False  # the last review normally travels with the job result
         self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)
         self.followup_findings = []
         self.first_review_commit = None  # the commit review round 1 read, for the later rounds' prompts
@@ -578,16 +580,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
 
-    def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
-        """After a dev fix turn: push new commits, if any, and update the PR description either way
-        (a finding may be about the description alone)."""
-        if git(dev_dir, "rev-parse", "HEAD") == head:
-            self.note("dev agent made no new commits")
-        else:
-            self.lease_check("push")
-            self.push_branch(dev_dir, branch, "fix")
-        self.refresh_pr_body(gh, pr_number, reply)
-
     def refresh_pr_body(self, gh, pr_number, reply):
         """PATCH the PR description with the PR body at the end of a dev fix reply. Never fails the job."""
         if not (gh and pr_number):
@@ -598,6 +590,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             return
         if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
             self.note("PR description updated")
+            return True
 
     def patch_pr_body(self, gh, number, body, *, stage):
         try:
@@ -655,6 +648,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
             if not job.get("review_only"):
                 self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
+                self.report_published_fix()
 
         retained_lease = self.deferred_lease(original_lease, holder)
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
@@ -694,6 +688,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             runner.note(str(e))
             continuation_id, retained_lease = runner.defer_for_pr(
                 holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
+            runner.report_pending_review()  # a waiting job has no result event
         if not continuation_id:
             if not job.get("finishing"):
                 runner.finish_steps()
@@ -705,6 +700,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
     except NeedsAttention as e:
         runner.finish_needs_attention(e)
     except Cancelled:
+        runner.report_pending_review()
         finish_job(job, "cancelled", "ok", "cancelled")
         findings = job.get("open_findings") or []
         runner.tell("cancelled", ("Branch", job.get("branch")), ("Link", job.get("pr_url") or job.get("compare_url")),

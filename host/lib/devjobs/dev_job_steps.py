@@ -9,6 +9,7 @@ review, ends the job "needs attention", never "ready to merge".
 
 from chat.notice_format import shorten
 from ra_common.text import one_line
+from devjobs import pr_subscriptions
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
@@ -64,7 +65,7 @@ class JobSteps:
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
         last_comment = None
         created = False
-        recovered = self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD")
+        recovered = self._git(dev_dir, "log", "--oneline", "--no-decorate", f"refs/remotes/origin/{branch}..HEAD")
         if recovered and job.get("sync"):
             self.fail("The branch has unpublished commits. Continue the PR to review them.")
         if pr is None:
@@ -79,6 +80,8 @@ class JobSteps:
                 self.fail("Verifying the PR is required before publishing recovered commits.", reason="pr_lookup")
             # A stop can leave a fix unchecked. Even a lease conflict can publish it for a deferred job.
             self.turn_check("fix", 0)
+            commits = shorten(" · ".join(recovered.splitlines()), 700)
+            self.prepare_fix_progress(0, f"Recovered work from the previous job.\n{commits}")
             self.lease_check("push", resync=False)
         if not pr and gh and not job.get("sync"):
             pr, created = self.open_continued_pr()
@@ -87,6 +90,7 @@ class JobSteps:
         if recovered:
             self.verify_pr("continue")
             self.push_branch(dev_dir, branch, "continue")
+            self.report_published_fix()
             self.note(f"pushed the commits local branch {branch} had that origin didn't")
         # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
         if pr:
@@ -192,6 +196,8 @@ class JobSteps:
                 raise
             job_action(job, "open_pr", "ok", pr=pr["number"])
             self.record_pr(pr)
+            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, summary=summary,
+                                          check=self.check_line, check_fix=self.check_fix_summary)
         else:
             job_action(job, "open_pr", "refused", "no_github_identity")
             self.update(compare_url=self.compare_url())
@@ -246,10 +252,17 @@ class JobSteps:
                 break
             if rnd >= review_rounds(job) and self.finish_steps(exhausted=True):
                 break
+            # A review followed by more work needs its own turn. The last review travels with the result.
+            self.report_pending_review()
             self.run_review_fix(rnd, summary, result)
             summary = self.summary
         self.phase = None
         return verdict, result
+
+    def report_pending_review(self):
+        if self.pending_review:
+            pr_subscriptions.job_progress(self.job, "review_completed")
+            self.pending_review = False
 
     def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
         """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
@@ -301,5 +314,33 @@ class JobSteps:
         self.note(f"dev fix {rnd}:\n{summary}")
         self.check_cancel()
         self.turn_check("fix", rnd, head)
-        self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary)
+        # Prefer the fix report before the updated PR description for the progress event.
+        body = extract_pr_body(summary)
+        fix = summary.rpartition(body)[0].strip() if body else summary.strip()
+        self.prepare_fix_progress(rnd, fix or body)
+        if self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
+            self.report_published_fix()
+        else:
+            self.pending_fix = None
         self.summary = summary
+
+    def prepare_fix_progress(self, rnd, summary):
+        # The lease check can divert either push through defer_for_pr.
+        self.pending_fix = {"fix_round": rnd, "summary": summary, "check": self.check_line,
+                            "check_fix": self.check_fix_summary}
+
+    def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
+        """After a dev fix turn: push new commits, if any, and update the PR description either way
+        (a finding may be about the description alone)."""
+        pushed = self._git(dev_dir, "rev-parse", "HEAD") != head
+        if not pushed:
+            self.note("dev agent made no new commits")
+        else:
+            self.lease_check("push")
+            self.push_branch(dev_dir, branch, "fix")
+        return self.refresh_pr_body(gh, pr_number, reply) or pushed
+
+    def report_published_fix(self):
+        if self.pending_fix:
+            pr_subscriptions.job_progress(self.job, "dev_completed", dev_dir=self.dev_dir, **self.pending_fix)
+            self.pending_fix = None

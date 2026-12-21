@@ -20,9 +20,7 @@ revoke() (bridge_buttons "revoke_pr_sub", owner only; the Lambda checked the car
 
 import json
 import os
-import pathlib
 import re
-import secrets
 import subprocess
 import sys
 import time
@@ -34,22 +32,13 @@ from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_sub_context, pr_subscriptions as core
-from devjobs.dev_job_pr import format_review_reports
-from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
+from devjobs.pr_sub_binding import SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
+from devjobs.pr_sub_prompt import JOB_WORDS, PROMPTS, event_words, prompt
 from ra_common import grants
 from ra_common import signed as ra_signed
 from tracing import turn_record
 
 KIND, REVOKE = core.KIND, core.REVOKE
-PROMPTS = pathlib.Path(__file__).resolve().parent.parent / "prompts"
-PROMPT = PROMPTS / "pr-subscription.md"
-FACTS = PROMPTS / "pr-subscription-facts.md"
-DATA = PROMPTS / "pr-subscription-data.md"
-PUSHES_SHOWN = 20  # more pushes than this: the first and last ten, the rest counted
-TITLE_CHARS, BODY_CHARS, ERROR_CHARS = 300, 3000, 1500
-EVENT_WORDS = {"push": "new commits", "ready": "ready for review", "merged": "merged",
-               "closed": "closed without merging"}
-JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed"}
 log = host_config.log
 
 
@@ -97,8 +86,8 @@ def card_text(sub, kept):
     return notice(f"📡 PR subscription {kept['id']}", ("Repo", kept["repo"]), what,
                   ("PR", f"#{ra_signed.bound_pr(kept)}" if ra_signed.bound_pr(kept) and "pr" not in kept["bind"] else None),
                   ("Grant", grants.describe(kept.get("grants") or [])), ("Note", kept["note"]),
-                  "New commits, ready for review, merged or closed, and dev job results come back into this "
-                  "conversation.", "Revoke waits up to 24 hours without waking the host.",
+                  "This conversation gets PR updates, dev job progress and final results.",
+                  "Revoke waits up to 24 hours without waking the host.",
                   "Only a closed card confirms cancellation. If it stays open, tap Revoke again.")
 
 
@@ -256,105 +245,6 @@ def task_of(body):
     return {"id": task_id(d.get("sub"))} if isinstance(d, dict) else {}
 
 
-def short_head(head):
-    return head[:7] if SHA.fullmatch(str(head or "")) else "?"
-
-
-def push_line(p):
-    n = p.get("commits")
-    who = f"job {p['job']}" if ra_signed.JOB_ID(str(p.get("job") or "")) else "a push"
-    what = f"{n} commit{'s' if n != 1 else ''}" if isinstance(n, int) else "commits"
-    return f"- {who}: {what}, {short_head(p.get('old'))} -> {short_head(p.get('new'))}"
-
-
-def pushes_text(pushes):
-    """Every push recorded since the last event (the first and last ten of more than PUSHES_SHOWN, the rest
-    counted), with the totals."""
-    if not pushes:
-        return ""
-    if len(pushes) <= PUSHES_SHOWN:
-        lines = [push_line(p) for p in pushes]
-    else:
-        half = PUSHES_SHOWN // 2
-        middle = pushes[half:-half]
-        known = [p["commits"] for p in middle if isinstance(p.get("commits"), int)]
-        lines = [*(push_line(p) for p in pushes[:half]),
-                 f"- {len(middle)} more pushes ({sum(known)} commits"
-                 + (f", {len(middle) - len(known)} uncounted" if len(known) < len(middle) else "") + ")",
-                 *(push_line(p) for p in pushes[-half:])]
-    counted = [p["commits"] for p in pushes if isinstance(p.get("commits"), int)]
-    total = f"{len(pushes)} push{'es' if len(pushes) != 1 else ''}, {sum(counted)} commits" + (
-        " counted" if len(counted) < len(pushes) else "")
-    first, last = pushes[0].get("old"), pushes[-1].get("new")
-    return (f"Pushes since the last event ({total}, {short_head(first)} -> {short_head(last)}):\n"
-            + "\n".join(lines) + "\n")
-
-
-def compare_link(url, old, new):
-    m = re.match(r"(https://github\.com/[^/]+/[^/]+)/pull/\d+$", url or "")
-    if m and old and new and old != new and SHA.fullmatch(old) and SHA.fullmatch(new):
-        return f"{m[1]}/compare/{old}...{new}"
-    return url or "-"
-
-
-def first_old(ev):
-    """The head before the first change this event reports: the oldest recorded push's, else the event's."""
-    pushes = ev.get("pushes") or []
-    return (pushes[0].get("old") if pushes else None) or ev.get("old")
-
-
-def untrusted(text):
-    return core.job_failures().untrusted(text)
-
-
-def fill(path, values):
-    return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), path.read_text())
-
-
-def context(kept, sub, ev, pr=None, job=None, tag=None):
-    """(facts, data, counts) for the event turn: the owner's note,
-    repo, PR, event, head, author, compare range and pushes (lib/prompts/pr-subscription-facts.md); the PR's title
-    and description, review findings and job errors as untrusted data (pr-subscription-data.md). pr: the PR as GitHub
-    shows it now (its author, title and description), else what the subscription last saw."""
-    tag = tag or secrets.token_hex(4)
-    pr = pr or {}
-    rec = sub.get("pr") or {}
-    number = pr.get("number") or rec.get("number")
-    url = pr.get("html_url") or rec.get("url") or ""
-    author = str((pr.get("user") or {}).get("login") or rec.get("author") or "")
-    head = ev.get("head") or (pr.get("head") or {}).get("sha") or "-"
-    job_line = ""
-    body = ""
-    counts = {}
-    if ev["kind"] == "job":
-        words = JOB_WORDS.get(ev.get("result"), "ended")
-        job_line = f"Job: {ev['job']} ({words})\n"
-        if job and ev.get("result") == "failed":
-            body = f"Job {ev['job']} error:\n{str(job.get('error') or '-')[:ERROR_CHARS]}\n\n"
-        if job:
-            review, counts = format_review_reports(job)
-            if review:
-                body += f"Job {ev['job']} review:\n{review}\n\n"
-                if pr.get("body"):
-                    body += "PR description:\n"
-    body += str(pr.get("body") or "")[:BODY_CHARS]
-    facts = fill(FACTS, {"SUB": kept["id"], "NOTE": kept["note"], "REPO": kept["repo"], "PR": str(number or "?"),
-                         "EVENT": event_words(ev), "HEAD": head if SHA.fullmatch(head) else "-",
-                         "AUTHOR": author if GITHUB_LOGIN.fullmatch(author) else "-",
-                         "LINK": compare_link(url, first_old(ev), ev.get("head")), "JOB": job_line,
-                         "PUSHES": pushes_text(ev.get("pushes"))})
-    data = fill(DATA, {"TITLE": untrusted(str(pr.get("title") or rec.get("title") or "-")[:TITLE_CHARS]),
-                       "BODY": untrusted(body or "-"), "TAG": tag})
-    return facts, data, counts
-
-
-def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None):
-    """The event turn's prompt (lib/prompts/pr-subscription.md, with context())."""
-    facts, data, counts = context(kept, sub, ev, pr, job, tag)
-    review = (PROMPTS / "pr-subscription-review.md").read_text() if may_review else ""
-    return fill(PROMPT, {"FACTS": facts, "DATA": data, "REVIEW": review}), counts
-
-
 def take_event(sid, evid):
     """(record copy, event) with the event taken off the record (a crash after this loses it: accepted), or None."""
     with core.locked() as st:
@@ -377,17 +267,29 @@ def current_pr(sub, kept, ev, job=None):
         return invalid
     pin = kept.get("pin") or {}
     number = ra_signed.bound_pr(kept)
-    if ev["kind"] == "job":
+    candidate = False
+    if ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS:
         if (not job or job.get("id") != ev.get("job") or job.get("repo") != kept["repo"]
-                or ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job)
                 or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()):
             return invalid
-        ev.update(pr_sub_context.job_summary(job))  # includes events queued before summaries were stored
-        if core.terminal_without_pr(kept, job):
-            if sub.get("pr"):
+        if ev["kind"] in core.PROGRESS_EVENTS:
+            if waiting_branch(kept) and not sub.get("pr"):
+                # A hint on this delivery copy only. binding() checks the signed job and lookup()
+                # checks uniqueness before this branch can take responsibility for a PR.
+                candidate = True
+                sub["pr"] = {"number": ev.get("pr"), "branch": job.get("branch"), "job": job["id"]}
+            if (not core.job_pr(job) or ev.get("pr") != core.job_pr(job) or ev["pr"] != core.bound_pr(sub)
+                    or not SHA.fullmatch(str(ev.get("head") or ""))):
                 return invalid
-            ev["last"] = True
-            return kept, None, False
+        else:
+            if ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job):
+                return invalid
+            ev.update(pr_sub_context.job_summary(job))  # includes events queued before summaries were stored
+            if core.terminal_without_pr(kept, job):
+                if sub.get("pr"):
+                    return invalid
+                ev["last"] = True
+                return kept, None, False
         if pin and not core.covers(dict(sub, bind=kept["bind"], full_name=kept["full_name"],
                                         pr={"number": number, "branch": pin["branch"]}), job):
             return invalid
@@ -433,8 +335,16 @@ def current_pr(sub, kept, ev, job=None):
     if job and not core.covers(dict(sub, bind=kept["bind"], full_name=kept["full_name"], pr=facts), job):
         return invalid
     ev["pr_closed"] = facts["state"] in ("merged", "closed")
-    job_head = (job.get("finished_head") or ev.get("head")) if job else None
+    job_head = ev.get("head") if job else None
+    if ev["kind"] == "job":
+        job_head = job.get("finished_head") or job_head
     kept, _ = core.pinned(kept, facts, ev["trace_id"], job_head=job_head)
+    if kept and candidate:
+        with core.locked() as st:
+            record = st["subs"].get(sub["id"])
+            if core.live(record) and not record.get("pr"):
+                core.adopt(record, facts, job_head)
+                pr_sub_context.board(record, ev["trace_id"], ev)
     return (kept, dict(pr, html_url=facts["url"]), False) if kept else invalid
 
 
@@ -552,12 +462,6 @@ def resumable(state, lock, chat_id, kept, agents):
     return cid, dest, session, options, profile_id
 
 
-def event_words(ev):
-    if ev["kind"] == "job":
-        return f"dev job {ev['job']} {JOB_WORDS.get(ev.get('result'), 'ended')}"
-    if ev["kind"] == "ended":
-        return "its job ended without a PR"
-    return ", ".join(EVENT_WORDS[c] for c in ev.get("changes") or [ev["kind"]])
 
 
 def run(tb, notices, agents, msg, state, lock):
@@ -579,7 +483,7 @@ def run(tb, notices, agents, msg, state, lock):
     if str(msg.get("chat_id")) != chat_id:  # queued for another chat than root's: nothing goes there
         core.trace("turn", "skipped", "chat_mismatch", trace_id, sub=sub["id"])
         return core.note(sub, ev, "skipped", "chat_mismatch")
-    job = core.job_failures().load(ev["job"]) if ev["kind"] == "job" else None
+    job = core.job_failures().load(ev["job"]) if ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS else None
     kept, pr, unavailable = current_pr(sub, kept, ev, job)
     if not kept:
         core.trace("turn", "skipped", "unverified", trace_id, sub=sub["id"])
