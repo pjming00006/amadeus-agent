@@ -407,21 +407,31 @@ DeepSeek and local models keep the gateway alias, key exclusion, trace headers, 
 All three keep the same account directory, model settings, compaction, images, instructions and tools.
 With previews off or on unattended turns the wrapper still runs `exec --json`.
 
-- The client initializes, checks the account and calls `thread/start` or `thread/resume` with the saved ID.
+- The client checks the account and reads the project's layered settings with `config/read`.
+  It opts into the pinned server's experimental fields for the configured reviewer and runtime roots.
+  It calls `thread/start` or `thread/resume` with the saved ID.
   New threads inherit the wrapper's working directory. Passing it explicitly can
   [save project trust](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1532-L1562).
   The client checks the effective directory, sandbox, requested model and provider before dispatch.
-  On native resume it reads the project's effective settings with `config/read` and supplies the
+  On native resume it supplies the
   [provider as exec does](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L1712-L1725).
   This keeps the previous turn's model and one-time reasoning effort from replacing the current defaults.
-  It keeps [exec's headless approval policy](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L645).
-  Configured rules and MCP tools still work. The client grants no requests for extra permissions.
-- Startup failure falls back to the original exec invocation with the prompt still on stdin.
+- For ordinary user review the client checks that the thread uses exec's headless `never` policy
+  and the user reviewer. The turn inherits both. [AutoReview](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L858-L891)
+  goes through exec so project trust can require review. Configured rules and MCP tools still work.
+  The client grants no requests for extra permissions.
+- A fresh workspace uses [exec's roots](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/config/mod.rs#L3962-L3992)
+  from the working directory, wrapper additions and configured writable folders.
+  Resume lets the server restore the saved roots. The client checks the complete set and the
+  sandbox's writable folders, network access and temporary directory settings before dispatch.
+- Startup failure, named permissions or any mismatch uses the original exec command with the
+  prompt still on stdin. That turn loses live text.
   Once `turn/start` can have reached the server, a disconnect or missing reply ends the attempt.
-  Both paths require a recognized refusal before work for an automatic profile switch.
+  Every interactive path requires a recognized refusal before work for an automatic profile switch.
+  This includes previews switched off and failures to start the preview socket or reader.
   App Server also requires a matching [provider error code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L600-L626).
   On either path a 503 qualifies only on a gateway profile with the exact pre-call budget rejection.
-- Resume requests include turns so the [pinned server can restore usage](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4482-L4542).
+- Resume requests include turns so the [pinned server can restore usage](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4683-L4744).
   The adapter keeps only previous turn IDs. A rate-limit update can repeat those historical
   counts under the new turn ID. The adapter checks both total and last-call counters against
   the snapshot received before the new turn starts. Changed or unverifiable counts block replay.

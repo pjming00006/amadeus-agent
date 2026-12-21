@@ -388,20 +388,17 @@ codex_chat() {
   local err out rc=0
   err=$(mktemp)
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
-  local run=("$bin") streaming=false
-  if [ -n "${RA_PROGRESS_FD:-}" ] && [ "${RA_REPLY_TEXTS:-}" = 1 ] && [ "${RA_ORDERED_ROUTE:-}" = 1 ] &&
-      [ -z "${RA_TASK_KIND:-}" ] && [ "${RA_UNATTENDED_ROUTE:-}" != 1 ] && [ "${RA_READONLY:-}" != 1 ] &&
-      [ "${CODEX_NO_TOOLS:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]; then
-    streaming=true
+  local run=("$bin")
+  if codex_interactive_chat && [ -n "${RA_PROGRESS_FD:-}" ] && [ "${RA_REPLY_TEXTS:-}" = 1 ]; then
     run=(python3 -I "$(dirname "${BASH_SOURCE[0]}")/app_server.py" "$bin")
   fi
   [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "${run[@]}")
   out=$(PATH=$(cli_guard_path) provider_live "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
   CODEX_RC=$rc
   if chat_compaction_turn; then
-    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" "$streaming" <<<"$out" | codex_observe
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe
   else
-    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" "$streaming" <<<"$out" | codex_observe model
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe model
   fi
   rm -f "$err"
 }
@@ -430,6 +427,13 @@ s = tomllib.load(open(sys.argv[1], "rb")).get("mcp_servers", {})
 print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"[A-Za-z0-9_-]+", n)))' "$f" 2>/dev/null || true
 }
 
+# Preview setup and transport selection must never change the replay policy.
+codex_interactive_chat() {
+  [ "${RA_ORDERED_ROUTE:-}" = 1 ] && [ "${RA_UNATTENDED_ROUTE:-}" != 1 ] &&
+    [ -z "${RA_TASK_KIND:-}" ] && [ "${RA_READONLY:-}" != 1 ] &&
+    [ "${CODEX_NO_TOOLS:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]
+}
+
 # codex exec --json events (JSONL on stdin) -> the provider_chat JSON line.
 #   {"type":"thread.started","thread_id"}            session id
 #   {"type":"item.completed","item":{"type":"agent_message","text"}}   the reply (last one wins)
@@ -443,16 +447,21 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # Ordered retry uses the final turn.failed message in a pre-tool stream. The pinned exec schema has no
 # structured error code, so match the specific messages emitted by its protocol error formatter.
 # App Server also requires a matching v2 error code and no evidence of work, including token usage.
-# Args: resumed session id (or ""), codex exit code, stderr tail, model override (or "" = CLI-managed),
-# and whether this attempt requested streaming. The latter survives a startup fallback to exec.
+# Args: resumed session id (or ""), codex exit code, stderr tail, model override (or "" = CLI-managed).
 codex_parse() {
+  local interactive=false
+  codex_interactive_chat && interactive=true
   provider_event_lines | jq -nc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
-     --argjson streaming "${5:-false}" --arg model_refusal "$CODEX_MODEL_REFUSAL" --arg no_tools "${CODEX_NO_TOOLS:-}" '
+     --argjson interactive "$interactive" --arg model_refusal "$CODEX_MODEL_REFUSAL" --arg no_tools "${CODEX_NO_TOOLS:-}" '
     def resets: ([capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first);
     def provider_status($status):
       startswith("unexpected status \($status):") or
       ("exceeded retry limit, last status: \($status)" as $prefix |
        . == $prefix or startswith("\($prefix), request id: "));
+    def quota_rejection:
+      provider_status("429 Too Many Requests") or
+      test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
+      . == "Quota exceeded. Check your plan and billing details.";
     def gateway_rejection:
       # The gateway emits this refusal in its pre-call admission hook.
       ([capture("\\Aunexpected status 503 Service Unavailable: (?<body>\\{[^\\n]*?\\})(?:, url: https?://\\S+)?\\z").body][0] // ""
@@ -463,10 +472,15 @@ codex_parse() {
     | [$lines[] | strings | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
     | $ev[-1].app_server as $app
-    | ($streaming and $app == null) as $fallback
-    | ($app == null or $ev[-1].before_activity == true) as $before_activity
     | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
                      then .error.message | strings // "" else "" end) as $failure
+    | (($app == null or $app == "quota") and ($failure | quota_rejection)) as $quota
+    | ($ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
+       ($app == null or $ev[-1].before_activity == true) and
+       (($interactive | not) or all($ev[]; (has("usage") | not))) and
+       all($stream[:-1][]; if type != "object" then false else
+           (.type == "thread.started" or .type == "turn.started" or
+            (.type == "error" and .message == $failure)) end)) as $before_work
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
     | (if ($public | has("final")) then $public.final else
         [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last end) as $text
@@ -501,38 +515,35 @@ codex_parse() {
           ($error // "" | test("^(?:Error: )?(?:no rollout found|no session found|thread not found)\\b"; "i"))) then
         . + {session_gone: true, error: "The saved session was not found.", text: "", session_id: null}
       else . end
-    | if $app == "quota" or ($app == null and ($error // "" | test("usage limit|hit your .*limit"; "i"))) then
+    # An interactive turn can hit its limit after a tool call. Keep the notice even when replay is unsafe.
+    | if $interactive and ($app == "quota" or $quota) then
+        . + {limited: true, resets: ($failure | resets)}
+      elif ($interactive | not) and ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}
       else . end
-    | if $before_activity and ($app == null or $app == "model_refused") and
+    | if ($app == null or $app == "model_refused") and
         (if $ENV.RA_READONLY == "1" then $model != "" else ($ENV.RA_MODEL // "") != "" end) and
         $ENV.CODEX_TRACE_PROVIDER == null and
-        ($error // "" | test(if $fallback then "\\A(?:" + $model_refusal + ")" else $model_refusal end; "i")) then
+        (if $interactive then $before_work and ($failure | test("\\A(?:" + $model_refusal + ")\\.?\\z"; "i"))
+         else ($error // "" | test($model_refusal; "i")) end) then
         del(.limited, .resets)
         | . + {model_refused: true, error: (if $ENV.RA_READONLY == "1" then
                    "This account can\u0027t use review model \($model)."
                  else "This account can\u0027t use model \($model). Change or retire the profile." end),
                session_id: null}
       else . end
-    | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
-         $before_activity and
-         all($stream[:-1][]; if type != "object" then false else
-             (.type == "thread.started" or .type == "turn.started" or
-              (.type == "error" and .message == $failure)) end)
-      then
+    | if $before_work then
         if .model_refused and $ENV.RA_READONLY != "1" and ($failure | test($model_refusal; "i")) then
             . + {safe_retry: "model_refused", unavailable: .error}
-          elif ($app == null or $app == "quota") and ($failure | provider_status("429 Too Many Requests") or
-              test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
-              . == "Quota exceeded. Check your plan and billing details.") then
+          elif $quota then
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
           elif (($app == null or $app == "capacity") and
                 $failure == "Selected model is at capacity. Please try a different model.") or
                (($app == null or $app == "gateway") and
-                (($streaming | not) or $ENV.CODEX_TRACE_PROVIDER != null) and
+                (($interactive | not) or $ENV.CODEX_TRACE_PROVIDER == "deepseek" or $ENV.CODEX_TRACE_PROVIDER == "local") and
                 ($failure | gateway_rejection)) then
             del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
-          elif ($streaming | not) and $app == null and ($failure | provider_status("503 Service Unavailable")) then
+          elif ($interactive | not) and $app == null and ($failure | provider_status("503 Service Unavailable")) then
             del(.limited, .resets)
             | if $ENV.RA_UNATTENDED_ROUTE == "1" then . + {unavailable: "the provider returned 503"}
               else . + {safe_retry: "capacity", unavailable: "the model is at capacity"} end
@@ -541,8 +552,8 @@ codex_parse() {
             | . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
           else . end
       else . end
-    # Never return raw streaming failures (including exec fallback diagnostics) to the bridge.
-    | if ($streaming and .error != null and .model_refused != true) then
+    # Keep provider diagnostics out of interactive replies on both transports.
+    | if ($interactive and .error != null and .model_refused != true) then
         .error = "The model could not complete the turn."
         | if (.resets // "" | test("\\Aat ((Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([1-9]|[12][0-9]|3[01])(st|nd|rd|th), [0-9]{4} )?([1-9]|1[0-2]):[0-5][0-9] [AP]M\\z"))
           then . else del(.resets) end

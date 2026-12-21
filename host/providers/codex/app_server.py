@@ -23,8 +23,8 @@ def launch(argv):
         raise ValueError
     options = iter(args[3:-1])
     command = [binary]
-    thread = {"approvalPolicy": "never"}
-    turn = {"input": [], "approvalPolicy": "never"}
+    thread = {}
+    turn = {"input": []}
     roots = []
     for arg in options:
         if arg == "-c":
@@ -52,8 +52,6 @@ def launch(argv):
             turn["input"].append({"type": "localImage", "path": arg.partition("=")[2]})
         else:
             raise ValueError
-    if roots:
-        command.extend(["-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)])
     return [*command, "app-server", "--listen", "stdio://"], thread, turn, roots
 
 
@@ -65,6 +63,53 @@ def identifier(value):
     if not isinstance(value, str) or not 0 < len(value) <= 256:
         raise ValueError
     return value
+
+
+def thread_permissions(config, params, additions):
+    """Mirror exec's ordinary headless override. Leave AutoReview and named profiles to exec."""
+    if (config["approvals_reviewer"] not in (None, "user")
+            or config["approval_policy"] not in (None, "never", "on-request")
+            or config.get("default_permissions") is not None or config.get("permissions")):
+        raise ValueError
+    params["approvalPolicy"] = "never"
+    mode = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
+    if mode != "workspaceWrite":
+        return {"type": mode}
+
+    settings = config["sandbox_workspace_write"]
+    configured = settings["writable_roots"]
+    if not isinstance(configured, list) or settings["network_access"] is not True:
+        raise ValueError
+    cwd = params["cwd"]
+    roots = list(dict.fromkeys([cwd, *additions, *configured]))
+    if not all(isinstance(path, str) and os.path.isabs(path) for path in roots):
+        raise ValueError
+    # exec seeds a fresh thread with these roots. Resume lets the server
+    # restore saved roots. If they differ, let exec resolve the change.
+    if "threadId" not in params:
+        params["runtimeWorkspaceRoots"] = roots
+    return {"type": mode, "networkAccess": True, "writableRoots": set(roots) - {cwd},
+            "excludeSlashTmp": settings["exclude_slash_tmp"],
+            "excludeTmpdirEnvVar": settings["exclude_tmpdir_env_var"]}
+
+
+def verify_permissions(result, expected, cwd):
+    if (result["approvalsReviewer"] != "user" or result["approvalPolicy"] != "never"
+            or result.get("activePermissionProfile") is not None):
+        raise ValueError
+    sandbox = result["sandbox"]
+    if expected["type"] == "workspaceWrite":
+        # The legacy sandbox projection omits cwd. Check both the projection
+        # and the runtime roots, so neither lost nor extra grants pass.
+        if set(result["runtimeWorkspaceRoots"]) != expected["writableRoots"] | {cwd}:
+            raise ValueError
+        sandbox = dict(sandbox, writableRoots=set(sandbox["writableRoots"]))
+    elif expected["type"] == "readOnly":
+        expected["networkAccess"] = False
+        sandbox = {"networkAccess": False, **sandbox}
+    if sandbox != expected:
+        raise ValueError
 
 
 TOOLS = {"commandExecution": "command_execution", "fileChange": "file_change",
@@ -183,7 +228,10 @@ class Client:
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, env=env)
         signal.alarm(8)
-        init = self.request(1, "initialize", {"clientInfo": {"name": "remote_agent", "version": "1"}})
+        # The pinned server exposes runtimeWorkspaceRoots and the configured
+        # reviewer to experimental clients, including exec itself.
+        init = self.request(1, "initialize", {"clientInfo": {"name": "remote_agent", "version": "1"},
+                                              "capabilities": {"experimentalApi": True}})
         if not os.path.samefile(init["codexHome"], os.environ["RA_ACCOUNT_DIR"]):
             raise ValueError
         self.send(method="initialized")
@@ -192,12 +240,13 @@ class Client:
         # On 0.173.0 explicitly setting cwd on thread/start can persist project
         # trust. Inherit codex_chat's chdir, as exec does. Resume needs -C.
         cwd = params["cwd"]
+        config = self.request("config", "config/read", {"cwd": cwd, "includeLayers": False})["config"]
+        expected = thread_permissions(config, params, roots)
         if not resume:
             del params["cwd"]
         elif "modelProvider" not in params:
             # Like exec, override persisted provider/model/effort on resume even
             # when the CLI chooses the model. Read the same layered project config.
-            config = self.request("config", "config/read", {"cwd": cwd, "includeLayers": False})["config"]
             provider = config.get("model_provider")
             params["modelProvider"] = "openai" if provider is None else identifier(provider)
             if "model" not in params and config.get("model") is not None:
@@ -208,14 +257,9 @@ class Client:
         if resume:
             # Retain only IDs. Resumed items must never enter the current turn's output.
             self.previous_turns = {identifier(t["id"]) for t in result["thread"]["turns"]}
-        sandbox = result["sandbox"]
-        mode = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
-                "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
-        if ((resume and self.thread != resume) or result["approvalPolicy"] != "never"
-                or not os.path.samefile(result["cwd"], cwd) or sandbox["type"] != mode
-                or any(result[k] != params[k] for k in ("model", "modelProvider") if k in params)
-                or (mode == "workspaceWrite" and (not sandbox.get("networkAccess")
-                                                 or not set(roots) <= set(sandbox.get("writableRoots", []))))):
+        verify_permissions(result, expected, cwd)
+        if ((resume and self.thread != resume) or not os.path.samefile(result["cwd"], cwd)
+                or any(result[k] != params[k] for k in ("model", "modelProvider") if k in params)):
             raise ValueError
 
     def restored_usage(self):

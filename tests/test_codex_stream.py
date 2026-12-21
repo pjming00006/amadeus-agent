@@ -3,8 +3,9 @@
 import json
 import os
 import subprocess
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 
 import support
@@ -52,16 +53,47 @@ def end(status, **data):
 log(argv=sys.argv[1:], home=os.environ["CODEX_HOME"], gateway="RA_GATEWAY_API_KEY" in os.environ)
 proxy = "unexpected status 503 Service Unavailable: upstream request timed out"
 quota = "You’ve hit your usage limit. Try again at 9:05 PM."
+cwd = str(home / "workdir")
+additions = [str(home / p) for p in ("agent-memory", "files", "traces/turns", "traces/warehouse")]
+configured = [str(home / "configured")] if scenario in ("permissions", "automatic", "lost_root") else []
+workspace = [cwd, *additions, *configured]
+reviewer = "auto_review" if scenario == "automatic" else "user"
+# An explicitly untrusted project. Headless exec drops its never override for AutoReview.
+approval = "untrusted" if reviewer == "auto_review" else "never"
+assert os.getcwd() == cwd
+def tool_outcome(roots, policy, who):
+    # A permitted command needs both the configured folder and the wrapper's files directory.
+    if set(roots) != set(workspace) or (policy, who) != (approval, reviewer):
+        return "denied"
+    return "reviewed" if policy == "untrusted" else "allowed"
+
 if sys.argv[1] == "exec":
-    log(prompt=sys.stdin.read())
+    argv = sys.argv[1:]
+    details = {}
+    if scenario in ("permissions", "automatic"):
+        assert argv[argv.index("--sandbox")+1] == "workspace-write"
+        assert argv[argv.index("-C")+1] == cwd
+        assert "sandbox_workspace_write.network_access=true" in argv
+        assert not any(a.startswith(("approval_policy=", "approvals_reviewer=", "sandbox_workspace_write.writable_roots="))
+                       for a in argv)
+        extra = [argv[i+1] for i, opt in enumerate(argv) if opt == "--add-dir"]
+        details = dict(tool=tool_outcome([cwd, *extra, *configured], approval, reviewer))
+    log(prompt=sys.stdin.read(), **details)
     send(type="thread.started", thread_id=thread)
     send(type="turn.started")
-    if scenario.startswith("unsupported_"):
-        message = {"unsupported_proxy": proxy, "unsupported_quoted": proxy + " (model_not_found)",
-                   "unsupported_quota": quota, "unsupported_admission": os.environ.get("ADMISSION")}[scenario]
+    failure = scenario.removeprefix("unsupported_")
+    if failure in ("proxy", "quoted", "quota", "admission", "late_quota", "model"):
+        if failure == "late_quota":
+            send(type="item.started", item=dict(type="command_execution", id="tool", command="pwd"))
+        message = {"proxy": proxy, "quoted": proxy + " (model_not_found)", "quota": quota,
+                   "model": "The model 'model' does not exist.", "admission": os.environ.get("ADMISSION"),
+                   "late_quota": "You’ve hit your usage limit. Try again at Jan 2nd, 2027 9:05 PM."}[failure]
         send(type="error", message=message)
         send(type="turn.failed", error=dict(message=message))
         sys.exit(1)
+    if details:
+        send(type="item.completed", item=dict(id="cmd", type="command_execution", command="pwd",
+             status="completed" if details["tool"] != "denied" else "declined", exit_code=0))
     send(type="item.completed", item=dict(id="item_0", type="agent_message", text="Ordinary answer."))
     send(type="turn.completed")
     sys.exit()
@@ -70,23 +102,42 @@ print("debug hidden", file=sys.stderr)
 init = receive()
 if scenario.startswith("unsupported"):
     sys.exit(2)
+assert init["params"]["capabilities"]["experimentalApi"]
 send(id=init["id"], result=dict(userAgent="codex/0.173.0", codexHome=os.environ["CODEX_HOME"],
                                   platformFamily="unix", platformOs="linux"))
 assert receive()["method"] == "initialized"
 request = receive()
-if request["method"] == "config/read":
-    assert request["params"] == dict(cwd=os.getcwd(), includeLayers=False)
-    config = dict(model_provider=os.environ.get("CONFIG_PROVIDER"), model=os.environ.get("CONFIG_MODEL"))
-    send(id=request["id"], result=dict(config=config, origins={}))
-    request = receive()
+assert request["method"] == "config/read" and request["params"] == dict(cwd=cwd, includeLayers=False)
+config = dict(model_provider=os.environ.get("CONFIG_PROVIDER"), model=os.environ.get("CONFIG_MODEL"),
+              approvals_reviewer=reviewer if configured else None,
+              approval_policy="on-request" if scenario == "permissions" else None,
+              projects={cwd: dict(trust_level="untrusted")},
+              sandbox_workspace_write=dict(network_access=True, writable_roots=configured,
+                                           exclude_slash_tmp=bool(configured), exclude_tmpdir_env_var=False))
+if scenario == "missing_reviewer":
+    del config["approvals_reviewer"]
+if scenario == "named":
+    config["default_permissions"] = "custom"
+send(id=request["id"], result=dict(config=config, origins={}))
+request = receive()
 params = request["params"]
 if scenario == "rules":
     send(method="configWarning", params=dict(summary="Error parsing rules; custom rules not applied.", details="hidden"))
-roots = next((json.loads(s.split("=",1)[1]) for s in sys.argv if s.startswith("sandbox_workspace_write.writable_roots=")), [])
-sandbox = {"workspace-write":"workspaceWrite", "read-only":"readOnly", "danger-full-access":"dangerFullAccess"}
-policy = dict(type=sandbox[params["sandbox"]])
-if roots:
-    policy.update(networkAccess=True, writableRoots=roots)
+readonly = os.environ.get("RA_CODEX_SANDBOX") == "read-only"
+roots = [cwd] if readonly else workspace.copy()
+if scenario == "extra_root":
+    roots.append(str(home / "unexpected"))
+policy = dict(type="readOnly", networkAccess=False) if readonly else dict(
+    type="workspaceWrite", networkAccess=True, writableRoots=roots[1:], excludeSlashTmp=bool(configured),
+    excludeTmpdirEnvVar=False)
+if scenario == "lost_root":
+    policy["writableRoots"].remove(configured[0])
+if scenario == "different_runtime":
+    roots.remove(additions[0])
+if scenario == "changed_reviewer":
+    reviewer = "auto_review"
+if scenario == "changed_policy":
+    approval = "on-request"
 restore = request["method"] == "thread/resume" and not (params.get("model") or params.get("modelProvider"))
 previous = "019b32f4-3333-7444-8555-000000000003"
 history = request["method"] == "thread/resume" and not params.get("excludeTurns")
@@ -96,7 +147,7 @@ send(id=request["id"], result=dict(thread=dict(id=thread, turns=turns), cwd=os.g
                                    model=params.get("model", "previous" if restore else "default"),
                                    reasoningEffort="high" if restore else None,
                                    modelProvider=params.get("modelProvider","openai"),
-                                   approvalPolicy="never", approvalsReviewer="user"))
+                                   runtimeWorkspaceRoots=roots, approvalPolicy=approval, approvalsReviewer=reviewer))
 usage = dict(inputTokens=100, cachedInputTokens=40, cacheWriteInputTokens=0,
              outputTokens=8, reasoningOutputTokens=3, totalTokens=108)
 snapshot = dict(last=usage, total=usage, modelContextWindow=45056)
@@ -109,6 +160,17 @@ if history and scenario != "resume_missing":
     usage["cacheWriteInputTokens"] = 0
 req = receive()
 assert req["method"] == "turn/start"
+assert "approvalPolicy" not in req["params"] and "approvalsReviewer" not in req["params"]
+assert "sandboxPolicy" not in req["params"] and "runtimeWorkspaceRoots" not in req["params"]
+assert params["sandbox"] == ("read-only" if readonly else "workspace-write")
+assert params["approvalPolicy"] == approval and "approvalsReviewer" not in params
+assert not any(s.startswith("sandbox_workspace_write.writable_roots=") for s in sys.argv)
+if not readonly:
+    assert "sandbox_workspace_write.network_access=true" in sys.argv
+    if request["method"] == "thread/start":
+        assert params["runtimeWorkspaceRoots"] == workspace
+    else:
+        assert "runtimeWorkspaceRoots" not in params
 if scenario == "disconnect":
     sys.exit(1)
 started = dict(id=turn, items=[], status="inProgress", error=None)
@@ -151,6 +213,11 @@ notify("item/reasoning/textDelta", itemId="r", delta="hidden", contentIndex=0)
 item("completed", type="reasoning", id="r", summary=["hidden"], content=["hidden"])
 item("completed", type="agentMessage", id="note", text="Checking now.", phase="commentary")
 command = dict(type="commandExecution", id="call_1", command="echo hidden", cwd=os.getcwd(), commandActions=[])
+if scenario == "permissions":
+    outcome = tool_outcome([cwd, *policy["writableRoots"]], params["approvalPolicy"], reviewer)
+    log(tool=outcome)
+    if outcome == "denied":
+        fail("permission denied", "other")
 item("started", **command, status="inProgress")
 notify("item/commandExecution/outputDelta", itemId="call_1", delta="hidden")
 item("completed", **command, status="completed", exitCode=0, aggregatedOutput="hidden")
@@ -202,7 +269,8 @@ class CodexStreamTest(GatewayChatHarness):
         self.client({"local-qwen": None, "deepseek-flash": None}, windows={"local-qwen": 45056, "deepseek-flash": 65536})
         (self.tmp / "server.py").write_text(SERVER)
         self.fake("codex", 'exec python3 -I "$HOME/server.py" "$@"')
-        (self.tmp / "files").mkdir()
+        for path in ("agent-memory", "files", "traces/turns", "traces/warehouse", "configured"):
+            (self.tmp / path).mkdir(parents=True)
         self.image = self.tmp / "files" / "photo 1.png"
         self.image.touch()
         self.client_api = Client()
@@ -293,9 +361,9 @@ class CodexStreamTest(GatewayChatHarness):
         sent, = [p["text"] for m, p, _ in self.client_api.calls if m == "sendMessage"]
         for part in ("Earlier messages", "Checking now.", "The answer is growing. <b>Done.</b>"):
             self.assertEqual(sent.count(part), 1)
-        invocation, init, ready, start, dispatch, refusal = self.calls()
-        self.assertEqual([r["method"] for r in (init, ready, start, dispatch)],
-                         ["initialize", "initialized", "thread/start", "turn/start"])
+        invocation, init, ready, config, start, dispatch, refusal = self.calls()
+        self.assertEqual([r["method"] for r in (init, ready, config, start, dispatch)],
+                         ["initialize", "initialized", "config/read", "thread/start", "turn/start"])
         self.assertEqual(invocation["home"], str(self.tmp / ("account-" + provider)))
         self.assertEqual(invocation["gateway"], provider != "codex")
         self.assertEqual(start["params"]["approvalPolicy"], "never")
@@ -307,7 +375,7 @@ class CodexStreamTest(GatewayChatHarness):
         self.assertIn("error", refusal)
         args = invocation["argv"]
         self.assertIn("sandbox_workspace_write.network_access=true", args)
-        self.assertTrue(any(str(self.tmp / "files") in s for s in args))
+        self.assertIn(str(self.tmp / "files"), start["params"]["runtimeWorkspaceRoots"])
         self.assertTrue(any("model_auto_compact_token_limit=" in s for s in args))
         if provider != "codex":
             self.assertEqual(start["params"]["modelProvider"], "ra-gateway")
@@ -334,6 +402,44 @@ class CodexStreamTest(GatewayChatHarness):
 
     def test_deepseek(self):
         self.check_route("deepseek")
+
+    def test_exec_and_stream_permissions(self):
+        for session in ("", SESSION):
+            for scenario, outcome in (("permissions", "allowed"), ("automatic", "reviewed")):
+                for enabled in (False, True):
+                    with self.subTest(session=session, scenario=scenario, enabled=enabled):
+                        (self.tmp / "calls").unlink(missing_ok=True)
+                        with self.run_chat(session=session, scenario=scenario, enabled=enabled) as (_, proc):
+                            reply = self.finish(proc)
+                        calls = self.calls()
+                        self.assertEqual([c["tool"] for c in calls if "tool" in c], [outcome])
+                        self.assertEqual(reply["session_id"], SESSION)
+                        self.assertIsNone(reply["error"])
+                        streaming = enabled and scenario == "permissions"
+                        self.assertEqual(sum(c.get("method") == "turn/start" for c in calls), int(streaming))
+                        self.assertEqual(sum("prompt" in c for c in calls), int(not streaming))
+                        if streaming:
+                            method = "thread/resume" if session else "thread/start"
+                            params, = [c["params"] for c in calls if c.get("method") == method]
+                            self.assertEqual(params.get("threadId", ""), session)
+                            self.assertEqual(reply["text"], "The answer is growing. **Done.**")
+                        else:
+                            self.assertEqual("resume" in calls[-2]["argv"], bool(session))
+                            self.assertFalse(any(c.get("method", "").startswith("thread/") for c in calls))
+                            self.assertEqual(reply["text"], "Ordinary answer.")
+
+    def test_unverified_permissions_use_original_exec_before_dispatch(self):
+        for session in ("", SESSION):
+            for scenario in ("lost_root", "extra_root", "different_runtime", "missing_reviewer", "named",
+                             "changed_reviewer", "changed_policy"):
+                with self.subTest(session=session, scenario=scenario):
+                    (self.tmp / "calls").unlink(missing_ok=True)
+                    with self.run_chat(session=session, scenario=scenario) as (_, proc):
+                        self.assertEqual(self.finish(proc)["text"], "Ordinary answer.")
+                    calls = self.calls()
+                    self.assertFalse(any(c.get("method") == "turn/start" for c in calls))
+                    self.assertEqual([c["prompt"].strip() for c in calls if "prompt" in c], ["hidden prompt"])
+                    self.assertEqual("resume" in calls[-2]["argv"], bool(session))
 
     def test_cli_managed_resume_resets_model_and_one_turn_effort(self):
         with self.run_chat(enabled=False, RA_MODEL=None) as (_, proc):
@@ -443,24 +549,44 @@ class CodexStreamTest(GatewayChatHarness):
         self.enterContext(patch.object(tb.tracing, "append"))
         self.enterContext(patch.object(tb.transcript_record, "record"))
         self.enterContext(patch.object(tb.chat_handoff, "carry", return_value=("", False)))
-        for scenario in ("proxy", "unsupported_proxy", "unsupported_quoted", "unsupported_quota",
-                         "late_quota", "diagnostic", "quota", "resume_unchanged", "resume_increased",
-                         "resume_missing", "resume_wrong", "resume_incomplete"):
-            with self.subTest(scenario=scenario):
+        real_start = threading.Thread.start
+
+        def fail_receiver(thread):
+            if thread._target is live_reply.receive:
+                raise RuntimeError
+            return real_start(thread)
+
+        cases = [(mode, failure) for mode in ("on", "off", "socket", "receiver", "startup")
+                 for failure in ("proxy", "quota", "late_quota")]
+        cases += [("on", failure) for failure in ("diagnostic", "resume_unchanged", "resume_increased",
+                                                   "resume_missing", "resume_wrong", "resume_incomplete")]
+        for mode, failure in cases:
+            with self.subTest(mode=mode, failure=failure):
+                scenario = "unsupported_" + failure if mode == "startup" else failure
+                settings["values"]["telegram_streaming"] = "off" if mode == "off" else "on"
+                setup = nullcontext()
+                if mode == "socket":
+                    setup = patch.object(live_reply.socket, "socketpair", side_effect=OSError)
+                elif mode == "receiver":
+                    setup = patch.object(threading.Thread, "start", fail_receiver)
                 launches.clear()
                 (self.tmp / "calls").unlink(missing_ok=True)
-                resume = scenario.startswith("resume_")
+                resume = failure.startswith("resume_")
                 state = {"42": dict(tb.new_chat("codex", "main"), session=SESSION)} if resume else {}
-                tb.handle(self.channel, {"42"}, state, {"chat_id": 42, "user_id": 42, "text": "Please check."})
-                retry = scenario in ("quota", "unsupported_quota", "resume_unchanged")
+                with setup:
+                    tb.handle(self.channel, {"42"}, state, {"chat_id": 42, "user_id": 42, "text": "Please check."})
+                retry = failure in ("quota", "resume_unchanged")
                 self.assertEqual(launches, ["main", "alt"] if retry else ["main"])
                 calls = self.calls()
-                self.assertEqual(sum("prompt" in c for c in calls), int(scenario.startswith("unsupported_")))
+                expected_exec = len(launches) if mode in ("off", "socket", "receiver") else int(mode == "startup")
+                self.assertEqual(sum("prompt" in c for c in calls), expected_exec)
+                self.assertEqual(sum(c.get("method") == "initialize" for c in calls),
+                                 len(launches) if mode in ("on", "startup") else 0)
                 self.assertEqual(sum("prompt" in c or c.get("method") == "turn/start" for c in calls), len(launches))
                 if resume:
                     self.assertEqual([c["params"]["threadId"] for c in calls if c.get("method") == "thread/resume"],
                                      [SESSION])
-                if scenario == "late_quota":
+                if failure == "late_quota":
                     self.assertEqual(state["42"]["stalled"]["text"], "Please check.")
                     self.assertEqual(state["42"]["stalled"]["resets"], "at Jan 2nd, 2027 9:05 PM")
                 elif resume and not retry:
