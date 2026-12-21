@@ -86,8 +86,9 @@ in `execution.effective.launch_reasoning_effort`.
 An unsupported profile default is skipped with `control_unverified`. The trace leaves `execution.effective.reasoning_effort`
 unknown because passing the option does not confirm what the model used.
 
-Queue one complete feature per job. For a request with several separable features, queue them with
-`--after` to set the order up front. State non-goals and any rare cases that can wait.
+Queue one complete feature per job. State non-goals and any rare cases that can wait.
+Queue independent features without `--after`, even in the same repo. Use it only when a job needs
+another PR merged first or you explicitly want that order. The scheduler handles file overlap.
 
 #### Owner decisions
 
@@ -202,6 +203,11 @@ new jobs. Each group runs oldest first. Jobs in **different repos** can always r
 together only when their scopes don't overlap: `agent-dev start ... --scope GLOB` (repeatable, relative to the
 repo root, e.g. `--scope 'host/lib/devjobs/**' --scope docs/setup/dev-jobs.md`; a plain path covers what's under
 it). Without `--scope`, a continuation uses its PR's held lease and other jobs default to the whole repo.
+For new jobs, name the files or small modules you expect to edit, including specific tests and docs.
+For example, a lease fix might use `--scope host/lib/devjobs/dev_job_leases.py` and
+`--scope tests/test_dev_job_leases.py`. Leave out files you only read. Reserve a whole directory
+only when the work spans it.
+
 An explicit scope adds to any held lease. Use `--scope '**'` for the whole repo. Sync jobs take the PR's
 changed files. A second job also needs 1.2 GB of free memory (MemAvailable). A job that can't start doesn't hold
 up a later one that can, and keeps its place in line.
