@@ -97,6 +97,24 @@ def item_event(kind, item):
     emit(kind, item=mapped)
 
 
+def refusal(error):
+    """Classify only v2 provider refusals. A disconnect or a diagnostic can quote any status."""
+    info = error.get("codexErrorInfo")
+    if info == "usageLimitExceeded" or info in (
+        {"httpConnectionFailed": {"httpStatusCode": 429}},
+        {"responseTooManyFailedAttempts": {"httpStatusCode": 429}},
+    ):
+        return "quota"
+    if info == "modelNotFound":
+        return "model_refused"
+    if info == "serverOverloaded":
+        return "capacity"
+    if info == {"httpConnectionFailed": {"httpStatusCode": 503}}:
+        # codex_parse still requires the exact gateway admission response.
+        return "gateway"
+    return "unknown"
+
+
 class Client:
     def __init__(self):
         self.process = None
@@ -156,6 +174,14 @@ class Client:
         cwd = params["cwd"]
         if not resume:
             del params["cwd"]
+        elif "modelProvider" not in params:
+            # Like exec, override persisted provider/model/effort on resume even
+            # when the CLI chooses the model. Read the same layered project config.
+            config = self.request("config", "config/read", {"cwd": cwd, "includeLayers": False})["config"]
+            provider = config.get("model_provider")
+            params["modelProvider"] = "openai" if provider is None else identifier(provider)
+            if "model" not in params and config.get("model") is not None:
+                params["model"] = identifier(config["model"])
         result = self.request(2, "thread/resume" if resume else "thread/start", params)
         signal.alarm(0)
         self.thread = identifier(result["thread"]["id"])
@@ -200,14 +226,15 @@ class Client:
                 delta = data.get("delta") if set(data) == {"threadId", "turnId", "itemId", "delta"} else None
                 emit("item.delta", id=data["itemId"], delta=delta)
             elif method == "thread/tokenUsage/updated":
+                self.active = True
                 total = data["tokenUsage"]["total"]
                 self.usage = dict(input_tokens=total["inputTokens"], output_tokens=total["outputTokens"],
                                   cached_input_tokens=total["cachedInputTokens"])
             elif method == "error":
-                message = data["error"]["message"]
-                if data["willRetry"] or self.failure not in (None, message):
+                error = data["error"]
+                if data["willRetry"] is not False or self.failure not in (None, error):
                     self.active = True
-                self.failure = message
+                self.failure = error
             elif method.startswith(("item/", "hook/")):
                 self.active = True
 
@@ -232,14 +259,14 @@ class Client:
         if turn["status"] == "completed":
             emit("turn.completed", usage=self.usage)
             return 0
-        message = (turn.get("error") or {}).get("message")
-        if (self.active or turn["status"] != "failed" or not isinstance(message, str)
-                or self.failure not in (None, message)):
-            emit("turn.failed", error={"message": "The model stopped before finishing."})
-        else:
-            # Only an explicit terminal refusal before activity can reach the ordered
-            # retry classifier. Its raw diagnostics stay inside the parser.
-            emit("turn.failed", error={"message": message}, app_server=True)
+        error = turn.get("error") or {}
+        message = error.get("message")
+        kind = refusal(error) if turn["status"] == "failed" and isinstance(message, str) else "unknown"
+        before_activity = not self.active and self.failure in (None, error)
+        # Reporting a limit and authorizing another run are independent decisions.
+        if kind == "unknown" or not message:
+            message = "The model stopped before finishing."
+        emit("turn.failed", error={"message": message}, app_server=kind, before_activity=before_activity)
         return 1
 
     def close(self):

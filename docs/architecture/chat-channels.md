@@ -411,11 +411,17 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
   New threads inherit the wrapper's working directory. Passing it explicitly can
   [save project trust](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1532-L1562).
   The client checks the effective directory, sandbox, requested model and provider before dispatch.
+  On native resume it reads the project's effective settings with `config/read` and supplies the
+  [provider as exec does](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L1712-L1725).
+  This keeps the previous turn's model and one-time reasoning effort from replacing the current defaults.
   It keeps [exec's headless approval policy](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/lib.rs#L645).
   Configured rules and MCP tools still work. The client grants no requests for extra permissions.
 - Startup failure falls back to the original exec invocation with the prompt still on stdin.
   Once `turn/start` can have reached the server, a disconnect or missing reply ends the attempt.
-  Only a confirmed refusal before activity can allow the usual ordered profile switch.
+  An automatic profile switch requires a matching [provider error code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L600-L626)
+  and refusal message before work or token usage. A 503 qualifies only for the gateway's exact
+  pre-call budget rejection. Native usage limits still save the unanswered message and report
+  a recognized reset time after work starts, without replaying the turn.
   Stop signals the whole process group. The adapter also requests `turn/interrupt` while the turn ID
   and pipe are available, closes stdin and reaps the server. The group kill deadline still applies.
 - Only `item/agentMessage/delta` for the open assistant item on this thread and turn feeds partials.
@@ -524,7 +530,9 @@ Failure notices do not count as answers. Traces store no text.
    the model call and budget entry. A startup error on `bridge.app_server` means exec handled the attempt.
 6. Ask the chat to remember a sample word. Turn streaming off, ask for the word and check that the
    ordinary reply arrives without a draft. Switch it back on and ask again in the same conversation.
-   Restore the previous setting. These real-client and backend checks still need a live install.
+   On a native profile with CLI defaults, send `/reasoning once high` and two short prompts.
+   Check that only the first uses high effort. Restore the previous setting.
+   These checks still need a live install.
 
 ## Other Telegram callers
 

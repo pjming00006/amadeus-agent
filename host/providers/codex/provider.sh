@@ -441,6 +441,7 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): "texts", every agent_message of the turn, in order.
 # Ordered retry uses the final turn.failed message in a pre-tool stream. The pinned exec schema has no
 # structured error code, so match the specific messages emitted by its protocol error formatter.
+# App Server also requires a matching v2 error code and no evidence of work, including token usage.
 # Args: resumed session id (or ""), codex exit code, stderr tail, and model override (or "" = CLI-managed).
 codex_parse() {
   provider_event_lines | jq -nc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
@@ -450,8 +451,7 @@ codex_parse() {
       startswith("unexpected status \($status):") or
       ("exceeded retry limit, last status: \($status)" as $prefix |
        . == $prefix or startswith("\($prefix), request id: "));
-    def capacity_rejection:
-      . == "Selected model is at capacity. Please try a different model." or
+    def gateway_rejection:
       # The gateway emits this refusal in its pre-call admission hook.
       ([capture("\\Aunexpected status 503 Service Unavailable: (?<body>\\{[^\\n]*?\\})(?:, url: https?://\\S+)?\\z").body][0] // ""
        | try fromjson catch null
@@ -460,6 +460,8 @@ codex_parse() {
     | ($lines[-1] | objects // null) as $public
     | [$lines[] | strings | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
+    | $ev[-1].app_server as $app
+    | ($app == null or $ev[-1].before_activity == true) as $before_activity
     | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
                      then .error.message | strings // "" else "" end) as $failure
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
@@ -496,10 +498,11 @@ codex_parse() {
           ($error // "" | test("^(?:Error: )?(?:no rollout found|no session found|thread not found)\\b"; "i"))) then
         . + {session_gone: true, error: "The saved session was not found.", text: "", session_id: null}
       else . end
-    | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
+    | if $app == "quota" or ($app == null and ($error // "" | test("usage limit|hit your .*limit"; "i"))) then
         . + {limited: true, resets: ($error | resets)}
       else . end
-    | if (if $ENV.RA_READONLY == "1" then $model != "" else ($ENV.RA_MODEL // "") != "" end) and
+    | if $before_activity and ($app == null or $app == "model_refused") and
+        (if $ENV.RA_READONLY == "1" then $model != "" else ($ENV.RA_MODEL // "") != "" end) and
         $ENV.CODEX_TRACE_PROVIDER == null and ($error // "" | test($model_refusal; "i")) then
         del(.limited, .resets)
         | . + {model_refused: true, error: (if $ENV.RA_READONLY == "1" then
@@ -508,19 +511,23 @@ codex_parse() {
                session_id: null}
       else . end
     | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
+         $before_activity and
          all($stream[:-1][]; if type != "object" then false else
              (.type == "thread.started" or .type == "turn.started" or
               (.type == "error" and .message == $failure)) end)
       then
         if .model_refused and $ENV.RA_READONLY != "1" and ($failure | test($model_refusal; "i")) then
             . + {safe_retry: "model_refused", unavailable: .error}
-          elif ($failure | provider_status("429 Too Many Requests") or
+          elif ($app == null or $app == "quota") and ($failure | provider_status("429 Too Many Requests") or
               test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
               . == "Quota exceeded. Check your plan and billing details.") then
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
-          elif ($failure | capacity_rejection) then
+          elif (($app == null or $app == "capacity") and
+                $failure == "Selected model is at capacity. Please try a different model.") or
+               (($app == null or ($app == "gateway" and $ENV.CODEX_TRACE_PROVIDER != null)) and
+                ($failure | gateway_rejection)) then
             del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
-          elif ($failure | provider_status("503 Service Unavailable")) then
+          elif $app == null and ($failure | provider_status("503 Service Unavailable")) then
             del(.limited, .resets)
             | if $ENV.RA_UNATTENDED_ROUTE == "1" then . + {unavailable: "the provider returned 503"}
               else . + {safe_retry: "capacity", unavailable: "the model is at capacity"} end
@@ -530,9 +537,9 @@ codex_parse() {
           else . end
       else . end
     # Never return raw App Server failures (including provider diagnostics) to the bridge.
-    | if ($ev[-1].app_server == true and .error != null and .model_refused != true) then
+    | if ($app != null and .error != null and .model_refused != true) then
         .error = "The model could not complete the turn."
-        | if (.resets // "" | test("^(at ([A-Z][a-z]{2} [0-9]{1,2}(st|nd|rd|th), [0-9]{4} )?[0-9]{1,2}:[0-9]{2} [AP]M|in [0-9]+ (seconds?|minutes?|hours?))$"))
+        | if (.resets // "" | test("\\Aat ((Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([1-9]|[12][0-9]|3[01])(st|nd|rd|th), [0-9]{4} )?([1-9]|1[0-2]):[0-5][0-9] [AP]M\\z"))
           then . else del(.resets) end
       else . end'
 }

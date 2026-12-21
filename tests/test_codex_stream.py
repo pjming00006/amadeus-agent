@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import support
+from test_chat_fallback import GATEWAY_ADMISSION_REFUSAL
 from test_live_reply import Client
 from test_local_provider import GatewayChatHarness
 from chat import chat_reply, chat_turn, live_reply, owner_notice, telegram_preview, turn_core
@@ -64,6 +65,11 @@ send(id=init["id"], result=dict(userAgent="codex/0.173.0", codexHome=os.environ[
                                   platformFamily="unix", platformOs="linux"))
 assert receive()["method"] == "initialized"
 request = receive()
+if request["method"] == "config/read":
+    assert request["params"] == dict(cwd=os.getcwd(), includeLayers=False)
+    config = dict(model_provider=os.environ.get("CONFIG_PROVIDER"), model=os.environ.get("CONFIG_MODEL"))
+    send(id=request["id"], result=dict(config=config, origins={}))
+    request = receive()
 params = request["params"]
 if scenario == "rules":
     send(method="configWarning", params=dict(summary="Error parsing rules; custom rules not applied.", details="hidden"))
@@ -72,8 +78,11 @@ sandbox = {"workspace-write":"workspaceWrite", "read-only":"readOnly", "danger-f
 policy = dict(type=sandbox[params["sandbox"]])
 if roots:
     policy.update(networkAccess=True, writableRoots=roots)
+restore = request["method"] == "thread/resume" and not (params.get("model") or params.get("modelProvider"))
 send(id=request["id"], result=dict(thread=dict(id=thread, turns=[]), cwd=os.getcwd(), sandbox=policy,
-                                   model=params["model"], modelProvider=params.get("modelProvider","openai"),
+                                   model=params.get("model", "previous" if restore else "default"),
+                                   reasoningEffort="high" if restore else None,
+                                   modelProvider=params.get("modelProvider","openai"),
                                    approvalPolicy="never", approvalsReviewer="user"))
 req = receive()
 assert req["method"] == "turn/start"
@@ -83,11 +92,31 @@ started = dict(id=turn, items=[], status="inProgress", error=None)
 send(method="turn/started", params=dict(threadId=thread, turn=started))
 send(id=req["id"], result=dict(turn=started))
 item("completed", type="userMessage", id="user", content=req["params"]["input"])
-if scenario in ("quota", "diagnostic"):
-    message = ("You've hit your usage limit. Try again at 9:05 PM." if scenario == "quota"
-               else "debug hidden usage limit. Try again at hidden.")
-    end("failed", error=dict(message=message, codexErrorInfo="usageLimitExceeded" if scenario=="quota" else "other"))
+usage = dict(inputTokens=100, cachedInputTokens=40, outputTokens=8, reasoningOutputTokens=3, totalTokens=108)
+def fail(message, info):
+    error = dict(message=message, codexErrorInfo=info, additionalDetails="hidden")
+    notify("error", error=error, willRetry=False)
+    end("failed", error=error)
     sys.exit()
+if scenario == "used_quota":
+    notify("thread/tokenUsage/updated", tokenUsage=dict(last=usage, total=usage, modelContextWindow=45056))
+if scenario in ("quota", "used_quota"):
+    fail("You’ve hit your usage limit. Try again at 9:05 PM.", "usageLimitExceeded")
+if scenario == "diagnostic":
+    fail("debug hidden usage limit. Try again at 9:05 PM.", "other")
+if scenario == "bad_reset":
+    fail("You’ve hit your usage limit. Try again at hidden.", "usageLimitExceeded")
+if scenario == "overloaded":
+    fail("Selected model is at capacity. Please try a different model.", "serverOverloaded")
+if scenario == "model":
+    fail("The model 'model' does not exist.", "modelNotFound")
+if scenario == "http_quota":
+    fail("unexpected status 429 Too Many Requests: hidden", dict(httpConnectionFailed=dict(httpStatusCode=429)))
+if scenario == "disconnected":
+    fail("You’ve hit your usage limit.", dict(responseStreamDisconnected=dict(httpStatusCode=429)))
+if scenario in ("proxy", "admission"):
+    fail(os.environ.get("ADMISSION", "unexpected status 503 Service Unavailable: upstream request timed out"),
+         dict(httpConnectionFailed=dict(httpStatusCode=503)))
 item("started", type="reasoning", id="r", summary=[], content=[])
 notify("item/reasoning/textDelta", itemId="r", delta="hidden", contentIndex=0)
 item("completed", type="reasoning", id="r", summary=["hidden"], content=["hidden"])
@@ -97,8 +126,7 @@ item("started", **command, status="inProgress")
 notify("item/commandExecution/outputDelta", itemId="call_1", delta="hidden")
 item("completed", **command, status="completed", exitCode=0, aggregatedOutput="hidden")
 if scenario == "late_quota":
-    end("failed", error=dict(message="You've hit your usage limit.", codexErrorInfo="usageLimitExceeded"))
-    sys.exit()
+    fail("You’ve hit your usage limit. Try again at Jan 2nd, 2027 9:05 PM.", "usageLimitExceeded")
 mcp = dict(type="mcpToolCall", id="call_2", server="docs", tool="read", arguments={"key":"hidden"})
 item("started", **mcp, status="inProgress")
 item("completed", **mcp, status="completed", result=dict(content=[{"type":"text","text":"hidden"}]))
@@ -134,7 +162,6 @@ while not (home / "release").exists():
         sys.exit()
 item("completed", **answer, text="The answer is growing. **Done.**")
 notify("item/agentMessage/delta", itemId="msg_7", delta="hidden")
-usage = dict(inputTokens=100, cachedInputTokens=40, outputTokens=8, reasoningOutputTokens=3, totalTokens=108)
 notify("thread/tokenUsage/updated", tokenUsage=dict(last=usage, total=usage, modelContextWindow=45056))
 end("completed")
 '''
@@ -168,27 +195,30 @@ class CodexStreamTest(GatewayChatHarness):
     def traces(self):
         return [json.loads(line) for f in (self.tmp / "traces").glob("*/*.jsonl") for line in f.read_text().splitlines()]
 
-    @contextmanager
-    def run_chat(self, provider="codex", session="", scenario="normal", enabled=True, **extra):
-        model = {"codex": "model", "local": "local-qwen", "deepseek": "deepseek-flash"}[provider]
+    def start(self, provider, session, env, **options):
         account = self.tmp / ("account-" + provider)
         env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work),
                    RA_ACCOUNT_DIR=str(account), CODEX_HOME=str(account), RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"),
-                   RA_GPU_TOOL=str(self.gpu), RA_LAUNCH_SETTINGS='{"tool_trace":"on"}', RA_TRACE_ID=TRACE,
-                   RA_ATTEMPT_ID="t_0123456789abcdff", RA_TRACES=str(self.tmp / "traces"), RA_MODEL=model,
-                   RA_CONV_ID="c0ffee01", RA_REASONING_EFFORT="high", RA_INSTRUCTIONS="hidden instructions",
-                   RA_IMAGES=str(self.image), RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", SCENARIO=scenario)
-        env.update(extra)
+                   RA_GPU_TOOL=str(self.gpu), RA_LAUNCH_SETTINGS='{"tool_trace":"on"}',
+                   RA_TRACES=str(self.tmp / "traces")) | env
         script = (f". '{support.ROOT}/host/lib/common.sh'; . '{support.ROOT}/host/providers/{provider}/provider.sh'; "
                   'provider_chat "$1"')
+        return subprocess.Popen(["bash", "-euo", "pipefail", "-c", script, "fixture", session or ""],
+                                env={k: v for k, v in env.items() if v is not None}, text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True, **options)
+
+    @contextmanager
+    def run_chat(self, provider="codex", session="", scenario="normal", enabled=True, **extra):
+        model = {"codex": "model", "local": "local-qwen", "deepseek": "deepseek-flash"}[provider]
+        env = dict(RA_TRACE_ID=TRACE, RA_ATTEMPT_ID="t_0123456789abcdff", RA_MODEL=model,
+                   RA_CONV_ID="c0ffee01", RA_REASONING_EFFORT="high", RA_INSTRUCTIONS="hidden instructions",
+                   RA_IMAGES=str(self.image), RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", SCENARIO=scenario) | extra
         turn = chat_turn.Turn("42", body={"chat_id": 42})
         settings = {"values": {"telegram_streaming": "on" if enabled else "off"}}
         with patch.object(live_reply.host_config, "owner_settings_snapshot", return_value=(self.store, settings)), \
                 live_reply.interactive(turn, self.channel, turn.body), live_reply.launch(turn, env, TRACE) as options:
-            with subprocess.Popen(["bash", "-euo", "pipefail", "-c", script, "fixture", session],
-                                  env={k: v for k, v in env.items() if v is not None}, text=True,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  start_new_session=True, **options) as proc:
+            with self.start(provider, session, env, **options) as proc:
                 turn.started(proc)
                 proc.stdin.write("hidden prompt")
                 proc.stdin.close()
@@ -276,6 +306,24 @@ class CodexStreamTest(GatewayChatHarness):
     def test_deepseek(self):
         self.check_route("deepseek")
 
+    def test_cli_managed_resume_resets_model_and_one_turn_effort(self):
+        with self.run_chat(enabled=False, RA_MODEL=None) as (_, proc):
+            session = self.finish(proc)["session_id"]
+        for effort, provider, model in ((None, None, None), ("high", "custom", "configured"),
+                                        (None, "custom", None)):
+            with self.run_chat(session=session, RA_MODEL=None, RA_REASONING_EFFORT=effort,
+                               CONFIG_PROVIDER=provider, CONFIG_MODEL=model) as (_, proc):
+                self.assertEqual(self.finish(proc)["session_id"], session)
+            resume, dispatch = [r["params"] for r in self.calls()
+                                if r.get("method") in ("thread/resume", "turn/start")][-2:]
+            self.assertEqual(resume["threadId"], session)
+            self.assertEqual(resume["modelProvider"], provider or "openai")
+            self.assertEqual(resume.get("model"), model)
+            self.assertEqual(dispatch.get("effort"), effort)
+        invocations = [r["argv"] for r in self.calls() if "argv" in r]
+        self.assertEqual(invocations[0][0], "exec")
+        self.assertEqual(['model_reasoning_effort="high"' in args for args in invocations], [True, False, True, False])
+
     def test_off_resume_stop_resume(self):
         with self.run_chat(enabled=False) as (turn, proc):
             self.assertIsNone(turn.preview)
@@ -303,15 +351,20 @@ class CodexStreamTest(GatewayChatHarness):
         self.assertEqual(sum(c.get("method") == "turn/interrupt" for c in calls), 1)
 
     def test_only_startup_can_fall_back_to_exec(self):
-        for scenario in ("unsupported", "rules", "disconnect", "quota", "late_quota", "diagnostic"):
+        for scenario in ("unsupported", "rules", "disconnect", "quota", "used_quota", "late_quota", "diagnostic",
+                         "bad_reset"):
             with self.subTest(scenario=scenario), self.run_chat(scenario=scenario) as (_, proc):
                 result = self.finish(proc)
                 calls = self.calls()
                 self.assertEqual(sum(c.get("method") == "turn/start" or "prompt" in c for c in calls), 1)
                 self.assertEqual("prompt" in calls[-1], scenario in ("unsupported", "rules"))
-                self.assertEqual(result.get("safe_retry"), "quota" if scenario == "quota" else None)
-                if scenario == "quota":
-                    self.assertEqual(result["resets"], "at 9:05 PM")
+                _, _, limit = chat_reply.parse_reply("codex", 0, json.dumps(result), "")
+                expected = {"quota": {"resets": "at 9:05 PM", "safe_retry": "quota"},
+                            "late_quota": {"resets": "at Jan 2nd, 2027 9:05 PM"},
+                            "used_quota": {"resets": "at 9:05 PM"},
+                            "bad_reset": {"resets": None, "safe_retry": "quota"}}
+                self.assertEqual(limit, expected.get(scenario))
+                self.assertEqual(result.get("safe_retry"), (limit or {}).get("safe_retry"))
                 if scenario in ("unsupported", "rules"):
                     self.assertEqual(calls[-1]["prompt"].strip(), "hidden prompt")
                     self.assertEqual(result["text"], "Ordinary answer.")
@@ -319,6 +372,59 @@ class CodexStreamTest(GatewayChatHarness):
                     self.assertTrue(result["error"])
                 (self.tmp / "calls").unlink()
         self.assertTrue(any(e.get("reason") == "transport" for e in self.traces()))
+        self.assertNotIn("hidden", str((self.traces(), self.client_api.calls)))
+
+    def test_retry_requires_a_matching_error_code_and_message(self):
+        for scenario, expected in (("model", "model_refused"), ("overloaded", "capacity"),
+                                   ("http_quota", "quota"), ("disconnected", None)):
+            with self.subTest(scenario=scenario), self.run_chat(scenario=scenario) as (_, proc):
+                result = self.finish(proc)
+                self.assertEqual(result.get("safe_retry"), expected)
+                self.assertEqual(bool(result.get("limited")), expected == "quota")
+        for message, expected in ((GATEWAY_ADMISSION_REFUSAL, "capacity"),
+                                  (GATEWAY_ADMISSION_REFUSAL + " after forwarding", None)):
+            with self.run_chat("deepseek", scenario="admission", ADMISSION=message) as (_, proc):
+                result = self.finish(proc)
+                self.assertEqual(result.get("safe_retry"), expected)
+
+    def test_interactive_route_replays_only_confirmed_refusals(self):
+        tb = turn_core
+        chain = ["codex-main", "codex-alt"]
+        launches = []
+
+        def start(agent, account, session, extra, root, *, legacy_gateway_resume, **options):
+            launches.append(account)
+            extra["SCENARIO"] = scenario if account == "main" else "normal"
+            return self.start(agent, session, extra, **options)
+
+        (self.tmp / "release").touch()
+        settings = {"values": {"telegram_streaming": "on"}}
+        self.enterContext(patch.multiple(tb, STATE_FILE=self.tmp / "chats.json", instructions=lambda _: "",
+                                         default_agent=lambda: "codex", chat_agents=lambda: ["codex"],
+                                         load_route_state=lambda _: {"chain": chain, "rules": {}}))
+        self.enterContext(patch.object(tb.host_config, "owner_settings_snapshot", return_value=(self.store, settings)))
+        self.enterContext(patch.object(tb.named_profiles, "load", return_value={}))
+        self.enterContext(patch.object(tb.accounts, "logged_in", return_value=True))
+        self.enterContext(patch.object(tb.accounts, "start_chat", side_effect=start))
+        self.enterContext(patch.object(tb.gpu_wake, "before_turn", return_value=None))
+        self.enterContext(patch.object(tb.turn_record, "kill_strays"))
+        self.enterContext(patch.object(tb.tracing, "append"))
+        self.enterContext(patch.object(tb.transcript_record, "record"))
+        self.enterContext(patch.object(tb.chat_handoff, "carry", return_value=("", False)))
+        for scenario in ("proxy", "late_quota", "diagnostic", "quota"):
+            with self.subTest(scenario=scenario):
+                launches.clear()
+                state = {}
+                tb.handle(self.channel, {"42"}, state, {"chat_id": 42, "user_id": 42, "text": "Please check."})
+                self.assertEqual(launches, ["main", "alt"] if scenario == "quota" else ["main"])
+                self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls()), len(launches))
+                self.assertFalse(any("prompt" in c for c in self.calls()))
+                if scenario == "late_quota":
+                    self.assertEqual(state["42"]["stalled"]["text"], "Please check.")
+                    self.assertEqual(state["42"]["stalled"]["resets"], "at Jan 2nd, 2027 9:05 PM")
+                else:
+                    self.assertNotIn("stalled", state["42"])
+                (self.tmp / "calls").unlink()
 
     def test_preview_failure_never_replays(self):
         self.client_api.fail = True
