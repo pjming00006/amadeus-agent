@@ -33,7 +33,7 @@ from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_sub_context, pr_subscriptions as core
 from devjobs.pr_sub_binding import SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
-from devjobs.pr_sub_prompt import JOB_WORDS, PROMPTS, decision_context, event_words, prompt
+from devjobs.pr_sub_prompt import JOB_WORDS, PROMPTS, event_words, prompt
 from ra_common import grants
 from ra_common import signed as ra_signed
 from tracing import turn_record

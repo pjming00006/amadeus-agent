@@ -1,4 +1,4 @@
-"""Render PR subscription events and decision prompts with a separate block for untrusted data."""
+"""Render PR subscription events with a separate block for untrusted data."""
 
 import pathlib
 import re
@@ -14,13 +14,11 @@ PROMPTS = pathlib.Path(__file__).resolve().parent.parent / "prompts"
 PROMPT = PROMPTS / "pr-subscription.md"
 FACTS = PROMPTS / "pr-subscription-facts.md"
 DATA = PROMPTS / "pr-subscription-data.md"
-DECISION = PROMPTS / "pr-subscription-decision.md"
 PUSHES_SHOWN = 20  # more pushes than this: the first and last ten, the rest counted
 TITLE_CHARS, BODY_CHARS, ERROR_CHARS = 300, 3000, 1500
 EVENT_WORDS = {"push": "new commits", "ready": "ready for review", "merged": "merged",
                "closed": "closed without merging"}
-JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed",
-             "decision": "needs your decision"}
+JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed"}
 
 
 def event_words(ev):
@@ -94,7 +92,7 @@ def fill(path, values):
 
 
 def context(kept, sub, ev, pr=None, job=None, tag=None):
-    """(facts, data, counts) shared by the event turn and a subscribed job's decision turn: the owner's note,
+    """(facts, data, counts) for the event turn: the owner's note,
     repo, PR, event, head, author, compare range and pushes (lib/prompts/pr-subscription-facts.md); the PR's title
     and description, review findings and job errors as untrusted data (pr-subscription-data.md). pr: the PR as GitHub
     shows it now (its author, title and description), else what the subscription last saw."""
@@ -118,12 +116,10 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
             body, counts = format_review_reports({"review_reports": [ev["report"]]})
     elif ev["kind"] == "job":
         words = JOB_WORDS.get(ev.get("result"), "ended")
-        if ev.get("result") == "decision" and not ev.get("decision_turn"):
-            words += "; its decision card, with the choices, is in another conversation"
         job_line = f"Job: {ev['job']} ({words})\n"
-        if (job and ev["result"] in ("decision", "findings") and not job.get("review_only")
+        if (job and ev["result"] == "findings" and not job.get("review_only")
                 and not job.get("sync") and job.get("round") == review_rounds(job)
-                and job.get("verdict") in ("changes", "needs_decision")):
+                and job.get("verdict") == "changes"):
             job_line += "All review rounds used. Findings remain.\n"
         if job and ev.get("result") == "failed":
             body = f"Job {ev['job']} error:\n{str(job.get('error') or '-')[:ERROR_CHARS]}\n\n"
@@ -144,12 +140,6 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
     data = fill(DATA, {"TITLE": untrusted(str(pr.get("title") or rec.get("title") or "-")[:TITLE_CHARS]),
                        "BODY": untrusted(body or "-"), "TAG": tag})
     return facts, data, counts
-
-
-def decision_context(kept, sub, ev, pr=None, job=None):
-    """What a subscribed job's decision turn reads before the decision prompt (subscribed_decision)."""
-    facts, data, counts = context(kept, sub, ev, pr, job)
-    return fill(DECISION, {"FACTS": facts, "DATA": data}) + "\n", counts
 
 
 def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None):

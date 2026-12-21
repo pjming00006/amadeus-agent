@@ -1593,6 +1593,7 @@ class ProgressTest(Base):
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
     def test_failed_delivery_during_review_does_not_stop_a_description_fix_or_final_approval(self):
+        from test_dev_jobs_checks import set_check
         from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES
 
         worker, job, sid = self.subscribed_worker()
@@ -1601,10 +1602,12 @@ class ProgressTest(Base):
             self.gh.prs[7] = pr(head=worker.sh(worker.origin, "rev-parse", job["branch"]))
             self.tg.refuse[str(OWNER)] = self.tg.GONE
             self.deliver("The change needs attention.")
+            self.assertIn("Check fix: Repaired the initial check.", self.calls[-1]["text"])
             self.tg.refuse.clear()
             self.assertEqual(self.notes(sid)[-1]["step"], "failed")
 
-        worker.steps = [[worker.commit("initial"), PR_BODY.format(what="initial")],
+        worker.steps = [[set_check("bad"), PR_BODY.format(what="initial")],
+                        [set_check("ok"), "Repaired the initial check."],
                         [fail_delivery, REVIEW_CHANGES], PR_BODY.format(what="description fix"), REVIEW_APPROVE]
         done = worker.run_job(id=JOB, title=job["title"])
         self.assertEqual((done["status"], done.get("verdict")), ("done", "approve"), done.get("error"))
@@ -1614,6 +1617,7 @@ class ProgressTest(Base):
         self.deliver()
         self.deliver()
         self.assertIn("description fix", self.calls[-1]["text"])
+        self.assertNotIn("Repaired the initial check.", self.calls[-1]["text"])
         self.deliver("Approved.")
         self.assertIn(f"Review round 2 · verdict: approve · reviewed head: {done['review_commit']}",
                       self.calls[-1]["text"])
@@ -1772,18 +1776,20 @@ class ProgressTest(Base):
         self.deliver("Closed.")
         self.assertEqual(self.record(sid)["ended"]["reason"], "closed")
 
-    def test_decision_cannot_overtake_pending_progress(self):
+    def test_final_findings_cannot_overtake_pending_progress(self):
         sid = self.active()
         job = failed_job(status="running", pr_number=7)
         with mock.patch.object(dev_jobs, "git", return_value=HEAD_A):
             subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="first", check="passed")
-        job_queue.finish_job(job, "done", "ok", verdict="needs_decision", round=1, review_rounds=1,
-                             decision={"state": "waiting", "kind": "final", "since": dev_jobs.now_iso(), "round": 1})
-        job_failures.report_decision(job, now=self.now)
-        self.assertFalse(job_failures.waiting(self.now))
+        with mock.patch.object(subs, "branch_head", return_value=HEAD_A):
+            job_queue.finish_job(job, "done", "ok", verdict="changes", round=1, review_rounds=1)
+        self.assertEqual([ev["kind"] for ev in self.record(sid)["events"]], ["dev_completed", "job"])
         self.deliver()
-        self.assertTrue(job_failures.waiting(self.now))
-        self.assertTrue(self.record(sid)["events"][0]["decision_turn"])
+        self.assertIn("first", self.calls[-1]["text"])
+        self.assertEqual(self.record(sid)["events"][0]["result"], "findings")
+        self.deliver()
+        self.assertIn("All review rounds used", self.calls[-1]["text"])
+        self.assertEqual(self.record(sid)["events"], [])
 
     def test_revocation_drops_queued_progress_and_ignores_later_steps(self):
         job = failed_job(status="running", pr_number=7)

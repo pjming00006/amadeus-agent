@@ -193,7 +193,8 @@ class JobSteps:
                 raise
             job_action(job, "open_pr", "ok", pr=pr["number"])
             self.record_pr(pr)
-            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, summary=summary, check=self.check_line)
+            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, summary=summary,
+                                          check=self.check_line, check_fix=self.check_fix_summary)
         else:
             job_action(job, "open_pr", "refused", "no_github_identity")
             self.update(compare_url=self.compare_url())
@@ -310,7 +311,11 @@ class JobSteps:
         self.note(f"dev fix {rnd}:\n{summary}")
         self.check_cancel()
         self.turn_check("fix", rnd, head)
-        self.pending_fix = {"fix_round": rnd, "summary": fix or body, "check": self.check_line}
+        # Prefer the fix report before the updated PR description for the progress event.
+        body = extract_pr_body(summary)
+        fix = summary.rpartition(body)[0].strip() if body else summary.strip()
+        self.pending_fix = {"fix_round": rnd, "summary": fix or body, "check": self.check_line,
+                            "check_fix": self.check_fix_summary}
         if self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
             self.report_published_fix()
         else:

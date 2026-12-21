@@ -653,7 +653,7 @@ def record_job_head(sub, job, head):
     return old, pushes
 
 
-def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check=None):
+def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check=None, check_fix=None):
     """Worker only. Snapshot the published step before the next turn replaces the report or advances HEAD."""
     try:
         if not job.get("pr_number") or not any(covers(s, job, progress=True) for s in snapshot().values()):
@@ -662,9 +662,8 @@ def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check
             head = dev_jobs().git(dev_dir, "rev-parse", "HEAD")
             fields = {"stage": "dev" if fix_round is None else "fix", "round": fix_round,
                       "summary": summary, "check": check}
-            fixes = job.get("fix_summaries") or []
-            if fixes and fixes[-1]["stage"] == fields["stage"] + "_check":
-                fields["check_fix"] = fixes[-1]["summary"]
+            if check_fix:
+                fields["check_fix"] = check_fix
         else:
             report = job["review_reports"][-1]
             head = report["head"]
@@ -686,7 +685,7 @@ def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check
         log(f"PR subscriptions: job {job['id']} progress failed ({type(exc).__name__})")
 
 
-def add_job_event(sub, job, result, head, decision_turn=False):
+def add_job_event(sub, job, result, head):
     if job["id"] in sub["jobs"]:
         return
     old, pushes = record_job_head(sub, job, head)
