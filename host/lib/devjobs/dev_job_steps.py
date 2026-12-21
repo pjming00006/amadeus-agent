@@ -65,7 +65,7 @@ class JobSteps:
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
         last_comment = None
         created = False
-        recovered = self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD")
+        recovered = self._git(dev_dir, "log", "--oneline", "--no-decorate", f"refs/remotes/origin/{branch}..HEAD")
         if recovered and job.get("sync"):
             self.fail("The branch has unpublished commits. Continue the PR to review them.")
         if pr is None:
@@ -80,6 +80,8 @@ class JobSteps:
                 self.fail("Verifying the PR is required before publishing recovered commits.", reason="pr_lookup")
             # A stop can leave a fix unchecked. Even a lease conflict can publish it for a deferred job.
             self.turn_check("fix", 0)
+            commits = shorten(" · ".join(recovered.splitlines()), 700)
+            self.prepare_fix_progress(0, f"Recovered work from the previous job.\n{commits}")
             self.lease_check("push", resync=False)
         if not pr and gh and not job.get("sync"):
             pr, created = self.open_continued_pr()
@@ -88,6 +90,7 @@ class JobSteps:
         if recovered:
             self.verify_pr("continue")
             self.push_branch(dev_dir, branch, "continue")
+            self.report_published_fix()
             self.note(f"pushed the commits local branch {branch} had that origin didn't")
         # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
         if pr:
@@ -314,13 +317,17 @@ class JobSteps:
         # Prefer the fix report before the updated PR description for the progress event.
         body = extract_pr_body(summary)
         fix = summary.rpartition(body)[0].strip() if body else summary.strip()
-        self.pending_fix = {"fix_round": rnd, "summary": fix or body, "check": self.check_line,
-                            "check_fix": self.check_fix_summary}
+        self.prepare_fix_progress(rnd, fix or body)
         if self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
             self.report_published_fix()
         else:
             self.pending_fix = None
         self.summary = summary
+
+    def prepare_fix_progress(self, rnd, summary):
+        # The lease check can divert either push through defer_for_pr.
+        self.pending_fix = {"fix_round": rnd, "summary": summary, "check": self.check_line,
+                            "check_fix": self.check_fix_summary}
 
     def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
         """After a dev fix turn: push new commits, if any, and update the PR description either way

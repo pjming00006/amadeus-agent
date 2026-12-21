@@ -1591,6 +1591,69 @@ class ProgressTest(Base):
                           ("dev_completed", "silent"), ("job", "delivered")])
         self.assertNotIn("private", json.dumps([events, support.agent_actions("pr_sub.turn")]))
 
+    def stopped_fix(self):
+        from test_dev_jobs_checks import PR_BODY, REVIEW_CHANGES, set_check
+        from test_dev_jobs_sync import edit_f
+
+        worker, job, sid = self.subscribed_worker()
+        worker.steps = [[edit_f("initial\n", "initial"), PR_BODY.format(what="initial")], REVIEW_CHANGES,
+                        [set_check("bad"), lambda _: dev_jobs.request_cancel(JOB), "Stopped before checking."]]
+        stopped = worker.run_job(id=JOB, title=job["title"])
+        self.assertEqual(stopped["status"], "cancelled", stopped.get("error"))
+        self.assertEqual(worker.origin_log(stopped["branch"])[0], "initial")
+        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["dev_completed", "review_completed"])
+        support.FakeGitHub.prs = worker.gh.created_prs
+        worker.calls.clear()
+        worker.steps = [[set_check("ok"), "Repaired the recovered check."]]
+        return worker, sid
+
+    def recovered_progress(self, worker, sid):
+        events = [e for e in self.record(sid)["events"] if e["job"] == "second"]
+        self.assertEqual([e["kind"] for e in events], ["dev_completed"])
+        fix = events[0]
+        head = worker.sh(worker.origin, "rev-parse", worker.runner.branch)
+        self.assertEqual((fix["pr"], fix["stage"], fix["round"], fix["head"]), (7, "fix", 0, head))
+        self.assertEqual(worker.origin_log(worker.runner.branch)[:2], ["check.txt: ok", "check.txt: bad"])
+        self.assertIn("Recovered", fix["summary"])
+        self.assertIn("check.txt: bad", fix["summary"])
+        self.assertIn("`make validate` passed after a check fix turn", fix["check"])
+        self.assertEqual(fix["check_fix"], "Repaired the recovered check.")
+        self.assertEqual(fix["pushes"][0]["commits"], 2)
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+    def test_stopped_fix_reports_the_checked_push_before_review_and_one_result(self):
+        from test_dev_jobs_checks import REVIEW_APPROVE
+
+        worker, sid = self.stopped_fix()
+        worker.steps.append([lambda _: self.recovered_progress(worker, sid), REVIEW_APPROVE])
+        done = worker.run_job(id="second", continues={"pr": 7}, max_rounds=1)
+        self.assertEqual(done.get("verdict"), "approve", done.get("error"))
+        events = [e for e in self.record(sid)["events"] if e["job"] == "second"]
+        self.assertEqual([e["kind"] for e in events], ["dev_completed", "job"])
+        self.assertEqual((events[1]["result"], events[1]["head"]), ("approved", done["review_commit"]))
+        self.assertFalse(events[1]["pushes"])
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+    def test_stopped_fix_reports_once_when_a_file_hold_defers_review(self):
+        worker, sid = self.stopped_fix()
+        dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
+                           "pr_number": 193, "lease": ["f.txt"]})
+        with mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)), \
+                mock.patch("devjobs.pr_sync.refresh_dependencies"):
+            done = worker.run_job(id="second", continues={"pr": 7}, scope=["check.txt"])
+        self.assertEqual(done.get("verdict"), "waiting for #193", done.get("error"))
+        self.recovered_progress(worker, sid)
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+    def test_stopped_fix_failed_push_reports_only_failure(self):
+        worker, sid = self.stopped_fix()
+        with mock.patch.object(dev_jobs.Runner, "push_branch", side_effect=dev_jobs.JobError("push failed")):
+            done = worker.run_job(id="second", continues={"pr": 7})
+        self.assertEqual(done.get("error"), "push failed")
+        events = [e for e in self.record(sid)["events"] if e["job"] == "second"]
+        self.assertEqual([e["kind"] for e in events], ["job"])
+        self.assertEqual((events[0]["result"], events[0]["head"]), ("failed", done["initial_head"]))
+
     @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
     def test_failed_delivery_during_review_does_not_stop_a_description_fix_or_final_approval(self):
         from test_dev_jobs_checks import set_check

@@ -290,7 +290,7 @@ host/lib/devjobs/pr_subscriptions.py  Subscriptions (docs/architecture/pr-subscr
 host/lib/devjobs/pr_sub_context.py    short Subscription updates for the Feed and host-managed Open loops items
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
-host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription and decision turns
+host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription turns
 host/lib/devjobs/pr_sub_turns.py      PR Subscription Feed, FYI card with Revoke, one read-only "prsub" turn per event in
                             the subscribing conversation, a separate command for a granted review of the pinned head,
                             session resume and failure notices, NO_UPDATE, Revoke
