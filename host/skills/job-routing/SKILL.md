@@ -7,7 +7,7 @@ description: Inspect routing and profile references. Propose defaults, fallback 
 
 - Read the defaults and chain with `sudo ra-routes list`.
 - Propose a kind default with `sudo ra-routes propose KIND PROFILE [down|top|none]`.
-  Kinds are `task`, `followup`, `checkin`, `email`, `dev` and `decision`. Use `propose KIND --reset` to clear it.
+  Kinds are `task`, `followup`, `checkin`, `email`, and `dev`. Use `propose KIND --reset` to clear it.
 - Propose an order with `sudo ra-routes propose chain PROFILE …`. Reset with `propose chain --reset`.
   When the chain is empty or unset, background work has only the host default in its chain.
 - Propose chat fallback separately with `sudo ra-routes propose chat down|top|none`. The owner

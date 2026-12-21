@@ -54,7 +54,7 @@ from tracing import tracing
 WHOLE_REPO = "**"
 DEFAULT_PARALLEL = 2
 DEFAULT_MIN_FREE_MB = 1200  # MemAvailable needed to start a job while another runs (UNVERIFIED on the host)
-DEFAULT_AUTO_RELEASE_MINUTES = 120  # a held lease nobody decided on is released after this long (0 = never)
+DEFAULT_AUTO_RELEASE_MINUTES = 60  # a held lease is released after this long (0 = never)
 START_GAP = 60  # s after a start before the memory reading counts for the next one
 WAIT_POLL = 5  # s between checks while a job waits for another
 GIT_LOCK_WAIT = 300  # s to wait for a repo's git lock
@@ -212,8 +212,8 @@ def min_free_mb(cfg=None):
 
 
 def auto_release_minutes(cfg=None):
-    """agent_settings.dev_jobs_auto_release_minutes: release a held lease nobody decided on after this long
-    (default 120; 0 = never)."""
+    """agent_settings.dev_jobs_auto_release_minutes: release a held lease after this long
+    (default 60, 0 = never)."""
     return int_setting("dev_jobs_auto_release_minutes", DEFAULT_AUTO_RELEASE_MINUTES, 0, cfg)
 
 

@@ -26,7 +26,7 @@ Inside a job:
     provider error or cancel in either turn or check run) resets the branch to before the sync turn, so
     neither salvage nor a later --continue can push an unchecked merge; and a pass only counts with nothing
     left uncommitted in the worktree (only commits are pushed). Each check run's duration goes to the job
-    log and a dev_job.check trace event (also a run a cancel or the job deadline stops). Job 13h31h
+    log and a dev_job.check trace event (including runs stopped by the job deadline). Job 13h31h
     (2026-12-03) is why: its sync turn resolved 3 conflicts in 3 minutes, then waited 20 on
     `while pgrep -f "make validate"`, a loop that matches itself. A reply that starts with
     "NEEDS DECISION:" stops the job for the owner;
@@ -60,7 +60,6 @@ import subprocess
 import time
 
 import host_config
-from devjobs.dev_job_decision import fix_turn_fields
 from devjobs.dev_job_pr import format_findings
 from tracing import tracing
 from devjobs.dev_job_recovery import is_ancestor, merge_conflicts, merge_in_progress, uncommitted_paths
@@ -322,7 +321,7 @@ class SyncSteps:
                         output=tail(out, CHECK_OUTPUT_CHARS))
         self.phase = ("sync", rnd)
         session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
-        self.update(**fix_turn_fields(self.job, session, rnd, "sync_check", reply))
+        self.update(dev_sessions=[*self.job.get("dev_sessions", []), session])
         self.note(f"check fix:\n{reply}")
         self.merge_left_clean(conflicts, "the check fix turn", reply)
         ok, out = self.run_check(cmd, rnd, 2, "sync")
@@ -352,7 +351,7 @@ class SyncSteps:
             return self.check_line
         ask = self.load("turn_check_fix", branch=self.branch, check=shown, output=tail(out, CHECK_OUTPUT_CHARS))
         session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
-        self.update(**fix_turn_fields(self.job, session, rnd, f"{stage}_check", reply))
+        self.update(dev_sessions=[*self.job.get("dev_sessions", []), session])
         self.note(f"check fix after the {stage} turn:\n{reply}")
         ok, out = self.run_check(cmd, rnd, 2, stage)
         if ok:
@@ -389,11 +388,12 @@ class SyncSteps:
         duration goes to the job log and a dev_job.check trace event (metadata only; stage: the turn it follows,
         sync | dev | fix; review: before a review-only job's review), also when a cancel or the job deadline stops
         it (then re-raised)."""
+        self.check_cancel()
         shown = " ".join(cmd)
         started = time.monotonic()
         code, reason, out = None, None, ""
 
-        def record(word):  # passed / failed / stopped (by a cancel or the job deadline)
+        def record(word):  # passed / failed / stopped (by the job deadline)
             secs = int(time.monotonic() - started)
             self.note(f"{stage} turn: repo check (`{shown}`, run {attempt}): {word} in {secs // 60} min {secs % 60} s"
                       + (f" ({reason})" if word == "stopped" else "")
@@ -413,7 +413,7 @@ class SyncSteps:
         else:
             try:
                 done = self.wait_killable(p, None, started + CHECK_TIMEOUT)
-            except BaseException as e:  # Cancelled or the job deadline: still leave the duration and an event
+            except BaseException as e:  # Even on a deadline, leave the duration and an event
                 reason = "job_timeout" if getattr(e, "reason", None) == "timeout" else "cancelled"
                 record("stopped")
                 raise
@@ -430,6 +430,7 @@ class SyncSteps:
                        "(`git status --porcelain`):\n" + "\n".join(dirty[:30]) + ("\n…" if len(dirty) > 30 else ""))
         passed = reason is None
         record("passed" if passed else "failed")
+        self.check_cancel()
         return passed, out
 
     def merge_note(self, sync):
@@ -440,7 +441,7 @@ class SyncSteps:
                 f"`git diff {m}^1 {m}` and `git diff {m}^2 {m}`. The runner's repo check after the merge: "
                 f"{sync.get('check') or 'not run'}.")
 
-    def merge_review(self, sync, *, publish=True):
+    def merge_review(self, sync):
         """A review of only the merge resolution (lib/prompts/review-merge.md), resuming the reviewer's session
         when there is one. -> the parsed review."""
         self.review_checkout()
@@ -467,24 +468,17 @@ class SyncSteps:
                         files=bullets(sync["files"]), merge=sync["merge"], later=later,
                         check=self.merge_check(saved_base),
                         validate=sync.get("check") or "not run", reply=reply or "(nothing)", task=self.job["task"])
-        options = {} if publish else {"publish": False}
-        return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=paths, **options)
+        return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=paths)
 
-    def final_check(self, *, publish=True):
+    def final_check(self):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module
-        docstring). Return True after a sync. Raise NeedsAttention when the branch can't be made clean.
-        Acceptance defers publication until the merge review passes and the worker records the checked head."""
+        docstring). Return True after a sync. Raise NeedsAttention when the branch can't be made clean."""
         conflicts = self.sync_conflicts()
         if not conflicts:
             return False
         self.note(f"final check: {self.base} moved; conflicts in {', '.join(conflicts)}")
-        if publish:
-            sync = self.sync_turn(conflicts, "final")
-            result = self.merge_review(sync)
-        else:
-            sync = self.prepare_sync(conflicts, "final")
-            self.lease_check("sync", resync=False)
-            result = self.merge_review(sync, publish=False)
+        sync = self.sync_turn(conflicts, "final")
+        result = self.merge_review(sync)
         if result["verdict"] != "approve":
             raise NeedsAttention("the reviewer has findings on the merge resolution", conflicts,
                                  format_findings(result)[:1500])

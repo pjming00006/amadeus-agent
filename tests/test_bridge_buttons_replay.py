@@ -1,7 +1,7 @@
 """Host button taps on the chat queue: what the chat bridge does with each, from the queue message to every call.
 
 tests/fixtures/bridge_buttons.json holds one case per tap: each button command the Lambda queues (stay, new,
-switch_model, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities), the idle notice's old
+switch_model, go, retry_job, release_job, sync_pr, sync_ignore, capabilities), the idle notice's old
 idle_new and idle_summary and the usage-limit card's old fallback (no longer queued, but a body may still wait from
 before a deploy) and one unknown command, from the owner, another allowed user and someone not allowed, with and without a trace id and a
 token, and once each with a scheduled task's "task" or a "file" in the body. For each it lists, in order, what the
@@ -37,7 +37,7 @@ from tracing import tracing
 
 FIXTURE = support.ROOT / "tests/fixtures/bridge_buttons.json"
 OWNER, OTHER, STRANGER = "42", "77", "99"
-COMMANDS = ("stay", "idle_new", "idle_summary", "new", "switch_model", "fallback", "go", "retry_job", "decide_job", "release_job",
+COMMANDS = ("stay", "idle_new", "idle_summary", "new", "switch_model", "fallback", "go", "retry_job", "release_job",
             "sync_pr", "sync_ignore", "capabilities", "unknown_tap")
 USERS = {"owner": OWNER, "other": OTHER, "stranger": STRANGER}
 TRACE = "t_0123456789abcdef"
@@ -157,10 +157,6 @@ def recording(bridge):
             raise RuntimeError("retry failed")
         return "retried"
 
-    def tap_decision(notices, body):
-        bridge.note("job_failures.tap_decision", notices, body)
-        return "ok", None
-
     def request_release(body):
         bridge.note("dev_job_gates.request_release", body)
         return "released"
@@ -178,7 +174,6 @@ def recording(bridge):
     RunNow.bridge = bridge
     with mock.patch.object(threading, "Thread", RunNow), \
             mock.patch.object(job_failures, "retry", retry), \
-            mock.patch.object(job_failures, "tap_decision", tap_decision), \
             mock.patch.object(dev_job_gates, "request_release", request_release), \
             mock.patch.object(pr_sync, "tap", sync_tap), mock.patch.object(pr_sync, "ignore", sync_ignore), \
             mock.patch.object(tracing, "write_action", write_action), \
@@ -199,7 +194,7 @@ def cases():
             body["token"] = token
         if command == "release_job":
             body["release_kind"] = "lease"
-        if command in ("decide_job", "sync_pr", "sync_ignore", "release_job"):
+        if command in ("sync_pr", "sync_ignore", "release_job"):
             body["card_text"] = "card"
         name = f"{command}/{who}/{'trace' if trace else 'no-trace'}/{token or 'no-token'}"
         yield name, body
@@ -259,7 +254,7 @@ class BridgeButtonsReplay(unittest.TestCase):
         for kind in ("delete", "mark", "activity", "enqueue", "start_setting", "queue_lane_turn",
                      "control", "answer", "answer_error", "thread", "tap_stay", "switch_to", "tap_new", "tap_idle_new",
                      "show_capabilities",
-                     "job_failures.retry", "job_failures.tap_decision", "dev_job_gates.request_release",
+                     "job_failures.retry", "dev_job_gates.request_release",
                      "pr_sync.tap", "pr_sync.ignore", "trace"):
             self.assertIn(kind, seen)
 

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from chat import chat_selection
 import accounts  # same directory
 import host_config  # same directory
-from devjobs.dev_job_decision import choice_text, pending
+from ra_common.signed import MAX_DEV_ROUNDS
 from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
 from chat.notice_format import Detailed, compact_duration, notice, shorten
@@ -15,8 +15,19 @@ from ra_common.text import one_line
 MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
 
 
+def default_rounds():
+    return max(1, min(MAX_DEV_ROUNDS, host_config.operational_limit("dev_review_rounds", MAX_ROUNDS)))
+
+
 def review_rounds(job):
-    return 1 if job.get("review_only") else job.get("review_rounds", MAX_ROUNDS)
+    if job.get("review_only"):
+        return 1
+    return job.get("review_rounds", job.get("max_rounds", MAX_ROUNDS))
+
+
+def remaining(job):
+    return max(0, review_rounds(job) - job.get("completed_rounds", 0))
+
 
 # One card per job: "<emoji> <times> · <id> · <state>", then the full title, then the PR. Times are local,
 # "HH:MM" today and "MM/DD HH:MM" on other days (per timestamp): queued "15:20", running "14:44 → started 16:20",
@@ -28,7 +39,7 @@ def review_rounds(job):
 
 JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
 VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly",
-                 "accepted": "accepted with follow-ups"}  # accepted: lib/devjobs/dev_job_decision.py
+                 "accepted": "accepted with follow-ups"}
 RECENT_FINISHED = 5
 
 
@@ -49,7 +60,7 @@ def local_tz_name():
     return host_config.owner_tz_name()
 
 
-def job_state(job, now, position=None, newer=None):
+def job_state(job, now, position=None):
     """"running 26m · review 1/3", "queued (#1 in line) · waiting 1h22m", "ran 47m · review approved",
     "failed · ran 1h12m", "cancelled (never started)"..."""
     status = job.get("status") or "unknown"
@@ -74,19 +85,6 @@ def job_state(job, now, position=None, newer=None):
     if status == "done":
         state = f"ran {ran}" if ran else "done"
         verdict = job.get("verdict")
-        if newer:
-            return f"continued as {newer}"
-        if (job.get("decision") or {}).get("state") == "accepting":
-            return "acceptance in progress"
-        if pending(job):
-            d = job["decision"]
-            if d["state"] == "timeout":
-                return "needs decision · files released"
-            since = parse_time(d.get("since"))
-            minutes = max(0, int((now - since).total_seconds() // 60)) if since else 0
-            return f"needs decision ({d['kind']}) · waiting {minutes // 60}h {minutes % 60}m"
-        if verdict == "needs_decision" and (child := (job.get("decision") or {}).get("continuation_id")):
-            return f"continued as {child}"
         return f"{state} · {VERDICT_WORDS.get(verdict, verdict)}" if verdict else state
     if status in ("failed", "cancelled"):
         return f"{status} · ran {ran}" if ran else status
@@ -155,12 +153,12 @@ def job_update(job, title, lines, head, detail):
     return msg, detail
 
 
-def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False, newer=None):
+def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False):
     """One card; waits: why a queued job can't start yet (dev_jobs.startable)."""
     now = now or datetime.now(timezone.utc)
     times = job_times(job, now, host_config.zone(tz_name or host_config.DEFAULT_TZ))
     head = f"{job_emoji(job)} {times} ·" if times else job_emoji(job)
-    line = f"{head} {job.get('id', '?')} · {job_state(job, now, position, newer)}"
+    line = f"{head} {job.get('id', '?')} · {job_state(job, now, position)}"
     line += f" · {profile_label(job)}"
     if job.get("continues"):
         line += f" · continues {continues_label(job['continues'])}"
@@ -176,8 +174,15 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False,
             lines.append(f"  Scope: {short_lease(scope_of(job))}")
         if waits:
             lines.append(f"  {waits}" if waits.startswith("Blocked: ") else f"  Waits: {waits}")
-    if pending(job) and not newer:
-        lines.append(f"  Choices: {choice_text(job['decision']['kind'])} (agent-dev decide {job['id']})")
+    if job.get("finishing") and job.get("status") == "running":
+        lines.append("  Finishing")
+    elif job.get("status") in ("queued", "running") and not job.get("sync"):
+        if job.get("stopping"):
+            lines.append("  Stopping after this step")
+        elif job.get("requested_rounds"):
+            lines.append(f"  Rounds requested: {job['requested_rounds']} at the next step")
+        elif job.get("max_rounds") or job.get("review_rounds"):
+            lines.append(f"  Rounds left: {remaining(job)}")
     if held:
         lines.append(f"  Lease: held by PR #{job['pr_number']}")
     if job.get("pr_url"):
@@ -190,10 +195,10 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False,
 
 
 def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits=None, held=False,
-             auto_release=None, newer=None):
+             auto_release=None):
     """One job's card; verbose (/job <id>, agent-dev show): plus its details and the log's tail. auto_release:
     the held lease's auto-release line (dev_job_gates.auto_release_line)."""
-    text = job_card(job, now, tz_name, waits=waits, held=held, newer=newer)
+    text = job_card(job, now, tz_name, waits=waits, held=held)
     if not verbose:
         return text
     if auto_release:
@@ -212,7 +217,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     for label, value in (*route,
                          ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
-                         ("Keep hold", "yes (decision holds still expire after 4 h)" if job.get("keep_hold") else None),
+                         ("Keep hold", "yes" if job.get("keep_hold") else None),
                          ("Mode", "review only (one review, no fixes or pushes)" if job.get("review_only") else None),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
                          ("Error", job.get("error"))):

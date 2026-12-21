@@ -16,9 +16,6 @@ can't read either), each in its own signing domain:
         the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn. Root also
         keeps its own copy of what it signed (kept_copy()); the bridge's Retry tap rebuilds a failed job from
         that copy (`sudo ra-turn verify job`, check_retry()), never from the agent-owned job file alone.
-  decision  agent-dev decide signs the owner's choice for a finished job. The worker checks the signature
-        against the worker-attested review point. Only the same acceptance can resume.
-        Refused in the same turns as a job.
   sub   pr-sub subscribe / agent-dev start --subscribe -> a PR subscription (host lib/devjobs/pr_subscriptions.py),
         signed only for the owner's own chat turn (no recorded kind, and the caller runs under a chat bridge turn:
         not a dev or review job, a Remote Control session or any recorded turn). Root keeps its own copy, the one
@@ -45,9 +42,8 @@ TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
 DURABLE_JOB_DOMAIN = "ra-dev-job/v2"
 GPU_DOMAIN = "ra-gpu-request/v1"
-DECISION_DOMAIN = "ra-dev-decision/v1"
+MAX_DEV_ROUNDS = 5
 SUB_DOMAIN = "ra-pr-sub/v1"
-DECISIONS = ("continue", "accept", "stop", "more3", "more1", "release")
 GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
 TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
@@ -170,12 +166,27 @@ def job_branch(job):
     return f"agent/{slug[:40].rstrip('-') or 'change'}-{job['id']}"
 
 
-def check_continuation(source, child):
+def check_rounds(job):
+    """Validate the signed allocation. A review-only request never buys fixes."""
+    if "max_rounds" in job:
+        n = job["max_rounds"]
+        if type(n) is not int or not 1 <= n <= MAX_DEV_ROUNDS or (job.get("review_only") and n != 1):
+            raise Refused("choose 1 to 5 rounds, or one for review only")
+    if {"review_rounds", "completed_rounds", "finishing"} & job.keys():
+        raise Refused("only the runner records progress")
+
+
+def check_continuation(source, child, *, allocation=None):
     """A worker may continue the same task and checkout after one other job."""
     fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection", "sync",
-              "keep_hold", "review_only", "expected_head", "expected_repo", "max_rounds", *JOB_ROUTE_FIELDS)
+              "keep_hold", "review_only", "expected_head", "expected_repo", *JOB_ROUTE_FIELDS)
+    check_rounds(child)
+    limit = allocation or source.get("max_rounds", MAX_DEV_ROUNDS)
+    if (child.get("max_rounds", MAX_DEV_ROUNDS) > limit or
+            (source.get("review_only") and child.get("max_rounds") != source.get("max_rounds"))):
+        raise Refused("the continuation increased the round budget")
     extra = ("id", "status", "created", "continues", "after", "continuation_of", "trace_id", "origin_trace_id",
-             "merge_review")
+             "merge_review", "max_rounds")
     if (child.keys() - set(fields + extra) or any(source.get(field) != child.get(field) for field in fields)
             or child.get("id") == source["id"] or child.get("continuation_of") != source["id"]):
         raise Refused("the continuation changed the original job")
@@ -219,6 +230,7 @@ def sign_job(key, job, kind, now, sub=None):
         refuse_for(kind, "job", "queuing a dev job")
     if not JOB_ID(str(job.get("id") or "")) or job.get("status") != "queued":
         raise Refused("only a new queued job with a proper id is signed")
+    check_rounds(job)
     iat = int(now)
     return {"v": 2, "iat": iat, "sig": mac(key, DURABLE_JOB_DOMAIN, job_text(job, iat))}
 
@@ -240,6 +252,7 @@ def check_job(key, job, now, checked):
         raise Refused("the job's signature expired")
     if jid in checked:
         raise Refused("this job already ran (a signature runs once)")
+    check_rounds(job)
     return jid
 
 
@@ -457,43 +470,6 @@ def check_retry(kept, job):
     if changed:
         raise Refused(f"the job record changed after it was queued ({', '.join(changed)}), so it isn't retried")
     return body
-
-
-# ---- owner decisions on a finished dev job (agent-dev decide -> the job runner) -----------------------------
-
-def sign_decision(key, req, kind, now, nonce=None):
-    """The signed decision for a finished job. Refused where queuing a job is (refuse_for "job"), and for anything
-    but {"job": <job id>, "choice": one of DECISIONS}."""
-    refuse_for(kind, "job", "deciding on a dev job")
-    jid, choice = req.get("job"), req.get("choice")
-    if not (isinstance(jid, str) and JOB_ID(jid)) or choice not in DECISIONS or req.keys() - {"job", "choice"}:
-        raise Refused(f"a decision is a job id and one of {', '.join(DECISIONS)}")
-    out = {"v": 1, "job": jid, "choice": choice, "iat": int(now), "nonce": nonce or secrets.token_hex(16)}
-    out["sig"] = mac(key, DECISION_DOMAIN, canonical(out))
-    return out
-
-
-def check_decision(key, req, now, seen):
-    """The runner's check of decision req["decision"] for finished job req["job"], which began waiting at
-    req["since"] (epoch s). -> (job id, choice, nonce). Refused for a bad or reused signature, another job's
-    decision, or a signature timestamp outside the decision point's lifetime."""
-    stamp, jid, since = req.get("decision"), req.get("job"), req.get("since")
-    if not (isinstance(jid, str) and JOB_ID(jid)) or type(since) is not int:
-        raise Refused("the check needs the job's id and when it began waiting")
-    if not isinstance(stamp, dict) or stamp.keys() != {"v", "job", "choice", "iat", "nonce", "sig"}:
-        raise Refused("the decision has no root signature (not made with agent-dev decide)")
-    sig, body = stamp["sig"], {k: v for k, v in stamp.items() if k != "sig"}
-    if not (isinstance(sig, str) and HEX64(sig) and verify(key, _message(DECISION_DOMAIN, canonical(body)), sig)):
-        raise Refused("the decision's signature doesn't match")
-    if stamp["v"] != 1 or stamp["job"] != jid or stamp["choice"] not in DECISIONS:
-        raise Refused("the decision is for another job")
-    if not (isinstance(stamp["nonce"], str) and NONCE(stamp["nonce"])) or type(stamp["iat"]) is not int:
-        raise Refused("the decision's stamp is malformed")
-    if stamp["iat"] < since or stamp["iat"] > now + 60:
-        raise Refused("the decision was signed before the job began waiting or is dated in the future")
-    if stamp["nonce"] in seen:
-        raise Refused("this decision was already used (a decision counts once)")
-    return jid, stamp["choice"], stamp["nonce"]
 
 
 # ---- GPU box power (ra-gpu -> Lambda) ------------------------------------------------------------------------

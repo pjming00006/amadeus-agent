@@ -54,8 +54,8 @@ class OwnerNoticeTest(unittest.TestCase):
             self.assertEqual(self.client.call.call_args.kwargs["entities"], [title])
 
     def test_notice_fallback_and_long_button_result(self):
-        card = Detailed.build("🛠 Job abc123 needs a decision\nReview the draft.", "😀" * 3000)
-        button = owner_notice.CommandButton("+1 Round", "decide_job", "abc123:more1")
+        card = Detailed.build("🛠 Job abc123 failed\nReview the draft.", "😀" * 3000)
+        button = owner_notice.CommandButton("Revoke", "revoke_pr_sub", "abc12345")
         self.client.call.side_effect = [{"ok": False, "error_code": 400, "description": "can't parse entities"},
                                         {"ok": True, "result": {"message_id": 7}}, {"ok": True, "result": {"message_id": 7}}]
         sent = self.channel.send_text(owner_notice.Private(42), card, buttons=[button])
@@ -92,21 +92,21 @@ class OwnerNoticeTest(unittest.TestCase):
                 self.client.call.assert_called_once()
 
     def test_command_card_keeps_buttons_and_title_together_and_removes_buttons_on_edit(self):
-        title = "🛠 Job abc123 needs a decision"
+        title = "🛠 Job abc123 failed"
         text = f"**{title}**\n\n" + "< & " * 1250
-        button = owner_notice.CommandButton("+1 Round", "decide_job", "abc123:more1")
+        button = owner_notice.CommandButton("Revoke", "revoke_pr_sub", "abc12345")
         sent = self.channel.send_text(owner_notice.Private(42), text, buttons=[button], markdown=True)
         self.assertEqual(self.client.call.call_count, 1)
         params = self.client.call.call_args.kwargs
         self.assertIn(title, params["text"].splitlines()[0])
         self.assertEqual(params["reply_markup"], {"inline_keyboard": [
-            [{"text": "+1 Round", "callback_data": "jobdecision:abc123:more1"}]]})
+            [{"text": "Revoke", "callback_data": "chat:subrevoke:abc12345"}]]})
 
         card = f"{title}\nPR"
         entities = [{"type": "bold", "offset": 0, "length": telegram_format.size(title)},
                     {"type": "text_link", "offset": telegram_format.size(title) + 1, "length": 2,
                      "url": "https://github.com/owner/repo/pull/7"}]
-        footer = "✅ +1 Round (09:30)"
+        footer = "✅ Retry (09:30)"
         self.assertTrue(self.channel.finish_card(sent.messages[0], card, footer, presentation=entities))
         self.client.call.assert_called_with("editMessageText", chat_id=42, message_id=7, text=f"{card}\n\n{footer}",
                                             disable_web_page_preview=True, entities=entities,

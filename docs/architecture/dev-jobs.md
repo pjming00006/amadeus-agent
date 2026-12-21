@@ -16,13 +16,12 @@ sequenceDiagram
   W->>Dev: task
   Dev-->>W: commits on agent/<topic>-<id>
   W->>GH: push (deploy key), open PR (App bot token, else PR token)
-  loop up to 3 rounds
+  loop until approval or the round limit
     W->>GH: fetch; conflicts with the fresh base? sync turn first (merge commit)
     W->>Rev: review numbered diff pieces
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
     W->>Dev: new session if "changes": task + blocking findings + diffstat + last PR body
-    Note over W,You: early or final decision: end the job and ask the owner in chat
     Dev-->>W: fix commits, pushed
   end
   W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
@@ -34,8 +33,7 @@ by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/chat/dev_c
 dev-chat.json`); `/devchat off` clears it, `/devchat` shows it. While it's set, job progress and results (the
 Runner's notices and the worker's restart sweep), PR conflicts cards (after each job and at bridge start), the
 pre-merge check status and the failed-job investigation turn go there instead of the job's chat (the origin
-conversation is resumed only when it's in that chat). Decision cards start a fresh conversation in the
-origin chat first (below). The file is the agent user's, so `dev_chat.route()` asks
+conversation is resumed only when it's in that chat). The file is the agent user's, so `dev_chat.route()` asks
 `getChatMember` whether the owner is in that chat first:
 - a member: the dev chat (cached 1 h);
 - `left` or `kicked`: not used (cached 1 h); the message goes to the job's chat with one line under its title,
@@ -135,20 +133,16 @@ two jobs plus two chat turns, hence the memory gate below.
   running or held leases, and merged PRs for its `--after` dependencies. A second running job also needs
   `agent_settings.dev_jobs_min_free_mb` free (default 1200 MB), measured at least 60 s after the last start.
   One job starts per pass. A waiting job keeps its place while eligible jobs behind it can start.
-- **Hold.** If a job ends with findings left, needs attention, or fails with a PR, its PR holds the full
-  lease, including any files added while the job ran. Held leases use no running slot. A continuation or
-  sync of that PR inherits the lease when it starts. Full-review approval releases it. A merge-only approval
-  leaves the hold in place. A cancelled continuation
-  leaves the previous hold in place. Merge and close also release the lease. The owner can tap **Release**
-  on the result notice or under `/job ID`.
+- **Hold.** An open development PR keeps its full lease at the end of the run, including approval,
+  exhaustion, failure and owner stop. The hold uses no worker slot. A continuation inherits the held
+  files and starts a fresh window when it finishes. Automatic reviews never take over or extend the hold.
+  Merge, close or **Release** on the result or under `/job ID` frees the files earlier.
 - **Auto-release** (`dev_job_gates.auto_release`, each worker pass under the claim lock, before scheduling).
-  Early and final decisions use the separate 4 h window described below.
   A held lease is released like a Release tap (`released_leases[id] = "auto"`: lease only, `--after` merge
   dependencies stay; a salvage continuation keeps waiting for the merge instead of showing `Blocked`) once
-  `agent_settings.dev_jobs_auto_release_minutes` (default 120, 0 = never) passed since the window began. The
-  window begins at the holder's stored `finished` time, or later when another job on the same PR ended after it
-  (a cancelled continuation or Sync restarts it); it is paused while a continuation or Sync of that PR is queued
-  or running. Release, merge and close already end the hold, and a new hold has a new `finished`, so a new
+  `agent_settings.dev_jobs_auto_release_minutes` (default 60, 0 = never) passed since the window began. The
+  window begins at the holder's stored `finished` time. A continuation or Sync queued before expiry
+  pauses the timer until it finishes. Later jobs acquire normally. A new hold has a new `finished`, so a new
   window. The stored times make the first pass after a host stop release overdue leases. A job queued with
   `agent-dev start --keep-hold` (signed field `keep_hold`; continuations, Sync jobs and Retry inherit it) is
   never auto-released. Each release sends one line to the job's result chat and writes the trace events of a
@@ -174,14 +168,14 @@ two jobs plus two chat turns, hence the memory gate below.
   A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
   (`ensure_synced`, `final_check`, `run_sync_job`), use `git diff --name-only <base>...HEAD`. When a running
-  job reaches files held by an unresolved PR, it waits for any running holders, pushes its branch and ends.
+  job reaches files held by an open PR, it waits for any running holders, pushes its branch and ends.
   An existing PR keeps its own lease and Release action. Files borrowed for that push stay with their holders.
   The worker saves a branch with no PR as-is.
-  The worker queues a fresh signed continuation with the same task, account, agent and scope and an
-  `--after` dependency on the holder. The notice names the PR and the new job ID. The continuation can start
-  after the holder's PR merges, or shows `Blocked` if the PR closes unmerged or the owner releases its lease.
-  This also applies if the holder finishes unresolved during an in-memory wait. A normal continuation reviews
-  the saved branch from round one. A Sync continuation reviews a prepared merge against the base it merged.
+  The worker queues a signed continuation with the same task, account, agent and scope. The notice
+  names the PR and the new job ID. This continuation waits for the holder's PR to merge, even if the
+  owner stops the holder or releases its files. Closing the PR unmerged blocks it. An explicit
+  `--after` still blocks on a cancelled job. A development continuation reviews the saved branch with only
+  the remaining rounds. A Sync continuation reviews a prepared merge against the base it merged.
   The final check syncs and reviews again if the current default branch conflicts. `/stopjob ID` cancels it.
   A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
@@ -203,7 +197,7 @@ two jobs plus two chat turns, hence the memory gate below.
   `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
   on the same `.git`.
 - **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short), `Paused: waits for <id>: …`
-  and finished jobs with `needs decision` when a choice is open (below);
+  and the rounds remaining or a pending change. They show
   queued jobs with `Scope: …` (when declared) and `Waits: lease overlap with <id> in <repo>`, `Waits: memory (…)`
   or `Waits: N jobs running (limit N)`. PR gates show `Waits: #193 not merged (held lease)`,
   `Waits: after io3858 (#193 not merged)` or `Blocked: io3858 cancelled`. `agent-dev start` prints the same reason. `/host` marks paused jobs.
@@ -267,21 +261,24 @@ the agent. If there's a PR, it gets a comment (where it stopped, what was pushed
 the `agent-dev --continue` command) and, after a fix push, a description with a note on top that it
 predates those commits. A review turn that times out only gets the comment. The Telegram failure message
 adds `Salvaged:` and the link. Salvage errors go to the job log and never replace the job's own error.
-`/stopjob` (cancel) doesn't salvage: it stops at once, as before.
+`/stopjob` lets the current step finish and skips salvage. Deadlines still stop the process group.
 
 **Continuing a PR.** `agent-dev start --continue PR_OR_BRANCH` queues a job with `continues` set. The
 worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
-branch that is on origin (never the default branch), checks the branch out in the job's worktree (a local
-branch left by an earlier job is kept if it's ahead, and pushed). With GitHub write credentials it reuses the
-open PR targeting the default branch or opens one with the task, existing commits and diff summary.
+branch that is on origin (never the default branch) and checks it out in the job's worktree. If a stopped
+fix left local commits ahead of origin, the runner checks them before pushing and gives the reviewer
+the result. With GitHub write credentials it reuses the open PR targeting the default branch or opens
+one with the task, existing commits and diff summary.
 An existing PR targeting a different branch stops the job. If creation fails, the worker
 looks again for an open PR before reporting the error with a compare link and a retry command. Without
 credentials, continue by branch name to review with a compare link.
 
-Review starts at the branch tip with the current PR description and the last review or comment, when
-available. If `git merge-tree` finds conflicts with the default branch, the sync turn below runs before
-round 1. Fixes update the PR description as usual. `--task` defaults to the newest job's task for the PR or
-branch. The worker keeps the signed `continues` request intact for Retry and records the resolved branch
+After publishing a full or merge review, the worker records a digest with `ra-turn review job`.
+Root keeps only the latest digest per PR. It covers the job, repository, PR, branch, commit, review
+round and blocking findings. A continuation verifies it and checks both the checkout and live PR head.
+Matching findings go to a fresh fix turn before the first review. If evidence changed or the review
+has no digest, the job starts with a fresh review. Sync still runs before review if needed.
+`--task` defaults to the newest job's task for the PR or branch. The worker keeps the signed `continues` request intact for Retry and records the resolved branch
 and PR separately.
 
 **Staying mergeable** (`lib/devjobs/dev_job_sync.py`, a Runner mixin). Motivation: job fjwzoj (2026-12-01) fetched
@@ -309,7 +306,7 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   fresh dev session with the dev rules and the end of the output (`lib/prompts/dev-job-check-fix.md`), then one more
   run; still failing: `needs attention`. A pass only counts when nothing is left uncommitted in the worktree
   (only commits are pushed); leftovers count as a failure. Each run's duration goes to the job log and a
-  `dev_job.check` action event, also for a run that a cancel or the job deadline stops. Only a merge that
+  `dev_job.check` action event, including runs stopped by the job deadline. Only a merge that
   passed is pushed. Until then, any way out of the sync (needs attention, a usage limit, a timeout, a provider
   error or a cancel, in the sync turn, the fix turn or a check run) resets the branch to before the sync turn.
   So salvage has nothing of it to push, and a later `--continue` can't push it either. The next review prompt names the merge commit and the check's result.
@@ -317,7 +314,7 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   `while pgrep -f "make validate"`, which matches its own command line (twice up to the 10-minute tool timeout).
   The dev and review rules now say: long commands in the foreground, no `pgrep -f`/`pkill -f` waits.
 - **Full reviews** (`lib/devjobs/dev_job_diff.py`): round 1 uses the diff from the fresh base's merge base
-  to the branch tip. Rounds 2 and 3 use the diff from the previously reviewed commit to the new tip.
+  to the branch tip. Later rounds use the diff from the previously reviewed commit to the new tip.
   The prompt lists unread pieces from previous rounds separately and gives them fresh receipt codes.
   Renames are shown as additions and deletions so each path can be reviewed or sampled.
   A conflict with the fresh base is a blocker. The runner writes numbered text files beside the review
@@ -336,7 +333,7 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   names the missing pieces and asks once in the same session for a complete verdict. The runner combines
   receipts from both replies and uses the latest usable verdict for the summary and findings. An approval with
   missing receipts ends as `needs attention`, including in a review-only job. A changes verdict follows
-  the usual fix or decision flow. The PR review lists the unread files and reports pieces read out of the
+  the usual fix and review flow. The PR review lists the unread files and reports pieces read out of the
   total. The `dev_job.verdict` trace carries the two counts. Merge-only reviews use their existing Git
   commands and verdict format.
 - **Final check.** If the base moved again after the last review and conflicts: one more sync turn and a
@@ -521,53 +518,21 @@ flowchart LR
   `agent-dev`. So an investigation can't queue a job or a follow-up (no chains), and a job whose origin kind is
   `jobfail` is never spooled.
 
-**Owner decisions** (`lib/devjobs/dev_job_decision.py`). A new job that still has blocking findings
-after round 2, with another round available, ends with an early decision. Blocking findings at the last
-allowed review end a new job or continuation with a final decision. Sync and review-only jobs skip this step.
+**Round limits and owner controls.** `agent-dev start` and `start --continue` sign `max_rounds` with the
+job. `--rounds` accepts 1 to 5. The default comes from `dev_review_rounds` (3, capped at 5).
+Root checks the range at signing and execution. Review-only gets exactly one review. A completed review
+uses one round. Approval, exhaustion, failure or an owner stop ends the run.
 
-- The finished job records `needs_decision`, the kind, the time and compact blocking findings for each
-  review round. The worker removes the worktrees and frees the slot. The PR holds the job's file scope.
-- The worker spools one read-only decision turn with the kind and findings. The bridge runs it as a fresh
-  conversation on the `decision` route unless a [Subscription](pr-subscriptions.md) holds the decision.
-  In that case the bridge resumes the subscribing conversation with tools disabled. The prompt (`lib/prompts/job-decision.md`) gets the review history and
-  each fix summary, including check fixes after a dev turn, a fix turn or a base merge. The reply becomes a
-  card with one button per choice; the agent's recommendation is starred. Replies to the card resume that
-  conversation. When no profile answers, or a dispatched turn fails without a replay-safe result, the
-  bridge sends the open findings with unmarked buttons. The PR, review round, finding and blocker counts,
-  choices and release timing stay visible above the assessment or findings.
-- The card goes to the chat that queued the job when the owner is still in it (checked again, uncached,
-  before the turn), else through the dev chat route. When the origin chat refuses the send, the card goes
-  to the dev chat only if a fresh `getChatMember` says the owner is in it; otherwise it goes to the
-  owner's private chat. Each delivery records `bridge.job_decision_card` (`rerouted` when it moved).
-- The worker's main process attests a digest of the reviewed target, task and findings with
-  `ra-turn attest decision` before showing a choice. Root keeps it under the existing secrets directory.
-  For decision and Release buttons the host saves the target, labels and a digest of the delivered
-  text under `jobs/gates/`, keyed by job, card kind and a digest of the chat and message ID.
-  The wake bot checks that any fold covers exactly the single details section. The host checks
-  the saved delivery before acting. Release cards from `/job` also have to match the current
-  lease or dependency wait under the job lock.
-  A typed choice (the agent runs `agent-dev decide ID CHOICE`) and a button tap (the wake bot passes
-  the owner's tap to the bridge as a `decide_job` command) both go through `dev_job_decision.submit()`,
-  which checks the choice, has root sign it and leaves the signed submission in `jobs/<id>.decision`.
-  A tap also reads the PR state from GitHub first: a PR cached as closed is checked again and the fresh
-  state saved (a reopened PR takes the tap), a closed PR marks the card out of date, and a failed lookup
-  keeps the buttons. The tapped card is edited to show the outcome and loses its buttons. `ra-turn check decision` verifies it against that digest, records the choice
-  once and returns the signed submission time.
-- Early choices are `continue`, `accept` and `stop`. Final choices are `more3`, `more1` and
-  `release`. The continuation choices queue a job on the same PR with the corresponding review budget.
-  It starts with a fix for the last review's findings, then uses the normal continuation review path.
-  It keeps the scope and queues ahead of new jobs. Acceptance runs the shared final merge check on the
-  reviewed branch, including when it only has a compare link. When the base has moved and conflicts,
-  it reviews the merge resolution before publishing the checked head. Root records the accepted choice
-  and the worker retries that choice if GitHub publication is interrupted. It records PR follow-ups
-  and releases the lease. Stop and release leave the PR open and release the lease.
-- The worker releases the files after 4 h of wall time. This overrides the general lease auto-release
-  setting, including `--keep-hold`, and applies on startup after a sleep or restart. A submission signed
-  before expiry keeps its hold. A later submission takes effect after the old hold is released. The job can still
-  take one decision while the PR is open and has no newer continuation. A queued job waiting for this
-  lease can hold the host awake until release. The decision itself holds no worker slot or running marker.
-- `dev_job.decision` records waiting, timeout and the outcome of taking a choice. Submission is traced
-  as `dev_job.decide`. Root traces signing and checking the decision.
+- `agent-dev rounds ID N` replaces the remaining count. `agent-dev cancel ID` requests a stop.
+  `ra-turn control job` requires the owner's interactive bridge turn. The bridge itself can also
+  request a stop for `/stopjob`. Root matches the job ID and trace to its signed copy and records the
+  request in activity. Stopping a queued job retires its signature.
+- The queue lock serializes changes with claims and handoff to a deferred job. Root keeps pending
+  controls through long dependency waits. Only the worker can consume them with `ra-turn take job`.
+  It checks root between steps and keeps the checkout and lease. Local `.rounds` and `.cancel` files
+  only supply status text. During a review, including verdict and receipt retries, the worker checks
+  for stops and leaves a replacement pending until the review counts.
+  Traces record job IDs, counts and outcomes without task or review text.
 
 #### Read-only turns
 
@@ -575,7 +540,7 @@ allowed review end a new job or continuation with a final decision. Sync and rev
 user, so nothing the bridge writes is safe from the agent either. For the kinds that need it, root keeps the
 record:
 
-- **PR Subscription Feed events and decisions** (`prsub`) run with provider tools disabled. Only the bridge can
+- **PR Subscription Feed events** (`prsub`) run with provider tools disabled. Only the bridge can
   request a review-only job for the verified head under the `pr.review` grant ([Subscriptions](pr-subscriptions.md#read-only-and-the-prreview-grant)).
 - **Record.** `accounts.start_chat` starts `provider_chat` with its stdin still empty, then runs
   `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail`, `followup` and `peer_mail` turns,
@@ -613,7 +578,7 @@ record:
 - **What's refused** in a `jobfail` turn: `ra-email` sending (and every other non-read mode), `ra-drive`
   put/mkdir/mv/copy/trash/share/link/--discard, `ra-calendar` add/move/delete/--discard, `ra-repo`
   request/--discard, `ra-app` everything but `--list`, `--list-pending`, `--status`, `--history` and an app's
-  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|cancel`; `agent-tasks` except
+  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|cancel|rounds`; `agent-tasks` except
   `list` and `chats`; root's signatures below. Still allowed: the read commands, and `--approval` /
   `ra-repo --created` (the owner's signed taps). Refusals exit 3 with "this turn investigates a failed dev job
   and is read-only: …", trace reason `read_only_turn`.

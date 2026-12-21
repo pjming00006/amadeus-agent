@@ -106,6 +106,7 @@ class JobCardsTest(unittest.TestCase):
         self.assertEqual(blocks[3].split("\n")[0], "⏳ 19:41 · zz9q00 · queued (#2 in line) · waiting 0s · claude-main")
         self.assertEqual(blocks[4], "✅ 18:02 → 18:50 · nl7fag · ran 47m · review approved · claude-main\n"
                                     "  Dev jobs: keep PRs mergeable (sync turn in jobs, manual Sync button)\n"
+                                    "  Lease: held by PR #77\n"
                                     "  PR #77 · https://github.com/o/r/pull/77")
         self.assertEqual(blocks[5].split("\n")[0], "❌ 11/30 22:10 → 11/30 23:22 · abc123 · failed · ran 1h12m · claude-main")
         self.assertEqual(blocks[6].split("\n")[0], "🚫 11/30 21:00 → 11/30 21:01 · quuh5x · cancelled (never started) · claude-main")

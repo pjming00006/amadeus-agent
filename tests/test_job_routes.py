@@ -76,6 +76,13 @@ class RulesFileTest(unittest.TestCase):
         self.write(routes.dump(state))
         self.assertEqual(routes.load(str(self.file), os.getuid()), state)
 
+    def test_retired_decision_override_does_not_break_other_routes(self):
+        state = {"changed": 5, "rules": {"dev": {"agent": "codex", "account": "main", "changed": 5,
+                                                "by": "telegram:42", "via": "command"}}}
+        saved = json.loads(routes.dump(state))
+        saved["rules"]["decision"] = saved["rules"]["dev"]
+        self.assertEqual(routes.parse(json.dumps(saved)), state)
+
     def test_damaged_or_foreign_files_are_never_read_as_no_rules(self):
         for text in ("{not json", json.dumps({"v": 2, "rules": {}}),
                      json.dumps({"v": 1, "rules": {"chat": {"agent": "x", "account": "main", "changed": 1}}}),
@@ -135,7 +142,7 @@ class ResolveTest(unittest.TestCase):
                 self.assertEqual(ids("claude-main"), ["claude-main"])
                 self.assertEqual(ids(), ["codex-alt", "claude-main"])
                 state["rules"].clear()
-                expected = ["deepseek-flash", *state["chain"]] if kind == "decision" else state["chain"]
+                expected = state["chain"]
                 self.assertEqual(ids(), expected)
 
     def test_ordered_suffix_off_list_empty_and_unset(self):
@@ -570,7 +577,7 @@ class ProposalTest(RaRoutesBase):
         self.assertEqual(code, 0)
         self.assertIn("Global chain: unset (default profile)", out)
         self.assertIn("Fresh email turns: default · Fallback: down", out)
-        self.assertIn("Dev job decisions: deepseek-flash · Fallback: down", out)
+        self.assertNotIn("Dev job decisions", out)
         self.assertIn("Telegram chats: current profile · Fallback: down", out)
 
     def test_saved_modes_show_effective_fallback_when_chain_is_unset(self):
@@ -618,13 +625,6 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(calls[0][0], ["sudo", "-n", "/usr/local/bin/ra-routes", "--approval"])
         self.assertEqual(tg.texts()[-1], "🧭 Routing set")
         self.assertEqual(support.agent_actions("bridge.approval_relay")[-1]["meta"]["kind"], "routes_approval")
-
-    def test_routes_show_the_builtin_decision_default(self):
-        tg = support.FakeTelegram()
-        email_relay.run_routes_status(notice_sender(tg), {"routes_status": True, "chat_id": 42}, agents=["claude"])
-        decision = next(line for line in tg.texts()[-1].splitlines() if line.startswith("Dev job decisions:"))
-        self.assertIn("deepseek-flash", decision)
-        self.assertIn("Fallback: down", decision)
 
     def test_status_shows_rules_and_readiness(self):
         support.write_routes({"email": ("deepseek", "main"), "dev": ("codex", "alt")})

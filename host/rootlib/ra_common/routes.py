@@ -9,10 +9,10 @@ from ra_common import Failed, account_list, destinations
 
 ROUTES_DIR = "/srv/agent/routing"
 ROUTES_FILE = os.path.join(ROUTES_DIR, "routes.json")
-KINDS = ("email", "task", "followup", "checkin", "dev", "decision")
+KINDS = ("email", "task", "followup", "checkin", "dev")
 RULE_KINDS = (*KINDS, destinations.CHAT)
 LABELS = {"email": "Fresh email turns", "task": "Scheduled tasks", "followup": "Follow-ups",
-          "checkin": "Check-ins", "dev": "New dev jobs", "decision": "Dev job decisions",
+          "checkin": "Check-ins", "dev": "New dev jobs",
           "chain": "Global chain", "chat": "Telegram chats"}
 AGENT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 BY = re.compile(r"telegram:[0-9]{1,20}")
@@ -24,11 +24,8 @@ CHAT = re.compile(r"^provider_chat\(\)", re.M)
 
 
 def effective_rule(state, kind):
-    """Read an override or the built-in rule for this kind."""
-    rule = state["rules"].get(kind)
-    if rule is None and kind == "decision":
-        return {"ref": "deepseek-flash", "mode": "down"}
-    return rule
+    """Read the configured rule for this kind."""
+    return state["rules"].get(kind)
 
 
 def clean_rule(r, kind=None):
@@ -69,6 +66,8 @@ def parse(text):
         raise ValueError("not a routes file")
     rules = {}
     for kind, r in v["rules"].items():
+        if kind == "decision":  # retired route in saved settings
+            continue
         rule = clean_rule(r, kind)
         if kind not in RULE_KINDS or rule is None:
             raise ValueError(f"bad rule for {kind!r}")

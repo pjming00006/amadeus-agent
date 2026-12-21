@@ -22,9 +22,9 @@ Inline buttons: the adapter parses a tap once (telegram_cards.parse) and hands t
 which routes it by its kind (CALLBACKS) and records the activity:
 "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up; Confirm/Cancel on a move card,
 task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
-"chat:...", "joblease:...", "jobdecision:...", "gcard:...", "todo:..." -> bridge_taps.py (the bridge's own buttons:
+"chat:...", "joblease:...", "gcard:...", "todo:..." -> bridge_taps.py (the bridge's own buttons:
 New Conversation / Switch model ▸ on every agent answer, usage-limit fallback, reply-switch "stay",
-a failed dev job's Retry, PR sync, job leases and decisions, the group card and to-dos);
+a failed dev job's Retry, PR sync, job leases, the group card and to-dos);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
@@ -256,7 +256,6 @@ def callback_handler(module, name):
 CALLBACKS = {
     "chat": (callback_handler("bridge_taps", "handle_chat_callback"), "chat"),
     "joblease": (callback_handler("bridge_taps", "handle_job_release_callback"), "job"),
-    "jobdecision": (callback_handler("bridge_taps", "handle_job_decision_callback"), "job"),
     "gcard": (callback_handler("bridge_taps", "handle_group_card_callback"), "chat"),
     "todo": (callback_handler("bridge_taps", "handle_todo_callback"), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback"), "deploy"),

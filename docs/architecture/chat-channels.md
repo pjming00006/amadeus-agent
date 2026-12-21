@@ -36,8 +36,7 @@ the files directly without approval. Root owns all writes and pruning.
 Each record has version `v`, timestamp `ts`, `platform`, `chat_id`, `chat_kind`,
 turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`. The timestamp uses
 the activity log's ISO 8601 UTC format with `Z`.
-`user_text` stores the owner's message or the unattended prompt. Job decision records
-store the job label and the owner's task. `reply_text` stores the delivered reply.
+`user_text` stores the owner's message or the unattended prompt. `reply_text` stores the delivered reply.
 An owner chat turn's `reply_text` is its final answer with the earlier messages kept (see `send_answer`), joined
 as a channel without a collapsible block sends it, also when Telegram showed them collapsed.
 For a reply split into several messages, Telegram provides continuous text for
@@ -675,11 +674,11 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
 
 - `handle(bridge, body, mid, receipt, sent)` returns False for a body that isn't a host button tap. Otherwise it runs
   the settings barrier where the action takes it, then `tap()`.
-- `tap()` deletes the queue message, refuses a user not allowed (and `decide_job` from anyone but the owner) with a
+- `tap()` deletes the queue message, refuses a user not allowed (and `stop_reply` from anyone but the owner) with a
   `bridge.<action>` refused `not_allowed` trace, then runs the action.
 - `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new) or
   `queue_lane_turn` (switch_model: the chat's turn lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
-  whether the queue message goes first or after the command ran (`decide_job`). The idle notice's old `idle_new` / `idle_summary` bodies
+  whether the queue message goes first or after the command ran (`stop_reply`). The idle notice's old `idle_new` / `idle_summary` bodies
   still queued from before a deploy are refused as out of date (`tap_idle_new`), changing nothing. A command with no
   entry isn't a button tap: a usage-limit card's old `fallback` body queued before a deploy goes on as a chat
   message with no text, which `turn_core.handle` drops (`noop`, `empty_message`); an old card's Continue with / Wait

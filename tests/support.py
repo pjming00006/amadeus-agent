@@ -26,7 +26,7 @@
 - ra_common.awake (keep-awake holds, root's first-seen record, the idle override and config) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
   `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job(),
-  verify_job() and check_decision() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
+  and verify_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
   read it; root's kept job copies in SIGNED_COPIES, keep_signed(); every call's trace id in ROOT_CALLS), and
   signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY); kill_strays() finds
   nothing (never asks systemd or kills a real process, e.g. `make validate` run from the bridge's own service by
@@ -197,6 +197,7 @@ def isolated_sub_root(test, path):
     path = pathlib.Path(path)
     rt.SECRETS_DIR, rt.SUB_DIR, rt.SUB_LOCK = map(str, (path, path / "subs", path / "subs.lock"))
     rt.KEPT_DIR = str(path / "kept")
+    rt.CHECKED_LOCK, rt.CHECKED_FILE = str(path / "lock"), str(path / "checked")
     rt.load_key = lambda: SIGN_KEY
     test.enterContext(mock.patch.object(rt.activity, "ACTIVITY_DIR", str(path / "activity")))
     test.enterContext(mock.patch.object(rt.turn, "sudo_caller", return_value=101))
@@ -227,8 +228,6 @@ def _sign(what, obj, run=None, trace_id=None):
         if what == "task":
             return (ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time(), task=ra_common.turn.task_of()),
                     None, False)
-        if what == "decision":
-            return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
         if what == "sub":
             out = ra_common.signed.sign_sub(lambda: SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn())
             SIGNED_SUBS[out["id"]] = dict(out)
@@ -337,41 +336,34 @@ def _migrate_job(checkpoint, trace_id=None):
 
 
 turn_record.migrate_job = _migrate_job
-DECISION_POINTS = {}
 
 
-def _attest_decision(req, trace_id=None):
-    ROOT_CALLS.append(("attest_decision", trace_id))
-    if "head" in req:
-        point = DECISION_POINTS[req["job"]]
-        point.update({key: req[key] for key in ("head", "followups") if key in req})
-    else:
-        DECISION_POINTS[req["job"]] = dict(req)
-    return None
+# Worker commands normally use sudo. Keep their state in memory for offline runner tests.
+_real_root = turn_record._root
+JOB_CONTROLS, JOB_REVIEWS = {}, {}
 
 
-def _check_decision(req, run=None, trace_id=None):
-    import time
-    ROOT_CALLS.append(("check_decision", trace_id))
-    point = DECISION_POINTS.get(req["job"])
-    if not point or req["digest"] != point["digest"]:
-        return None, "the saved review point changed", True
-    stamp = req["decision"]
-    if existing := point.get("decision"):
-        if existing["choice"] != "accept" or existing != stamp:
-            return None, "this decision was already used", True
-    else:
-        try:
-            ra_common.signed.check_decision(SIGN_KEY, dict(req, since=point["since"]), int(time.time()), {})
-        except ra_common.Refused as e:
-            return None, str(e), True
-        point["decision"] = stamp
-    return {"job": req["job"], "choice": stamp["choice"], "iat": stamp["iat"],
-            "head": point.get("head"), "followups": point.get("followups")}, None, False
+def _worker_root(argv, data, run=None, trace_id=None):
+    if argv == ["review", "job"]:
+        key = data["pr_key"]
+        if data["record"]:
+            JOB_REVIEWS[key] = data["digest"]
+        elif JOB_REVIEWS.get(key) != data["digest"]:
+            return None, "no matching review", True
+        return "", None, False
+    if argv in (["take", "job"], ["control", "job"]):
+        key = data["id"], data["trace_id"]
+        if argv[0] == "control":
+            rounds = JOB_CONTROLS[key] = data["rounds"]
+        elif data.get("stop_only") and JOB_CONTROLS.get(key) != "stop":
+            rounds = None
+        else:
+            rounds = JOB_CONTROLS.pop(key, None)
+        return json.dumps({"rounds": rounds}), None, False
+    return _real_root(argv, data, run, trace_id)
 
 
-turn_record.attest_decision = _attest_decision
-turn_record.check_decision = _check_decision
+turn_record._root = _worker_root
 
 
 def agent_actions(action=None):
@@ -931,9 +923,6 @@ class FakeGitHub:
     def open_pr_for(self, branch):
         self.calls.append(("open_pr_for", branch))
         return self.by_head.get(branch)
-
-    def has_review(self, number, body):
-        return body == self.comment_text
 
     def last_comment(self, number):
         return self.comment_text

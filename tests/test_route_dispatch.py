@@ -76,20 +76,14 @@ def email_entry(tg):
     mail_turns.run(tb, notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "mail": batch})
 
 
-def jobfail_entry(tg, *, decide=False):
+def jobfail_entry(tg):
     job = {"id": "abc123", "repo": "r", "task": "Fix the loop.", "title": "Fix the loop", "agent": "claude",
            "account": "main", "chat_id": OWNER, "status": "failed", "created": dev_jobs.now_iso(),
            "finished": dev_jobs.now_iso(), "error": "usage limit", "route_id": CHAIN[0], "route_mode": "down",
            "route_remaining": CHAIN[1:]}
-    if decide:
-        findings = ["The loop ends too early."]
-        job.update(status="done", verdict="needs_decision", decision={
-            "kind": "final", "state": "waiting", "round": 3, "since": job["finished"],
-            "findings": findings, "history": [{"round": rnd, "findings": findings} for rnd in (1, 2, 3)],
-        })
     dev_jobs.save_job(job)
     job_failures.run(tb, notice_sender(tg), AGENTS,
-                     {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"], "decide": decide}})
+                     {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"]}})
 
 
 def dev_entry(test, *, subscription=False):
@@ -133,7 +127,6 @@ ENTRIES = {
     "checkin": lambda test: unattended(task_entry("checkin")),
     "email": lambda test: unattended(email_entry),
     "jobfail": lambda test: unattended(jobfail_entry),
-    "decision": lambda test: unattended(lambda tg: jobfail_entry(tg, decide=True)),
     "dev": dev_entry,
 }
 
@@ -141,11 +134,10 @@ ENTRIES = {
 # "chat" runs only the chat's chosen profile and offers the next one (the owner taps Continue), by design.
 CALL_SITES = {
     ("lib/chat/unattended_turn.py", "dispatch", "route_dispatch.dispatch"): (
-        "task", "followup", "checkin", "email", "jobfail", "decision",
+        "task", "followup", "checkin", "email", "jobfail",
     ),
     ("lib/chat/unattended_turn.py", "run_task", "route_dispatch.plan"): ("task", "followup", "checkin"),
     ("lib/chat/mail_turns.py", "run", "route_dispatch.plan"): ("email",),
-    ("lib/devjobs/job_failures.py", "run_decision", "route_dispatch.plan"): ("decision",),
     ("lib/devjobs/job_failures.py", "run", "route_dispatch.saved"): ("jobfail",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.plan"): ("dev",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.saved"): ("dev",),

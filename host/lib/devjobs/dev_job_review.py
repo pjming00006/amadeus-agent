@@ -23,10 +23,10 @@ import host_config
 from devjobs import dev_job_git, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
-from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, finding_texts, format_findings
+from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import job_action
-from tracing import tracing
+from tracing import tracing, turn_record
 
 # Where review_turn found the verdict -> the dev_job.verdict trace event's "source".
 VERDICT_SOURCES = {FINAL: "final", EARLIER: "earlier", REASK: "reask"}
@@ -61,7 +61,7 @@ class ReviewSteps:
             changed_paths = paths.split("\0")[:-1]
         return policy, policy.select(changed_paths)
 
-    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None, publish=True):
+    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None):
         """Run a review in the existing session and post its verdict."""
         where = "the merge review" if rnd == "merge" else f"round {rnd}"
         base_ref = base_ref or self.base_ref
@@ -108,8 +108,9 @@ class ReviewSteps:
         if not found:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
-        if publish:
-            self.post_review(rnd, result, commit)
+        self.post_review(rnd, result, commit)
+        if not full:
+            self.check_cancel()
         if incomplete:
             raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
         return result
@@ -143,12 +144,11 @@ class ReviewSteps:
     def post_review(self, rnd, result, commit):
         """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
         self.result = result
-        # The decision digest shortens blocking findings and drops the rest. Keep the full round
-        # for the PR Subscription Feed. A later merge review only covers the resolution.
+        # Keep the full round for the PR Subscription Feed. A merge review only covers the resolution.
         reviews = self.job.get("review_reports", []) if rnd == "merge" else []
         review = {"round": rnd, "verdict": result["verdict"], "findings": finding_texts(result["findings"])}
         if self.gh and self.pr_number:
-            self.update(review_published=False, review_commit=commit)
+            self.update(review_published=False, review_commit=commit, open_findings=[])
             self.verify_pr("publish")
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
@@ -160,7 +160,10 @@ class ReviewSteps:
                 where = "the merge review" if rnd == "merge" else f"review round {rnd}"
                 self.fail(f"Could not publish {where} to GitHub (PR #{self.pr_number}). {str(e)[:300]}",
                           reason="review_publication")
-            self.update(review_published=True, review_reports=[*reviews, review])
+            self.update(review_published=True, review_reports=[*reviews, review], published_round=rnd,
+                        github_repo=self.gh_repo(), open_findings=blocking_findings(result))
+            if not turn_record.review_evidence(self.job, record=True, trace_id=self.job["trace_id"]):
+                self.note("Could not verify this review for a future continuation.")
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         else:
             # A Subscription by job can end with only a compare link.
@@ -218,7 +221,7 @@ class ReviewSteps:
             elif self.job.get("expected_head") and not self.matches_subscription(stage, pr):
                 reason = "pr_head_changed"
                 message = f"PR #{number} or its checkout no longer matches the subscribed commit. Review stopped."
-            elif stage == "final" and pr.get("head", {}).get("sha") != self.job["review_commit"]:
+            elif stage in ("fix", "final") and pr.get("head", {}).get("sha") != self.job["review_commit"]:
                 reason = "pr_head_changed"
                 message = f"PR #{number} has a new head. Run a review of the latest commit."
         tracing.write_action("dev_job", "dev_job.verify_pr", "error" if reason else "ok", reason,

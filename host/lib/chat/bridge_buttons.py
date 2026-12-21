@@ -21,8 +21,8 @@ ACTIONS is the one table. Per action:
              through bridge.queue_lane_turn with no settings deadline (switch_model: it waits for any running turn,
              then acts on the conversation current then), None runs it now
   thread     run on its own short-lived thread (GitHub calls, dev-job commands)
-  owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
-  delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
+  owner_only only the owner may tap it (stop_reply); anyone else is refused like a user not allowed
+  delete     "first": the queue message goes before anything runs; "after": once the command ran (stop_reply: a
              restart before it ran sees the tap again); "confirmed": keep it queued on errors (Revoke)
   reply      the BUTTON name of its label when the button goes on every agent answer (reply_buttons(): new,
              switch_menu). Such a button carries no state: a tap acts on the chat as it is when the
@@ -34,7 +34,7 @@ lane (bridge_handoff.run_switch_model, which checks the owner).
 A command not in the table is refused as out of date in tap(), changing nothing (STALE; handle() leaves it to the
 loop). So are the idle notice's old idle_new / idle_summary taps, which may still be queued from before a deploy.
 
-Refusals: a user not in bridge.allowed, or decide_job from anyone but the owner, is ignored with a
+Refusals: a user not in bridge.allowed, or stop_reply from anyone but the owner, is ignored with a
 bridge.<action> refused not_allowed trace. A body without a valid trace id gets a new one.
 """
 
@@ -135,15 +135,13 @@ ACTIONS = {
     chat_handoff.SWITCH: Action(lane_turn, barrier=LANE),
     "go": Action(lambda b, t: (b.switch_to, t.body["chat_id"], t.token), barrier=SETTING),
     "retry_job": Action(retry_job, via="answer", name="retry", thread=True),
-    "decide_job": Action(lambda b, t: (job_failures.tap_decision, b.notices, t.body), name="decide", thread=True,
-                         owner_only=True, delete=AFTER),
     "release_job": Action(lambda b, t: (dev_job_gates.request_release, t.body), via="answer", name="release"),
     "sync_pr": Action(lambda b, t: (pr_sync.tap, t.body), via="answer", name="sync", thread=True),
     # The wake bot already acknowledged the request on the card.
     "sync_ignore": Action(lambda b, t: (pr_sync.ignore, t.body, b.notices, getattr(b, "owner", None)), via=None,
                           thread=True),
     "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
-    # Finish Revoke in the poll thread before the decision and subscription ticks can queue work.
+    # Finish Revoke in the poll thread before the subscription tick can queue work.
     pr_sub_turns.REVOKE: Action(lambda b, t: (pr_sub_turns.revoke, t.body, b.notices), owner_only=True,
                                delete=CONFIRMED),
 }
@@ -210,5 +208,5 @@ def then_delete(name, command, args, delete, *, keep_on_error=False):
             delete()
         return result
 
-    run.__name__ = run.__qualname__ = name  # the thread's target is named after the action ("decide")
+    run.__name__ = run.__qualname__ = name  # the thread's target is named after the action ("retry")
     return run
