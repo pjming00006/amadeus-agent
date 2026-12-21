@@ -182,6 +182,144 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(traced.call_args.args, ("ra-settings", code))
         return code, out.getvalue(), err.getvalue()
 
+    def owner_tool(self, text, *argv):
+        grant = user_settings.owner_request(text, self.date, len(self.requests) + 1)
+        self.assertIsNotNone(grant)
+        record = {"kind": turn.OWNER_TEXT, "setting_request": grant, "pid": 20, "start": 2,
+                  "parent": 10, "parent_start": 1}
+        with (mock.patch.object(turn, "_matching", return_value=([record], [])),
+              mock.patch.object(turn, "bridge_main_pid", return_value=10),
+              mock.patch.object(turn, "bridge_turns", return_value=[(20, 2)]),
+              mock.patch.object(turn, "ancestry", return_value=[(20, 2), (10, 1)])):
+            return self.tool(*argv)
+
+    def test_discover_change_read_back_and_follow_new_default(self):
+        key = "chats_recent_count"
+        code, listing, err = self.tool("list")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.trace["action"], "settings.list")
+        self.assertIn(key, listing)
+        self.assertIn("handoff_history_tokens", listing)
+        self.assertNotIn("github_rate", listing)
+        self.assertLess(len(listing.splitlines()), len(user_settings.REGISTRY))
+        self.assertEqual(self.objects.gets, 0)
+        code, detail, err = self.tool("get", key)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.trace["action"], "settings.get")
+        for field in ("recent conversations", "5 (default)", "Default: 5", "whole number from 1 to 8",
+                      "matching verified owner message", "next conversation list"):
+            self.assertIn(field, detail)
+        self.assertIn("Applied", self.owner_tool("Set /chats to show 6 recent chats.", "set", key, "6")[1])
+        self.assertIn("6 (stored)\nDefault: 5", self.tool("get", key)[1])
+        self.assertIn("Applied", self.owner_tool(f"Reset {key} to default.", "reset", key)[1])
+        self.assertEqual(self.trace["action"], "settings.direct_reset")
+        self.assertNotIn("value", self.trace["meta"])
+        self.assertNotIn(key, self.store().read()[0]["values"])
+        self.assertFalse(self.sent)
+        event = support.LAMBDA_ACTIVITY[-1]
+        self.assertEqual((event["action"], event["outcome"]), ("direct_reset", "done"))
+        self.assertEqual(event["details"]["trace_id"], "t_12345678")
+        self.assertNotIn("value", event["details"])
+        with mock.patch.dict(user_settings.REGISTRY, {key: replace(user_settings.REGISTRY[key], default=4)}):
+            self.assertIn("4 (default)", self.tool("get", key)[1])
+
+    def test_new_direct_declaration_needs_no_handler_and_grants_only_the_requested_action(self):
+        key = "sample_style"
+        spec = user_settings.Setting("Sample style", str, "format", user_settings.DIRECT, "next list",
+                                     "Use brief or full.", "brief", choices=("brief", "full"))
+        with mock.patch.dict(user_settings.REGISTRY):
+            user_settings.register({key: spec})
+            self.assertIn("Applied", self.owner_tool(f"Set {key} to full", "set", key, "full")[1])
+            self.assertIn("Waiting", self.owner_tool(f"Set {key} to brief", "reset", key)[1])
+            self.assertIn("Waiting", self.owner_tool(f"Reset {key}", "set", key, "brief")[1])
+            self.assertEqual(self.store().effective(key), ("full", "stored"))
+            self.assertIn("Applied", self.owner_tool(f"Reset {key}", "reset", key)[1])
+            self.assertEqual(self.store().effective(key), ("brief", "default"))
+            self.assertFalse(self.store().read()[0]["pending"])
+
+    def test_sensitive_reset_needs_signed_owner_tap_even_for_equal_override(self):
+        for order, (key, saved) in enumerate((("handoff_history_tokens", 123456),
+                                             ("model_gateway_max_inflight", 4)), 1):
+            self.store().set(key, saved, (self.date + order, order))
+            default = self.store().default(key)
+            self.assertIn("Owner must tap Apply", self.tool("get", key)[1])
+            self.assertIsNone(user_settings.owner_request(f"Reset {key}", self.date, order))
+            with mock.patch.object(turn, "owner_text_order", return_value=[self.date, order]) as match:
+                code, out, err = self.tool("reset", key)
+                match.assert_not_called()
+            self.assertEqual(code, 0, err)
+            self.assertIn("Waiting", out)
+            self.assertNotIn("Applied", out)
+            self.assertEqual(self.trace["action"], "settings.reset")
+            self.assertEqual(support.LAMBDA_ACTIVITY[-1]["action"], "propose_reset")
+            card = self.sent[-1][1]
+            self.assertIn("Restore default?", card["text"])
+            self.assertIn(f"Current: {saved}\nDefault: {default}", card["text"])
+            self.tap(card, user=99)
+            self.tap(card, text=card["text"].replace("Restore default?", "Apply setting change?"))
+            self.assertEqual(self.store().effective(key), (saved, "stored"))
+            self.tap(card)
+            self.assertEqual(self.store().effective(key), (default, "default"))
+            self.assertNotIn(key, self.store().read()[0]["values"])
+        events = [e for e in support.LAMBDA_ACTIVITY if e["action"] == "apply_reset"]
+        self.assertEqual([e["outcome"] for e in events], ["approved", "approved"])
+        self.assertEqual(events[0]["details"]["origin_trace_id"], "t_12345678")
+        for event in support.LAMBDA_ACTIVITY:
+            if event["source"] == "settings":
+                self.assertNotIn("value", event["details"])
+                self.assertNotIn("current", event["details"])
+
+    def test_failed_approval_write_keeps_the_override_and_card(self):
+        key = "chat_compact_at_tokens"
+        self.store().set(key, 300000, (100, 1))
+        self.assertIn("Waiting", self.tool("reset", key)[1])
+        card = self.sent[-1][1]
+        original = self.objects.body
+        with mock.patch.object(self.objects, "put_object", side_effect=OSError):
+            result = self.tap(card)
+        method, toast = self.sent[-1]
+        self.assertEqual(method, "answerCallbackQuery")
+        self.assertEqual(toast["text"], "Settings storage is unavailable.")
+        self.assertEqual(result["body"], "ok")  # Leave the card available for retry.
+        self.assertEqual(self.objects.body, original)
+        self.assertEqual(support.LAMBDA_ACTIVITY[-1]["outcome"], "failed")
+        self.assertIn("300000 (stored)", self.tool("get", key)[1])
+        self.assertIn("Default restored", self.tap(card)["body"])
+        self.assertIn("200000 (default)", self.tool("get", key)[1])
+
+    def test_reset_binds_current_install_default_and_rechecks_commitments(self):
+        key = "tasks_max"
+        self.store().set(key, 30, (100, 1))
+        with (mock.patch.dict(os.environ, MAX_TASKS="12"),
+              mock.patch.object(tasks, "limit_conflict", return_value=None) as check):
+            self.assertIn("30 (stored)\nDefault: 12", self.tool("get", key)[1])
+            self.assertIn("Waiting", self.tool("reset", key)[1])
+            check.assert_called_once_with(key, 12)
+            card = self.sent[-1][1]
+            with mock.patch.dict(os.environ, MAX_TASKS="13"):
+                self.tap(card)
+                self.assertEqual(self.store().effective(key), (30, "stored"))
+            check.return_value = "Too many schedules."
+            self.tap(card)
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(self.store().effective(key), (30, "stored"))
+
+    def test_reset_write_failure_and_refusals_never_report_success(self):
+        key = "chats_title_chars"
+        self.store().set(key, 22, (100, 1))
+        with mock.patch.object(self.objects, "put_object", side_effect=OSError):
+            code, out, err = self.owner_tool(f"Reset {key}", "reset", key)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("unavailable", err)
+        self.assertEqual(support.LAMBDA_ACTIVITY[-1]["outcome"], "failed")
+        self.assertEqual(self.store().effective(key), (22, "stored"))
+        for args in (("get", "unknown"), ("reset", "github_rate"), ("set", "github_rate", "99"),
+                     ("reset", key, "15"), ("reset",)):
+            self.assertEqual(self.tool(*args)[:2], (3, ""))
+        with support.live_turn("jobfail"):
+            self.assertEqual(self.tool("reset", key)[:2], (3, ""))
+        self.assertEqual(len(self.requests), 1)
+
     def test_registry_classifies_every_setting_and_rejects_missing_policy(self):
         direct = {"chats_recent_count", "chats_title_chars"}
         self.assertEqual(len(user_settings.REGISTRY.keys() - direct), 40)
@@ -200,6 +338,8 @@ class SettingsTest(unittest.TestCase):
             spec = replace(user_settings.REGISTRY[key], risk=risk)
             with mock.patch.dict(user_settings.REGISTRY, {key: spec}):
                 self.assertEqual(self.tool("propose", key, "4")[0], 3)
+                self.assertEqual(self.tool("reset", key)[0], 3)
+                self.assertIsNone(user_settings.owner_request(f"Reset {key}", self.date, 1))
                 self.assertIn("Unknown setting policy", self.command(f"/settings set {key} 4"))
                 with self.assertRaises(ValueError):
                     self.store().apply_direct(key, 4, [100, 1], "a", 0, None, 100)
@@ -264,11 +404,16 @@ class SettingsTest(unittest.TestCase):
         def submit(key="chats_title_chars", value=25, issued=None, **extra):
             req = dict(setting=key, value=value, id="b" * 32, issued=issued or time.time_ns(),
                        trace_id="t_12345678", owner_order=[self.date, 1], base_etag=None, **extra)
+            if value is user_settings.RESET:
+                del req["value"]
+                req["reset"] = True
             req["sig"] = owner_decision.sign("settings_request", support.SIGN_KEY, req)
             return handler.handler({"settings_proposal": req}, None)
 
         for key in user_settings.REGISTRY.keys() - user_settings.CHAT_DISPLAY.keys():
             self.assertFalse(submit(key, self.store().default(key))["ok"], key)
+            self.assertFalse(submit(key, user_settings.RESET)["ok"], key)
+        self.assertFalse(submit(reset=True)["ok"])
         for bad in (True, 0, 41, None, "5"):
             self.assertFalse(submit(value=bad)["ok"])
         self.assertFalse(submit("unknown")["ok"])
