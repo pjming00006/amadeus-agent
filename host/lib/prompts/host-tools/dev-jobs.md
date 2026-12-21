@@ -6,12 +6,16 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
 `$(...)`, like `agent-tasks`):
 
 - `agent-dev start --repo NAME --title "short PR title" --task TEXT [--scope GLOB ...]` (NAME: a clone in
-  ~/workspace). `--scope` (repeatable) names the files the change should touch, relative to the repo root
-  (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`): two jobs can run at once, but two in the same repo only with
-  scopes that don't overlap. The default scope is the whole repo for new jobs. Give a scope when you know it.
+  ~/workspace). For new jobs, inspect the repo and repeat `--scope` for the files or small modules you expect
+  to edit, including specific tests and docs. Use repo-relative paths. Leave out files you only read.
+  Omitting scope reserves the whole repo. Use broad globs only for changes that span that area.
+  Two jobs can run together when their scopes are disjoint. The runner checks unexpected edits before
+  push and sync, widening the lease for free files or waiting for conflicts to clear.
 - Add `--subscribe` when the owner wants a Subscription to the new job's PR in this conversation. See
   `pr-subscriptions.md` for the optional note and review grant.
-- Add `--after JOB_ID` for each prerequisite. The job waits for those PRs to merge, even after review approval.
+- Queue independent jobs without `--after`, even in the same repo or request. Add `--after JOB_ID` only
+  when the job needs that PR merged first or the owner explicitly requests that order. File overlap
+  alone is handled by leases. Review approval alone does not satisfy a merge dependency.
   Use `agent-dev list` or `agent-dev show ID` for the reason a job waits, and `agent-dev cancel ID` to cancel.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch. `--task` defaults to the earlier job's task. Automatic Subscription reviews supply no task
@@ -51,7 +55,7 @@ Rules:
 - The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
   relevant files or context you already know, constraints, and what "done" looks like.
 - Follow the repo's AGENTS.md guidance where it applies. Write one brief per feature and queue
-  separable features as distinct jobs, linked with `--after` at queue time to set their order.
+  separable features as distinct jobs.
   Each job delivers a complete, usable feature regardless of line count. State non-goals and which
   rare cases may be left as follow-ups.
 - If the repo has `docs/PRINCIPLES.md`, read it before writing the brief and shape the design the
