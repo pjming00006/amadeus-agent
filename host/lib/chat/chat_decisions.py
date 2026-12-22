@@ -77,7 +77,7 @@ from chat import unattended_turn
 _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent.parent / "rootlib")
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
-from ra_common import activity, activity_event, user_settings  # noqa: E402
+from ra_common import activity, activity_event, loop_events, user_settings  # noqa: E402
 
 DONE = pathlib.Path.home() / ".local/state/remote-agent/decisions.json"
 PROMPT = pathlib.Path(__file__).resolve().parent.parent / "prompts/decision-wake.md"
@@ -224,6 +224,8 @@ def event_id(ev):
         fields.append(str(ev["details"].get("trace_id")))
     if card_id := ev["details"].get("card_id"):
         fields.append(str(card_id))
+    if loop := loop_events.event_key(ev):  # two Subscription events in one second
+        fields.append(loop)
     return "|".join(fields)
 
 

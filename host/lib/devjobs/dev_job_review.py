@@ -144,8 +144,9 @@ class ReviewSteps:
     def post_review(self, rnd, result, commit):
         """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
         self.result = result
-        # Keep the full round for the PR Subscription Feed. A merge review only covers the resolution.
-        reviews = self.job.get("review_reports", []) if rnd == "merge" else []
+        # Keep every round in full: the activity log points at them (loop_content.report), so a delivery after
+        # the next round still finds its own. A job's result reports the latest round and later merge reviews.
+        reviews = list(self.job.get("review_reports") or [])
         review = {"round": rnd, "head": commit, "verdict": result["verdict"],
                   "findings": finding_texts(result["findings"])}
         # Verification or publication can fail after the reviewer has finished.

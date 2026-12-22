@@ -37,8 +37,12 @@ flowchart LR
     (cancelled or done, with the reason), `github pr_review` (started, request id the review job's id) when it signs
     a review under the `pr.review` grant, and `github pr_event` lines the chat bridge asks for (`sudo ra-turn note
     sub`, the bridge's main process only): `started` when an event matches, `noop` for a push kept while a job runs,
-    a silent `NO_UPDATE` or a skipped turn, `sent`, `failed`, `done` for a notice; request id the Subscription's id,
-    details fixed codes and ids only (`event`, `step`, `reason`, `job`, `pr`, `trace_id`);
+    a silent `NO_UPDATE` or a skipped turn, `sent`, `failed`, `done` for a notice (event `subscribed`: the card went
+    out); request id the Subscription's id, details fixed codes, ids and counts only (`event`, `step`, `reason`,
+    `job`, `pr`, `trace_id`, `round`, `verdict`, `findings`, and `chat`, `conv`, `repo` from root's copy; see
+    [Loop events](#loop-events));
+  - `ra-turn` (root) for dev jobs: `job queue` (started) and `job finish` (done or failed), see
+    [Loop events](#loop-events);
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
   - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other
@@ -54,9 +58,10 @@ flowchart LR
   update` uses for its update / rollback events. So `merge()` and the bridge's decision lines
   (`host/lib/chat/chat_decisions.py`) fold the owner's `/deploy`, the result and a rollback into one request.
 - **In owner chats with the Feed on.** The same reads supply the "[Feed since …]" line with IDs, outcomes and
-  chat labels (`host/lib/chat/chat_elsewhere.py`, [telegram.md](telegram.md#feed)). Only the
-  agent's own request events carry their origin (`conv`, `chat`). An owner's tap carries
-  just the request id, so it's matched to its request, and owner commands and deploy results have no origin.
+  chat labels (`host/lib/chat/chat_elsewhere.py`, [telegram.md](telegram.md#feed)). The agent's own request events
+  carry their origin (`conv`, `chat`), and so do job and Subscription events (root takes it from its signed copy).
+  An owner's tap carries just the request id, so it's matched to its request, and owner commands and deploy results
+  have no origin.
 - **Host half.** The root tools record through `ra_common.activity`: `from_audit()` maps `proposed`, `approved`,
   `discarded`, `expired`, `sent`/`shared`/`changed`/`pinned`/`applied`, failures and refused taps (lines about a
   whole command are left out). ra-repo records its request, discard, expiry and clone; ra-mail every mark-read,
@@ -104,12 +109,45 @@ task it moves, or `move_chat refused` (reason `not confirmed`) per task on the o
   boundary allows `s3:PutObject` only to the bot role (`aws:PrincipalArn`), so a Telegram deploy can't give the
   host write access, and the deployer can't put a bucket policy on it. The deployer role may put objects (its
   deploy results) and manage the bucket's settings, never delete events.
-- **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [-n N]` merges both halves, newest first, one
+- **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [--repo NAME --pr N] [-n N]` merges both halves, newest first, one
   line each in the owner's [current time zone](user-settings.md): `12/02 09:05 PST · email send · approved · owner ·
   <id> · to x@example.org: Hi`. A tap carries only the request id; its subject is filled from the request's
   earlier event. Host files that aren't root-owned and closed to writers are skipped with a warning. It reads with
   the instance role, so it needs no sudo.
 
+  `--repo NAME --pr N` keeps one PR's job and Subscription events (`loop_events.for_pr`), so any session can
+  see where a PR is.
+
+### Loop events
+
+Dev jobs and [Subscriptions](pr-subscriptions.md) have one record: these activity events. The
+[Feed](telegram.md#feed) and `activity --repo NAME --pr N` read only them; full review findings stay in the job's own
+record and are read through one content reader. `host/rootlib/ra_common/loop_events.py` defines both the details root
+writes and the Feed's reading of them.
+
+| Event | Who asks root | What root checks |
+| --- | --- | --- |
+| `job queue` started (request id: the job id) | whoever queued it: `job_queue.queue_job` after the save (`agent-dev start`, Retry, Sync, a continuation, a granted review) | root signed the job, it never ran, and it isn't in the log yet (once per job) |
+| `job finish` done / failed | the dev-job worker's main process (`finish_job`, `root_checked`); cancelled jobs aren't noted | done: the job ran (root's run-once ledger) |
+| `github pr_event` (event `subscribed`, step `notice`) | the chat bridge, once the FYI card is out | root marks its copy `active` (not signed: a root field); a delivered event does too, for a Subscription active before this record existed |
+| `github pr_event` (each step of an event) | the chat bridge (`sudo ra-turn note sub`) | as before; the new codes and counts are checked too |
+| `github unsubscribe` | root itself (`end sub`) | `active: true` when the card had gone out |
+
+- **Details.** The origin (`chat`, `conv`) and the clone (`repo`) come from root's own signed copy of the job or the
+  Subscription, never from the request. The caller passes only fixed codes, ids and counts, which root checks:
+  `pr`, `round` (0-99 or `merge`), `verdict` (approve, changes, clean, needs_attention, accepted, failed, pr_wait,
+  unknown), `findings` (a count). A queued job's PR (`pr` once it has one, `continues` for a continuation) comes
+  from root's copy too. No titles, tasks, notes, PR text or findings.
+- **The Feed** takes a job's queued / done / failed and a Subscription's start, delivered events and ending
+  (only when its card had gone out) from these lines (`loop_events.feed_item()`), with the words it always used.
+  A merge or close and the ending after it share one entry. `chat_decisions` tells two Subscription events in one
+  second apart by their own trace id.
+- **Content.** `host/lib/devjobs/loop_content.py` reads the full findings a line points at: `report(job, round,
+  head)` from the job's `review_reports`, which keeps every round (a later round never drops an earlier one), and
+  `reviews(job)`, the latest full round and later merge reviews, for a job's result. There is no other copy:
+  a `review_completed` event in the Subscription queue carries the job, round and reviewed head, not the findings.
+- **Best effort.** A line root can't write (sudo unavailable, a refusal) or content that's gone never stops a job,
+  a delivery or a turn: it is logged and traced (`dev_job.activity`, `pr_sub.note`, `dev_job.content`).
 
 Use `activity --source mail` for owner mail decisions and `activity --source peer` for
 correspondent decisions, cards, taps, rule edits, switches and loop pauses, and reply

@@ -8,6 +8,10 @@ refused in a read-only turn: a failed job's investigation can't queue another). 
 (job["trace_id"], every later event of the job uses it) and the queuing turn's (job["origin_trace_id"], RA_TRACE_ID
 or the tap's own), both signed with the rest; root's turn.sign_job event carries the queuing trace.
 
+Activity (note_activity): a job's queued (after the save), done and failed (cancelled jobs aren't) go to the owner's
+activity log through root (`sudo ra-turn note job`, ra_common/loop_events.py), the one record the Feed reads. Best
+effort: a missing line is logged and traced (dev_job.activity) and never stops the job.
+
 root_checked(job, tg, default_chat): dev_jobs.main() before it runs a queued job: root checks the stamp
 (`sudo ra-turn check job`: only from remote-agent-jobs.service, the record unchanged except "status", once per
 job id). A job that fails it (written straight into the queue, edited, or a finished one set back to queued) is
@@ -21,7 +25,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
 from ra_common.user_settings import MAX_DEV_ROUNDS, REGISTRY
-from chat import chat_elsewhere, dev_chat
+from chat import dev_chat
 from chat.notice_format import notice
 import host_config
 from tracing import tracing, turn_record
@@ -51,6 +55,29 @@ def job_action(job, action, outcome, reason=None, **meta):
     tracing.write_action("dev_job", f"dev_job.{action}", outcome, reason, trace_id, **meta)
 
 
+def note_activity(job, event):
+    """Have root record the job's queued / done / failed in the activity log (ra_common/loop_events.py: the one
+    record the Feed reads). Best effort: a problem is logged and traced (dev_job.activity), never stops the job."""
+    from devjobs import loop_content
+    from ra_common import loop_events
+    try:
+        meta = {}
+        if event != "queued":
+            summary, pr = loop_content.summary(job), job.get("pr_number")
+            meta = {"pr": loop_events.pr_number(pr), "round": summary["round"], "findings": summary["findings"],
+                    "verdict": loop_events.verdict_code("failed" if event == "failed" else job.get("verdict"))}
+        _, problem, refused = turn_record.note_job(job["id"], event, trace_id=job.get("trace_id"), **meta)
+    except Exception as exc:  # noqa: BLE001 (the log never decides what a job does)
+        problem, refused = type(exc).__name__, False
+    if problem:
+        host_config.log(f"job {job.get('id')}: no activity line for {event} ({problem})")
+        job_action(job, "activity", "refused" if refused else "error",
+                   "root_refused" if refused else "root_unavailable", event=event)
+        return False
+    job_action(job, "activity", "ok", event=event)
+    return True
+
+
 def ensure_job_trace(job):
     if not tracing.valid_trace_id(job.get("trace_id")):
         job["trace_id"] = tracing.new_trace_id()
@@ -71,10 +98,11 @@ def finish_job(job, status, outcome, reason=None, *, locked=False, **updates):
             job["lease_decided_at"] = time.time_ns()
             state = gates.load()
         dj.save_job(job)
-        chat_elsewhere.trace_job_item(job)
         job_action(job, "state", outcome, reason, status=status)
         if changes_lease and gates.pr_status(state, key) not in ("closed", "merged"):
             job_action(job, "lease", "ok", "hold", pr=key[1], globs=len(dj.leases.lease_of(job)))
+    if status in ("done", "failed"):
+        note_activity(job, status)
     pr_subscriptions.job_ended(job)  # a subscribed PR's event (never raises)
 
 
@@ -292,10 +320,10 @@ def queue_job(job, trace_id=None, *, publish_continuation=None, locked=False):
     try:
         with nullcontext() if locked else job_claim_lock():
             _dj().save_job(job)
-            chat_elsewhere.trace_job_item(job)
     except OSError:
         job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
         raise
+    note_activity(job, "queued")
 
 
 def root_checked(job, tg, default_chat, locked=False):
@@ -320,7 +348,7 @@ def root_checked(job, tg, default_chat, locked=False):
             return False  # a cancellation can finish while root is checking the queued snapshot
         saved.update(status="failed", error=f"not run: {problem}", finished=dj.now_iso())
         dj.save_job(saved)
-        chat_elsewhere.trace_job_item(saved)
+    note_activity(saved, "failed")
     from devjobs import pr_subscriptions
     pr_subscriptions.job_ended(saved)
     host_config.log(f"job {job.get('id')} not run: {problem}")

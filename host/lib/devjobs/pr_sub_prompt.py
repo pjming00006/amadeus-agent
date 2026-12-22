@@ -6,7 +6,8 @@ import secrets
 
 from devjobs import pr_subscriptions as core
 from devjobs.dev_job_cards import review_rounds
-from devjobs.dev_job_pr import format_review_reports
+from devjobs import loop_content
+from devjobs.dev_job_pr import format_review_reports, format_reviews
 from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA
 from ra_common import signed as ra_signed
 
@@ -19,6 +20,7 @@ TITLE_CHARS, BODY_CHARS, ERROR_CHARS = 300, 3000, 1500
 EVENT_WORDS = {"push": "new commits", "ready": "ready for review", "merged": "merged",
                "closed": "closed without merging"}
 JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed"}
+MISSING = "The review's findings are not available on this host."  # a job record that's gone (loop_content)
 
 
 def event_words(ev):
@@ -113,7 +115,10 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
             if ev.get("check_fix"):
                 body += f"\nCheck fix: {ev['check_fix']}"
         else:
-            body, counts = format_review_reports({"review_reports": [ev["report"]]})
+            # The full findings stay in the job's record. The event points at them (job, round, reviewed head).
+            report = loop_content.report(ev["job"], ev.get("round"), ev.get("head"), trace_id=ev.get("trace_id"),
+                                         job=job)
+            body, counts = format_reviews([report], {}) if report else (MISSING, {})
     elif ev["kind"] == "job":
         words = JOB_WORDS.get(ev.get("result"), "ended")
         job_line = f"Job: {ev['job']} ({words})\n"

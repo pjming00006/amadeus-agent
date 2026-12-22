@@ -504,7 +504,8 @@ class RetryTest(Isolated):
         self.assertEqual((ev["outcome"], ev["meta"]), ("ok", {"job_id": JOB, "new_job": new["id"], "continued": True}))
         self.assertEqual(new["origin_trace_id"], ev["trace_id"])
         self.assertNotEqual(new["trace_id"], ev["trace_id"])
-        self.assertEqual(support.ROOT_CALLS, [("verify_job", ev["trace_id"]), ("sign_job", ev["trace_id"])])
+        self.assertEqual(support.ROOT_CALLS, [("verify_job", ev["trace_id"]), ("sign_job", ev["trace_id"]),
+                                              ("note_job", new["trace_id"])])
 
     def test_retry_queue_write_failure_uses_the_new_job_trace_and_tap_origin(self):
         failed_job()

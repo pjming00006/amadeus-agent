@@ -307,7 +307,8 @@ class SubscriptionButtonsTest(SubscriptionBase):
         self.bridge.poll(0)  # duplicate delivery gets root's already-ended reply
         (record,) = rt.activity.read_local(rt.activity.parse_since("1d"))
         self.assertEqual((record["action"], record["request_id"], record["details"]),
-                         ("unsubscribe", sid, {"reason": "revoked", "trace_id": trace}))
+                         ("unsubscribe", sid, {"reason": "revoked", "trace_id": trace, "pr": 7, "chat": "42",
+                                               "conv": "c0ffee01", "repo": "r"}))
         actions = [a for a in support.agent_actions("bridge.revoke_pr_sub") if a["trace_id"] == trace]
         self.assertEqual([a["outcome"] for a in actions], ["error", "ok", "ok"])
         self.assertNotIn("Private owner text", json.dumps([body, event, record, actions]))

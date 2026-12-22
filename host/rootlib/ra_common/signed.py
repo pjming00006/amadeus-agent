@@ -61,7 +61,7 @@ AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9._/-]{1,200}").fullmatch
 NAME_PART = re.compile(r"[a-z][a-z0-9_-]{0,31}").fullmatch
 SUB_NOTE_MAX = 1000
 SUB_CONFIG = "/etc/remote-agent/config.json"
-SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed", "observed", "eligible", "terminal")
+SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed", "observed", "eligible", "terminal", "active")
 # Fields root sets: whatever the client sent for them is dropped first.
 TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs

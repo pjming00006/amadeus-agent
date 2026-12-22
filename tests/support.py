@@ -205,6 +205,64 @@ def isolated_sub_root(test, path):
     return rt
 
 
+def root_activity(test, path):
+    """Route `note sub`, `end sub` and `note job` through the real ra-turn and its activity writer (under
+    path/activity), with SIGNED_SUBS / SIGNED_COPIES / SIGNED_JOBS as root's own records (copied in before each call
+    and back after it). -> ra-turn's module. The dev-job worker and the chat bridge are both process 101."""
+    import io
+    import time
+    from contextlib import redirect_stdout
+    from unittest import mock
+    rt = isolated_sub_root(test, path)
+    test.enterContext(mock.patch.object(rt.turn, "unit_main_pid", return_value=101))
+
+    def call(command, req, trace_id):
+        request = io.BytesIO(json.dumps(req).encode())
+        env = {"RA_TRACE_ID": trace_id} if trace_id else {}
+        with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()) as out:
+            try:
+                command(request)
+            except ra_common.Refused as e:
+                return None, str(e), True
+            finally:
+                rt.trace.TRACE.clear()  # as ra-turn's main() does for each run
+        return json.loads(out.getvalue()), None, False
+
+    def with_sub(sub_id, command, req, trace_id):
+        if sub_id not in SIGNED_SUBS:
+            return None, "root has no copy of this subscription", True
+        rt.write_sub(SIGNED_SUBS[sub_id])
+        answer = call(command, req, trace_id)
+        SIGNED_SUBS[sub_id] = rt.read_sub(sub_id)
+        return answer
+
+    def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
+        ROOT_NOTES.append({"action": "pr_event", "sub": sub_id, "event": event, "step": step, "trace_id": trace_id,
+                           **{k: v for k, v in meta.items() if v is not None}})
+        return with_sub(sub_id, rt.cmd_note_sub, dict(meta, id=sub_id, event=event, step=step, trace_id=trace_id),
+                        trace_id)
+
+    def end_sub(sub_id, reason, run=None, trace_id=None):
+        return with_sub(sub_id, lambda req: rt.cmd_end_sub(req, int(time.time())), {"id": sub_id, "reason": reason},
+                        trace_id)
+
+    def note_job(job_id, event, run=None, trace_id=None, **meta):
+        if job_id in SIGNED_COPIES:
+            rt.files.ensure_dir(rt.SECRETS_DIR)
+            rt.files.ensure_dir(rt.KEPT_DIR)
+            kept = rt.kept_job_file(job_id) or SIGNED_COPIES[job_id]
+            rt.files.write_private(os.path.join(rt.KEPT_DIR, f"{job_id}.json"), json.dumps(dict(kept)))
+        rt.files.ensure_dir(rt.SECRETS_DIR)
+        rt.files.write_private(rt.CHECKED_FILE, json.dumps({k: int(time.time()) for k in SIGNED_JOBS}))
+        req = dict({k: v for k, v in meta.items() if v is not None}, id=job_id, event=event, trace_id=trace_id)
+        return call(rt.cmd_note_job, req, trace_id)
+
+    test.enterContext(mock.patch.object(turn_record, "note_sub", note_sub))
+    test.enterContext(mock.patch.object(turn_record, "end_sub", end_sub))
+    test.enterContext(mock.patch.object(turn_record, "note_job", note_job))
+    return rt
+
+
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
 SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
@@ -326,8 +384,20 @@ def _note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
     return {"ok": True}, None, False
 
 
+JOB_NOTES = []  # the activity lines root writes for dev jobs (ra-turn note job): {"job", "event", "trace_id", ...}
+
+
+def _note_job(job_id, event, run=None, trace_id=None, **meta):
+    ROOT_CALLS.append(("note_job", trace_id))
+    if job_id not in SIGNED_COPIES and event == "queued":
+        return None, "root has no signed copy of this job", True
+    JOB_NOTES.append({"job": job_id, "event": event, "trace_id": trace_id,
+                      **{k: v for k, v in meta.items() if v is not None}})
+    return {"ok": True}, None, False
+
+
 turn_record.verify_sub, turn_record.end_sub = _verify_sub, _end_sub
-turn_record.pin_sub, turn_record.note_sub = _pin_sub, _note_sub
+turn_record.pin_sub, turn_record.note_sub, turn_record.note_job = _pin_sub, _note_sub, _note_job
 
 
 def _migrate_job(checkpoint, trace_id=None):
@@ -536,10 +606,9 @@ _isolate_chat_files()
 def _isolate_chat_decisions():
     from chat import chat_decisions  # host/lib: any Bridge with an owner reads decisions after each poll
 
-    from chat import chat_elsewhere  # the "[Feed …]" line reads dev job records
+    from chat import chat_elsewhere  # the "[Feed …]" line reads the decision state's digest
 
     chat_decisions.DONE = JOB_FAILURES / "decisions.json"
-    chat_elsewhere.JOBS_DIR = JOB_FAILURES / "jobs"
     # Other tests' activity events end up in the shared digest: a chat turn's prompt gets no "[Feed …]"
     # line unless a test puts the real reader back (ELSEWHERE_STORED, tests/test_chat_elsewhere.py).
     global ELSEWHERE_STORED

@@ -30,12 +30,12 @@ import support
 
 support.stub_boto3()
 from board import store as board_store  # noqa: E402
-from chat import bridge_buttons, chat_elsewhere, chat_reply, turn_core  # noqa: E402
+from chat import bridge_buttons, chat_decisions, chat_elsewhere, chat_reply, turn_core  # noqa: E402
 from devjobs import dev_jobs, job_failures, job_queue  # noqa: E402
-from devjobs import pr_sub_prompt  # noqa: E402
+from devjobs import loop_content, pr_sub_prompt  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
-from ra_common import Refused, grants, signed, turn  # noqa: E402
+from ra_common import Refused, activity, grants, signed, turn  # noqa: E402
 from tracing import tracing, turn_record  # noqa: E402
 from test_job_failures import JOB, OWNER, BridgeBase, failed_job  # noqa: E402
 
@@ -215,21 +215,43 @@ class Base(BridgeBase):
         events = [e["details"] for e in self.activities() if e["action"] == "pr_event"]
         self.assertEqual([(e["trace_id"], e["step"]) for e in events], [(trace_id, step) for step in steps])
         for e in events:
-            self.assertLessEqual(set(e), {"sub", "event", "step", "trace_id", "job", "reason", "pr"})
+            self.assertLessEqual(set(e), {"event", "step", "trace_id", "job", "reason", "pr", "chat", "conv", "repo",
+                                          "round", "verdict", "findings"})
 
     def notes(self, sid, **match):
-        return [n for n in support.ROOT_NOTES if n.get("sub") == sid and all(n.get(k) == v for k, v in match.items())]
+        """Root's lines for sid's events (its start, event "subscribed", only when asked for)."""
+        match.setdefault("started", False)
+        started = match.pop("started")
+        return [n for n in support.ROOT_NOTES if n.get("sub") == sid and all(n.get(k) == v for k, v in match.items())
+                and (started or n.get("event") != "subscribed")]
 
 
 # --- 1. pr-sub subscribe / list / cancel ---------------------------------------------------------------------------
 
 class SharedContextTest(Base):
+    """The Feed's Subscription items come from root's activity lines only (ra-turn note sub / end sub), read the way
+    chat_decisions reads them (each event once) and noted by chat_elsewhere."""
+
+    def setUp(self):
+        super().setUp()
+        support.root_activity(self, self.tmp)
+        self.digest, self.seen = {}, set()
+
     def feed(self, conv="other", chat="-123"):
+        now = time.time()
+        for ev in activity.read_local(datetime(2000, 1, 1, tzinfo=UTC), base=str(self.tmp / "activity"),
+                                      owner_uid=os.geteuid()):
+            if chat_decisions.event_id(ev) not in self.seen:
+                self.seen.add(chat_decisions.event_id(ev))
+                chat_elsewhere.note(self.digest, ev, chat_decisions.origin_for({"reqs": {}}, ev), [],
+                                    chat_decisions.epoch(ev["ts"]), now)
+        digest = self.tmp / "decisions.json"
+        digest.write_text(json.dumps(self.digest))
         trace_id = tracing.new_trace_id()
         turn = types.SimpleNamespace(conv_id=conv, lock=nullcontext(), aborted=False)
         with mock.patch.object(chat_elsewhere, "stored", support.ELSEWHERE_STORED):
             prompt = chat_elsewhere.for_turn({}, chat, turn, "hi", "UTC", lambda _: None, trace_id,
-                                             decisions_file=self.tmp / "none", jobs_dir=self.tmp / "none")
+                                             decisions_file=digest)
         event, = [e for e in support.agent_actions("elsewhere.digest") if e["trace_id"] == trace_id]
         return prompt, event["meta"]
 
@@ -277,8 +299,9 @@ class SharedContextTest(Base):
             self.assertEqual(set(action["meta"]), {"sub", "item"})
             if action["action"].startswith("board."):
                 self.assertEqual(action["meta"]["item"], item_id)
+        logged = [line for f in (self.tmp / "activity").glob("*.jsonl") for line in f.read_text().splitlines()]
         for private in ("private note", "secret", "Fix the loop", "PR body text", "Review completed"):
-            self.assertNotIn(private, json.dumps([actions, line, item, subs.read_state()["elsewhere"]]))
+            self.assertNotIn(private, json.dumps([actions, line, item, self.digest, logged]))
 
     def test_sync_results_are_not_review_verdicts(self):
         self.active()
@@ -1271,7 +1294,6 @@ class CardTest(Base):
         self.assertEqual(self.record(sid)["ended"]["reason"], "revoked")
         self.assertEqual(support.SIGNED_SUBS[sid]["ended"]["reason"], "revoked")
         self.assertEqual(board_store.Board().read(), [])
-        self.assertEqual(subs.read_state()["elsewhere"][-1]["reason"], "revoked")
         turns.tick(self.bridge, self.now)
         edits = [e[2] for e in getattr(self.tg, "edits", [])] + [e["text"] for e in getattr(self.tg, "text_edits", [])]
         self.assertIn("🗑 Ended: revoked.", edits[-1])
@@ -1757,7 +1779,10 @@ class ProgressTest(Base):
         self.assertEqual(done["status"], "cancelled")
         events = self.record(sid)["events"]
         self.assertEqual([e["kind"] for e in events], ["dev_completed", "review_completed"])
-        self.assertEqual(events[-1]["report"]["head"], done["review_commit"])
+        self.assertNotIn("report", events[-1], "the findings stay in the job's record")
+        self.assertEqual(events[-1]["head"], done["review_commit"])
+        report = loop_content.report(JOB, events[-1]["round"], events[-1]["head"])
+        self.assertEqual((report["head"], report["verdict"]), (done["review_commit"], "approve"))
 
     def check_waiting_branch_pushes(self, first):
         job = failed_job(status="running", base_sha=HEAD_A, pr_number=7)
@@ -1874,7 +1899,8 @@ class ProgressTest(Base):
         report = {"round": 1, "head": HEAD_A, "verdict": "changes", "findings": ["original finding"]}
         job = failed_job(status="running", pr_number=7, verdict="changes", review_reports=[report])
         subs.job_progress(job, "review_completed")
-        job.update(round=3, review_rounds=3, review_reports=[dict(report, head=HEAD_B, round=3, findings=["new issue"])])
+        job.update(round=3, review_rounds=3,
+                   review_reports=[report, dict(report, head=HEAD_B, round=3, findings=["new issue"])])
         self.gh.prs[7] = pr(head=HEAD_B)
         with mock.patch.object(subs, "branch_head", return_value=HEAD_B):
             job_queue.finish_job(job, "done", "ok", verdict="changes")
@@ -2274,7 +2300,7 @@ class DeliveryTest(Base):
         self.assertEqual(notice["text"].split("\n")[0], "📡 #7 changed, session gone, subscription ended")
         self.assertEqual(self.record(sid)["ended"]["reason"], "session_gone")
         self.assertEqual(board_store.Board().read(), [])
-        self.assertEqual(subs.read_state()["elsewhere"][-1]["reason"], "session_gone")
+        self.assertEqual(support.SIGNED_SUBS[sid]["ended"]["reason"], "session_gone")
 
     def test_a_merge_is_the_last_event(self):
         sid = self.active()
@@ -2617,4 +2643,5 @@ class TraceTest(Base):
         self.assertEqual([(n["event"], n["step"]) for n in self.notes(sid)],
                          [("push", "suppressed"), ("job", "matched"), ("job", "silent")])
         for n in self.notes(sid):
-            self.assertLessEqual(set(n), {"action", "sub", "event", "step", "trace_id", "reason", "job", "pr"})
+            self.assertLessEqual(set(n), {"action", "sub", "event", "step", "trace_id", "reason", "job", "pr", "round",
+                                      "verdict", "findings"})

@@ -675,6 +675,9 @@ class VerdictTest(JobTest):
         job = self.run_job()
         self.assertEqual((job["verdict"], job["round"], job["followups"]), ("approve", 2, 1))
         self.assertEqual(job["review_reports"], [
+            {"round": 1, "head": job["review_commit"], "verdict": "changes",
+             "findings": ["1. [followup] f.txt:1: A late webhook could be missed.", "2. [minor] ?: Polish wording.",
+                          "3. [major] ?: Loop count is off."]},
             {"round": 2, "head": job["review_commit"], "verdict": "approve",
              "findings": ["1. [followup] f.txt:1: A late webhook could be missed."]}
         ])

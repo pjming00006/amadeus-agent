@@ -219,11 +219,19 @@ def pin_sub(sub_id, pr, branch, run=None, trace_id=None, observation=None):
 
 
 def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
-    """The chat bridge has root write one activity line for a subscription's event (fixed codes and ids only:
-    reason, job, pr). -> (dict, problem, refused)."""
+    """The chat bridge has root write one activity line for a subscription's event (fixed codes, ids and counts
+    only: reason, job, pr, round, verdict, findings). -> (dict, problem, refused)."""
     req = {"id": sub_id, "event": event, "step": step, "trace_id": trace_id,
-           **{k: meta.get(k) for k in ("reason", "job", "pr")}}
+           **{k: meta.get(k) for k in ("reason", "job", "pr", "round", "verdict", "findings")}}
     return _json_answer(*_root(["note", "sub"], req, run, trace_id))
+
+
+def note_job(job_id, event, run=None, trace_id=None, **meta):
+    """Root writes one activity line for a dev job's lifecycle (ra_common/loop_events.py): "queued" (only the id),
+    "done" or "failed" (the dev-job worker only; pr, round, verdict, findings). -> (dict, problem, refused)."""
+    req = {"id": job_id, "event": event, "trace_id": trace_id,
+           **{k: v for k, v in meta.items() if k in ("pr", "round", "verdict", "findings") and v is not None}}
+    return _json_answer(*_root(["note", "job"], req, run, trace_id))
 
 
 def check_job(job, run=None, trace_id=None, *, inspect_only=False):
