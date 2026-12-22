@@ -98,7 +98,6 @@ def locked():
     with _lock, STATE.with_suffix(".lock").open("a") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
         st = read_state()
-        st.pop("elsewhere", None)  # the Feed list it kept before the Feed read the activity log
         yield st
         host_config.write_json(STATE, st, indent=1, mode=0o600)
 
