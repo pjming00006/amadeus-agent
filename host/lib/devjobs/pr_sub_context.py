@@ -1,38 +1,22 @@
-"""Subscription metadata for other conversations' Feed and the shared Open loops board.
+"""Subscription wording for the Feed and the shared Open loops board, and the board's item.
 
-Writers hold the Subscription lock, then the board lock. Keep delivery history separate from current
-state: a slower event turn must never roll the board back to an older review or reopen a closed item.
+The Feed reads Subscription items from the activity log (ra_common/loop_events.py feed_item()) and words them with
+summary(). Board writers hold the Subscription lock, then the board lock. Keep delivery history separate from
+current state: a slower event turn must never roll the board back to an older review or reopen a closed item.
 """
-
-import time
 
 import host_config
 from board import store
-from chat import chat_elsewhere
-from devjobs.dev_job_pr import review_reports
+from devjobs import loop_content
 from tracing import tracing
 
 EVENTS = {"subscribed": "subscribed", "push": "new commits", "ready": "ready for review",
           "merged": "merged", "closed": "closed", "ended": "job ended without a PR"}
 ENDINGS = {"merged": "merged", "closed": "closed", "revoked": "revoked", "cancelled": "cancelled",
            "session_gone": "session gone", "no_pr": "no PR", "unverified": "unverified"}
-REVIEWS = ("approve", "changes")
 RESULTS = {"approve": "approved", "changes": "findings left",
            "clean": "merges cleanly", "needs attention": "needs attention", "failed": "job failed",
            "accepted": "accepted with follow-ups"}
-
-
-def job_summary(job):
-    """The delivery result groups clean syncs with approvals. Only actual reviews get a round."""
-    verdict = "failed" if job.get("status") == "failed" else job.get("verdict")
-    if verdict not in REVIEWS:
-        return {"outcome": verdict if verdict in RESULTS else "unknown", "round": None, "findings": None}
-    reports, _ = review_reports(job)
-    report = reports[-1] if reports else {}
-    rnd = report.get("round", "merge" if job.get("sync") else job.get("round"))
-    findings = report.get("findings")
-    return {"outcome": verdict, "round": rnd if type(rnd) is int or rnd == "merge" else None,
-            "findings": len(findings) if isinstance(findings, list) else None}
 
 
 def result_head(job):
@@ -60,7 +44,7 @@ def initial_event(sub):
         return queued
     if queued and queued.get("job") != latest["id"] and queued["at"] >= core.job_failures().finished_at(latest):
         return queued
-    return {"kind": "job", "job": latest["id"], **job_summary(latest)}
+    return {"kind": "job", "job": latest["id"], **loop_content.summary(latest)}
 
 
 def words(event, *, board=False):
@@ -88,20 +72,6 @@ def summary(item):
     number = item.get("pr")
     label = f"PR #{number}" if type(number) is int else f"Subscription {item['sub']}"
     return f"{label} {words(item)}"
-
-
-def feed(state, sub, event):
-    """Keep one bounded Feed entry per delivery. A confirmed close replaces its terminal delivery."""
-    sid, trace_id = sub["id"], event.get("trace_id")
-    now = time.time()
-    origin = sub.get("origin") or {}
-    item = {k: event[k] for k in ("kind", "reason", "outcome", "round", "findings") if k in event}
-    item.update(at=now, noted=now, src="subscription", sub=sid, pr=(sub.get("pr") or {}).get("number"),
-                chat=origin.get("chat_id"), conv=origin.get("conv_id"))
-    terminal = item.get("reason") if item["kind"] == "end" else item["kind"]
-    if terminal in ("merged", "closed"):
-        item["key"] = f"{sid}:{terminal}"
-    chat_elsewhere.add(state, item, trace_id)
 
 
 def board(sub, trace_id, event=None, *, close=False):
@@ -141,8 +111,3 @@ def board(sub, trace_id, event=None, *, close=False):
                              sub=sid, item=item_id)
         return
     tracing.write_action("pr_sub", action, "ok", None, trace_id, sub=sid, item=item_id)
-
-
-def activate(state, sub, trace_id):
-    feed(state, sub, {"kind": "subscribed", "trace_id": trace_id})
-    board(sub, trace_id)

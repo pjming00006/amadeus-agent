@@ -10,50 +10,54 @@ a source word, an id, an outcome, a PR number and where it happened. Group title
 
 What counts (RELEVANT, first match wins): task created / confirmed / moved / cancelled, follow-up set /
 cancelled, deploy result / rollback, email sent / discarded, Drive share done, calendar change approved, repo
-created, ra-app request approved; plus dev jobs queued / done / failed and Subscription updates.
+created, ra-app request approved; plus dev jobs queued / done / failed and a Subscription's start, delivered
+events and ending (ra_common/loop_events.py feed_item()). A job that leaves the queue (root let it run, or the
+owner stopped it) loses its queued entry, and nothing else shows until it's done or failed (drop()).
 Requests made in THIS conversation are left out (its decision lines, chat_decisions, already say it), and so is anything chat_decisions put in this
 conversation as a line (e.g. a deploy result in the owner's current conversation). Pure reads never count.
 
-Where the items come from, without slowing a turn:
-- activity events: chat_decisions already reads both halves of the log (host files every 15 s, the Lambda's
-  bucket every 5 min plus the pushes and a turn's catch_up) and hands every new event to note() (its apply()).
-  note() keeps a small digest in the decision state file (chat_decisions.DONE, key "elsewhere": [{"at" (event
-  time), "noted" (when the bridge saw it), "key", "src", "rid", "word", "chat", "conv", "shown": [conv ids
-  that got it as a decision line]}]), at most KEEP_ITEMS, none older than LOOKBACK. A turn only reads that
-  file (atomic writes, so no lock and no wait on a running S3 read).
-- Subscriptions: the bounded "elsewhere" list in pr_subscriptions.STATE, written under its own lock.
-- dev jobs: the job records (dev_jobs.JOBS_DIR, local files; only those changed since the window opened are
-  parsed). Origin conversation: job["origin"]["conv_id"], chat: job["chat_id"].
+Where the items come from, without slowing a turn: the activity log only. chat_decisions already reads both halves
+of the log (host files every 15 s, the Lambda's bucket every 5 min plus the pushes and a turn's catch_up) and hands
+every new event to note() (its apply()). note() keeps a small digest in the decision state file (chat_decisions.DONE,
+key "elsewhere": [{"at" (event time), "noted" (when the bridge saw it), "key", "src", "rid", "word", "chat", "conv",
+"shown": [conv ids that got it as a decision line]}, plus "sub", "kind", "pr", ... for a Subscription]), at most
+KEEP_ITEMS, none older than LOOKBACK. A turn only reads that file (atomic writes, so no lock and no wait on a
+running S3 read). Dev jobs and Subscriptions reach the log through root (`ra-turn note job|sub`, `end sub`,
+`check job`, `control job`).
 Origin of an activity event: the agent's own request carries it (ra_common.activity.origin(),
 the Lambda's tasks.request_origin: "conv", "chat"); the owner's tap carries only the request id, so it takes
-its request's origin (chat_decisions' "reqs"). The owner's own commands (/at, /every, /deploy) and deploy
-results have none and are shown in conversations where chat_decisions didn't put their line.
+its request's origin (chat_decisions' "reqs"); a job or Subscription event carries the one root took from its signed
+copy (loop_events.origin()). The owner's own commands (/at, /every, /deploy) and deploy results have none and are
+shown in conversations where chat_decisions didn't put their line.
 
 Watermark: per conversation in the chat state ("elsewhere": {conv_id: epoch of its last turn's start}); an
 item counts when the bridge noted it after that (a late bucket read still shows up once). A conversation
 without one (fresh, or older than this feature) looks back FIRST_LOOKBACK; none looks back more than LOOKBACK.
 
-Never fails a turn: any problem is logged and traced (action "elsewhere.digest", outcome "error", the
-exception's class name) and the turn goes on without the line. Enabled turns trace sizes and counts.
+Never fails a turn: any problem is logged and traced (action "elsewhere.digest", outcome "error", the exception's
+class name) and the turn goes on without the line. Enabled turns trace sizes and counts.
 Disabled turns trace setting_off.
 """
 
-import calendar
 import json
 import pathlib
 import secrets
+import sys
 import time
 
 import host_config  # same directory
 from chat import board_share, chat_titles
 from tracing import tracing
 
+_ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent.parent / "rootlib")
+if _ROOTLIB not in sys.path:
+    sys.path.append(_ROOTLIB)
+from ra_common import loop_events  # noqa: E402
+
 MAX_ITEMS = 5
 FIRST_LOOKBACK = 2 * 3600
 LOOKBACK = 24 * 3600
 KEEP_ITEMS = 300
-JOBS_DIR = pathlib.Path.home() / ".local/state/remote-agent/jobs"  # = dev_jobs.JOBS_DIR (that import is heavy)
-JOB_WORDS = {"queued": "queued", "done": "done", "failed": "failed"}
 # (source, action or None for any, outcome, word): which activity events count, first match wins.
 RELEVANT = (
     ("task", "create", "proposed", "created"),
@@ -89,13 +93,12 @@ def word_of(ev):
     return None
 
 
-# --- Noting events (the caller holds its decision or Subscription state lock) ---------------------------
+# --- Noting events (the caller holds the decision state lock) ------------------------------------------
 
 def add(state, item, trace_id):
     """Keep and trace one Feed item. A shared key replaces the previous state of the same request."""
     item["id"] = secrets.token_hex(4)
     sub = item.get("sub")
-    tool = "pr_sub" if sub else "bridge"
     trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
     try:
         items = state.get("elsewhere") or []
@@ -103,26 +106,52 @@ def add(state, item, trace_id):
             items = [i for i in items if isinstance(i, dict) and i.get("key") != key]
         state["elsewhere"] = prune([*items, item], item["noted"])
     except Exception as exc:  # noqa: BLE001 (a digest problem never costs a delivery)
-        tracing.write_action(tool, "elsewhere.add", "error", type(exc).__name__, trace_id, sub=sub, item=item["id"])
+        tracing.write_action("bridge", "elsewhere.add", "error", type(exc).__name__, trace_id, sub=sub, item=item["id"])
         return False
-    tracing.write_action(tool, "elsewhere.add", "ok", None, trace_id, sub=sub, item=item["id"])
+    tracing.write_action("bridge", "elsewhere.add", "ok", None, trace_id, sub=sub, item=item["id"])
+    return True
+
+
+def drop(state, key, trace_id):
+    """Take a request's entry out of the Feed (a queued job that started or was stopped). -> dropped?"""
+    trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
+    try:
+        items = state.get("elsewhere") or []
+        kept = [i for i in items if not (isinstance(i, dict) and i.get("key") == key)]
+        if len(kept) == len(items):
+            return False
+        state["elsewhere"] = kept
+    except Exception as exc:  # noqa: BLE001 (a digest problem never costs a delivery)
+        tracing.write_action("bridge", "elsewhere.drop", "error", type(exc).__name__, trace_id)
+        return False
+    tracing.write_action("bridge", "elsewhere.drop", "ok", None, trace_id, items=len(items) - len(kept))
     return True
 
 
 def note(st, ev, origin, shown, at, now):
     """Keep one activity event for other conversations' digests when it counts. st: the decision state;
     origin: {"conv", "chat"} or None; shown: conv ids that got it as a decision line; at: its epoch.
-    A request's newer state replaces its older item. -> kept? Never raises."""
+    A job or Subscription event (loop_events) carries its own origin; a job's start or the owner's stop of it only
+    takes its queued entry out. A request's newer state replaces its older
+    item. -> kept? Never raises."""
     try:
-        word = word_of(ev)
-        if not word:
+        loop = loop_events.feed_item(ev)
+        if loop and loop.get("drop"):
+            drop(st, loop["key"], (ev.get("details") or {}).get("trace_id"))
+            loop = None
+        word = None if loop else word_of(ev)
+        if not (loop or word):
             return False
-        rid = str(ev.get("request_id") or "")
-        key = f"{ev['source']}:{rid or ev['action'] + ':' + ev['ts']}"
+        if loop:
+            origin = loop_events.origin(ev)
+            item = loop
+        else:
+            rid = str(ev.get("request_id") or "")
+            item = {"key": f"{ev['source']}:{rid or ev['action'] + ':' + ev['ts']}", "src": ev["source"], "rid": rid,
+                    "word": word}
         origin = origin or {}
-        item = {"at": at, "noted": now, "key": key, "src": ev["source"], "rid": rid, "word": word,
-                "chat": str(origin.get("chat") or "") or None, "conv": origin.get("conv") or None,
-                "shown": sorted({c for c in shown if c})}
+        item.update(at=at, noted=now, chat=str(origin.get("chat") or "") or None, conv=origin.get("conv") or None,
+                    shown=sorted({c for c in shown if c}))
         return add(st, item, (ev.get("details") or {}).get("trace_id"))
     except Exception as e:  # noqa: BLE001  (a digest problem never costs a decision line)
         log(f"elsewhere: couldn't note an event: {e!r}")
@@ -137,57 +166,13 @@ def prune(items, now):
 # --- Reading (a chat turn's worker) ------------------------------------------------------------------
 
 def stored(path):
-    """A decision or Subscription digest (read without the lock: the file is replaced atomically)."""
+    """The decision state's digest (read without the lock: the file is replaced atomically)."""
     try:
         data = json.loads(pathlib.Path(path).read_text())
     except (OSError, ValueError):
         return []
     items = data.get("elsewhere") if isinstance(data, dict) else None
     return [i for i in items or [] if isinstance(i, dict)]
-
-
-def job_epoch(value):
-    try:
-        return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
-    except (TypeError, ValueError):
-        return None
-
-
-def job_item_id(job):
-    return f"job:{job['id']}:{job['status']}"
-
-
-def trace_job_item(job):
-    """The job file is the Feed entry. Trace its publication once, at the writer."""
-    if job["status"] in JOB_WORDS:
-        trace_id = tracing.valid_trace_id(job.get("trace_id")) or tracing.new_trace_id()
-        tracing.write_action("dev_job", "elsewhere.add", "ok", None, trace_id, item=job_item_id(job))
-
-
-def job_items(since, jobs_dir=None):
-    """Dev jobs queued or finished after since -> items (one per job: its latest state). Only files changed
-    since then are read."""
-    out = []
-    for p in (jobs_dir or JOBS_DIR).glob("*.json"):
-        try:
-            if p.stat().st_mtime < since:
-                continue
-            job = json.loads(p.read_text())
-        except (OSError, ValueError):
-            continue
-        if not isinstance(job, dict) or not job.get("id"):
-            continue
-        status = job.get("status")
-        when = job_epoch(job.get("finished")) if status in ("done", "failed") else job_epoch(job.get("created"))
-        if status not in JOB_WORDS or not when or when <= since:
-            continue
-        origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
-        pr = job.get("pr_number")
-        out.append({"id": job_item_id(job), "at": when, "noted": when, "key": f"job:{job['id']}", "src": "job",
-                    "rid": str(job.get("id") or ""), "word": JOB_WORDS[status],
-                    "pr": pr if isinstance(pr, int) else None,
-                    "chat": str(job.get("chat_id") or "") or None, "conv": origin.get("conv_id"), "shown": []})
-    return out
 
 
 def where(item, chat_key):
@@ -253,8 +238,7 @@ def enabled(kind):
         return user_settings.REGISTRY[key].default == "on"
 
 
-def for_turn(state, key, turn, text, tz, save, trace_id=None, now=None, decisions_file=None, jobs_dir=None,
-             platform=None):
+def for_turn(state, key, turn, text, tz, save, trace_id=None, now=None, decisions_file=None, platform=None):
     """Add the Feed and advance the conversation's watermark when its adapter and setting allow it."""
     now = now or time.time()
     trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
@@ -275,9 +259,7 @@ def for_turn(state, key, turn, text, tz, save, trace_id=None, now=None, decision
         if decisions_file is None:
             from chat import chat_decisions
             decisions_file = chat_decisions.DONE
-        from devjobs import pr_subscriptions
-        items = stored(decisions_file) + job_items(since, jobs_dir) + stored(pr_subscriptions.STATE)
-        line, shown, more, subscriptions = digest(items, key, conv_id, since, tz, now)
+        line, shown, more, subscriptions = digest(stored(decisions_file), key, conv_id, since, tz, now)
         with turn.lock:
             if not turn.aborted:
                 mark(state.setdefault(str(key), {}), conv_id, now)

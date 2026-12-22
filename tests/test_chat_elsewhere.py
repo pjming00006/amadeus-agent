@@ -127,23 +127,6 @@ class DigestTest(unittest.TestCase):
                 expected = "[Feed since 01:00: 01:59 task t1234 cancelled]" if outcome == "cancelled" else ""
                 self.assertEqual(line, expected)
 
-    def test_dev_jobs_from_their_records(self):
-        jobs = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, jobs)
-
-        def z(t):
-            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
-        for job in ({"id": "m1lke7", "status": "done", "created": z(T0 - 900), "finished": z(T0 - 60),
-                     "pr_number": 125, "chat_id": GROUP, "origin": {"conv_id": "0a0b0c0d"}},
-                    {"id": "abc123", "status": "queued", "created": z(T0 - 30), "origin": {"conv_id": "aaaa0001"}},
-                    {"id": "old111", "status": "failed", "created": z(T0 - 9000), "finished": z(T0 - 8000)},
-                    {"id": "run111", "status": "running", "created": z(T0 - 100)}):
-            (jobs / f"{job['id']}.json").write_text(json.dumps(job))
-        items = ce.job_items(T0 - 3600, jobs)
-        self.assertEqual(sorted(i["rid"] for i in items), ["abc123", "m1lke7"])
-        line, _, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
-        self.assertEqual(line, '[Feed since 01:00: 01:59 job m1lke7 done (PR #125) in a group]')
-
 
 class WatermarkTest(unittest.TestCase):
     def setUp(self):
@@ -157,7 +140,7 @@ class WatermarkTest(unittest.TestCase):
     def run_turn(self, items, now, conv="aaaa0001"):
         self.file.write_text(json.dumps({"elsewhere": items}))
         return ce.for_turn(self.state, OWNER, turn(conv), "hello", "UTC", self.saved.append, now=now,
-                           decisions_file=self.file, jobs_dir=self.dir / "jobs")
+                           decisions_file=self.file)
 
     def test_fresh_conversation_looks_back_two_hours_then_only_newer(self):
         items = [item(T0 - 3 * 3600, "t0old"), item(T0 - 3600, "t1new")]
@@ -207,7 +190,7 @@ class WatermarkTest(unittest.TestCase):
                 snapshot = (user_settings.Store(None, "", {}), {"values": {disabled: "off"}})
                 with mock.patch.object(ce.host_config, "owner_settings_snapshot", return_value=snapshot):
                     text = ce.for_turn({}, key, turn("another"), "hi", "UTC", self.saved.append, trace_id,
-                                       now=T0, decisions_file=self.file, jobs_dir=self.dir / "jobs")
+                                       now=T0, decisions_file=self.file)
                 self.assertEqual("[Feed since " in text, not off)
                 event, = [e for e in support.agent_actions("elsewhere.digest") if e["trace_id"] == trace_id]
                 self.assertEqual(event["meta"]["chat_kind"], kind)

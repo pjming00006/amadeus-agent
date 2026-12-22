@@ -339,19 +339,21 @@ groups. Both default to `on`. Platforms without an adapter get no Feed.
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /
   cancelled, deploy result and rollback, email sent / discarded, Drive share done, calendar change approved,
   repo created, ra-app request approved, dev jobs queued / done / failed, and [Subscription](pr-subscriptions.md)
-  starts, delivered events and endings. Each Subscription appears only outside its own conversation.
+  starts, delivered events and endings. Each Subscription appears only outside its own conversation. A queued
+  job's entry goes once it starts or the owner stops it, and nothing shows for either.
 - **Not repeated here:** a request made in this conversation (its decision lines say it) and anything
   `chat_decisions` put in this conversation as a line (e.g. a deploy result in the owner's current one).
 - Each item shows a source, ID, outcome, PR number when available and where it happened. Cached group titles
   are quoted, capped at 64 characters and marked as untrusted.
-- **Where it comes from, fast:** no S3 read of its own. `chat_decisions` already reads both halves of the
-  activity log (and gets the pushes, plus a turn's catch-up) and hands every new event to `chat_elsewhere.note()`,
-  which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn reads that file (written
-  atomically, so no lock and no wait on a running S3 read), the Subscription digest and dev job records changed since the window
-  opened (`~/.local/state/remote-agent/jobs/`). An event's origin: the agent's request carries its
-  conversation and chat (`RA_CONV_ID` / `RA_CHAT_ID` via `ra_common.activity.origin()` and the Lambda's
-  `tasks.request_origin`); the owner's tap only carries the request id and takes its request's origin. The
-  owner's own commands (`/at`, `/every`, `/deploy`) have none: they show in every conversation.
+- **Where it comes from, fast:** the activity log only, no S3 read of its own. `chat_decisions` already reads
+  both halves of the log (this host's files every 15 s, and gets the pushes, plus a turn's catch-up) and hands every
+  new event to `chat_elsewhere.note()`, which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn
+  reads that file only (written atomically, so no lock and no wait on a running S3 read). Dev jobs and
+  Subscriptions reach the log through root ([Loop events](activity-log.md#loop-events)). An event's origin: the
+  agent's request carries its conversation and chat (`RA_CONV_ID` / `RA_CHAT_ID` via
+  `ra_common.activity.origin()` and the Lambda's `tasks.request_origin`); a job or Subscription line carries the
+  one root took from its signed copy; the owner's tap only carries the request id and takes its request's
+  origin. The owner's own commands (`/at`, `/every`, `/deploy`) have none: they show in every conversation.
 - **Watermark** per conversation in the chat state (`"elsewhere": {conv_id: epoch}`), moved at each enabled chat turn;
   an item counts when the bridge noted it after that (an event read late still shows once). A fresh
   conversation looks back 2 h, none more than 24 h. At most 5 items, newest first, `+N more` for the rest, times

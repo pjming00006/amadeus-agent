@@ -103,6 +103,8 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
+host/rootlib/ra_common/loop_events.py  dev job and Subscription lines in the activity log: the details root writes
+                                (ra-turn note job|sub, end sub, check job) and the Feed's reading of them
 host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review), set at creation.
                                 Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
@@ -211,7 +213,7 @@ host/lib/chat/group_cards.py     owner-authorized group conversation pins: lifec
 host/lib/chat/todos.py           the owner's fired to-dos (agent-tasks create --todo): one occurrence per (task, due) in
                             todos.json until cleared, card text, Clear button; written only by group_cards' worker
 host/lib/chat/chat_elsewhere.py  "[Feed since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
-                            turn, from activity reads, job records and Subscription updates
+                            turn, from activity reads only (dev jobs and Subscriptions included: ra_common/loop_events)
 host/lib/board/__init__.py  Open loops (docs/architecture/open-loops.md): one global list of what is in
                             progress, waiting, not to be touched or unfinished, shared by every owner conversation
 host/lib/board/store.py     its items (id, text <= 200, author, space label, created/updated), expiry from the last
@@ -286,8 +288,10 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
 host/lib/devjobs/pr_subscriptions.py  Subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
                             from the owner's chat turn, events from each pr_sync scan
                             and from a job's end (job_queue.finish_job), the PR pinned with root,
-                            activity lines through root (ra-turn note sub)
-host/lib/devjobs/pr_sub_context.py    short Subscription updates for the Feed and host-managed Open loops items
+                            activity lines through root (ra-turn note sub), which the Feed reads
+host/lib/devjobs/pr_sub_context.py    Subscription wording for the Feed and host-managed Open loops items
+host/lib/devjobs/loop_content.py      the content under the activity log's job and Subscription events: full review
+                            findings by job, round and head from the job's review_reports; a result's summary
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
 host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription turns
@@ -415,7 +419,8 @@ host/lib/devjobs/dev_job_steps.py   publishes job changes and coordinates review
 host/lib/devjobs/dev_job_sync.py    checks the base branch and reconciles changes from it
 host/lib/devjobs/dev_job_worker.py  claims and runs queued jobs
 host/lib/devjobs/github_auth.py     selects the GitHub identity and provides the PR client
-host/lib/devjobs/job_queue.py       queues signed jobs and serializes claims and cancellation
+host/lib/devjobs/job_queue.py       queues signed jobs and serializes claims and cancellation; queued / done / failed
+                            go to the activity log through root (ra-turn note job)
 host/lib/devjobs/pr_sync.py         manages sync cards for open PRs with merge conflicts
 host/lib/devjobs/pr_validate.py     runs and reports pre-merge checks for open PRs
 host/lib/devjobs/ci_results.py      records GitHub validate attempts (main pushes and manual runs) and host pre-merge checks
@@ -496,7 +501,9 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             rebuilds from it). For Subscriptions, sign/verify/pin/note/end sub keep the binding,
                             observed heads, review eligibility and final PR event with root.
                             `control job` checks chat authority, `take job` checks stops and round changes,
-                            `review job` records and verifies published review digests
+                            `review job` records and verifies published review digests; `note job` writes a dev
+                            job's queued / done / failed activity line, `check job` its start line
+                            (ra_common/loop_events.py)
                             The bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start

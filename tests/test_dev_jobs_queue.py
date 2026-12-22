@@ -15,7 +15,6 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from chat import chat_elsewhere  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 
 NOW = datetime(2026, 12, 2, 3, 50, tzinfo=timezone.utc)
@@ -179,25 +178,82 @@ class QueueTraceTest(unittest.TestCase):
         saved = dev_jobs.load_job(new["id"])
         self.assertEqual(saved["origin_trace_id"], "t_0123456789abcdef")
         self.assertRegex(saved["trace_id"], r"^t_[0-9a-f]{16}$")
-        self.assertEqual(support.ROOT_CALLS, [("sign_job", "t_0123456789abcdef")])
+        self.assertEqual(support.ROOT_CALLS, [("sign_job", "t_0123456789abcdef"), ("note_job", saved["trace_id"])])
         self.assertTrue(dev_jobs.root_checked(saved, None, "42"), "both ids are signed with the rest")
         self.assertEqual(support.ROOT_CALLS[-1], ("check_job", saved["trace_id"]))
 
-    def test_feed_traces_each_published_job_state_once(self):
+    def test_each_published_job_state_goes_to_the_activity_log_once(self):
         for status in ("done", "failed"):
             new = dev_jobs.new_job("r", "Private job task", "", "claude", "main")
+            support.JOB_NOTES.clear()
             dev_jobs.queue_job(new)
-            expected = []
-            for state in ("queued", status):
-                if state != "queued":
-                    dev_jobs.finish_job(new, status, "ok" if status == "done" else "error")
-                expected.append({"item": f"job:{new['id']}:{state}"})
-                for _ in range(2):
-                    entry, = [i for i in chat_elsewhere.job_items(0, dev_jobs.JOBS_DIR) if i["rid"] == new["id"]]
-                    self.assertEqual(entry["id"], expected[-1]["item"])
-                events = [e for e in support.agent_actions("elsewhere.add") if e["trace_id"] == new["trace_id"]]
-                self.assertEqual([e["meta"] for e in events], expected)
-                self.assertTrue(all(e["outcome"] == "ok" for e in events))
+            new.update(pr_number=12, verdict="changes", round=2,
+                       review_reports=[{"round": 2, "head": "a" * 40, "verdict": "changes", "findings": ["x", "y"]}])
+            dev_jobs.finish_job(new, status, "ok" if status == "done" else "error")
+            expected = [{"job": new["id"], "event": "queued", "trace_id": new["trace_id"]},
+                        {"job": new["id"], "event": status, "trace_id": new["trace_id"], "pr": 12,
+                         **({"round": 2, "findings": 2, "verdict": "changes"} if status == "done"
+                            else {"verdict": "failed"})}]
+            self.assertEqual(support.JOB_NOTES, expected)
+            events = [e for e in support.agent_actions("dev_job.activity") if e["trace_id"] == new["trace_id"]]
+            self.assertEqual([(e["outcome"], e["meta"]) for e in events],
+                             [("ok", {"job_id": new["id"], "event": "queued"}),
+                              ("ok", {"job_id": new["id"], "event": status})])
+            self.assertNotIn("Private job task", json.dumps(events + support.JOB_NOTES))
+
+    def test_the_queued_note_goes_to_root_before_the_worker_can_claim(self):
+        """Root notes a queueing only before the job ran, and the worker claims (and has root check) under the
+        claim lock: the note goes while queue_job still holds it."""
+        import fcntl
+        held = []
+
+        def note_job(job_id, event, run=None, trace_id=None, **meta):
+            with (dev_jobs.JOBS_DIR / ".claim.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held.append(True)
+            return {"ok": True}, None, False
+
+        new = dev_jobs.new_job("r", "Fix it", "", "claude", "main")
+        with mock.patch.object(support.turn_record, "note_job", note_job):
+            dev_jobs.queue_job(new)
+        self.assertEqual(held, [True])
+
+    def test_a_lock_or_save_failure_is_traced_on_the_job(self):
+        from devjobs import job_queue
+        for jid, patch in (("lock01", mock.patch.object(job_queue, "job_claim_lock", side_effect=OSError("lock"))),
+                           ("save01", mock.patch.object(dev_jobs, "save_job", side_effect=OSError("save")))):
+            new = dict(dev_jobs.new_job("r", "Fix it", "", "claude", "main"), id=jid)
+            support.JOB_NOTES.clear()
+            with self.subTest(jid=jid), patch, self.assertRaises(OSError):
+                dev_jobs.queue_job(new)
+            (ev,) = [e for e in support.agent_actions("dev_job.queue") if e["meta"].get("job_id") == jid]
+            self.assertEqual((ev["outcome"], ev["reason"]), ("error", "queue_write_failed"))
+            self.assertEqual(support.JOB_NOTES, [], "nothing noted for a job that isn't in the queue")
+
+    def test_cancelled_jobs_are_not_noted(self):
+        new = dev_jobs.new_job("r", "Fix it", "", "claude", "main")
+        dev_jobs.queue_job(new)
+        support.JOB_NOTES.clear()
+        dev_jobs.finish_job(new, "cancelled", "ok", "cancelled")
+        self.assertEqual(support.JOB_NOTES, [])
+
+    def test_a_missing_activity_line_never_stops_a_job(self):
+        for jid, answer, reason in (("miss01", (None, "ra-turn didn't run (OSError)", False), ("error", "root_unavailable")),
+                                    ("miss02", (None, "this job never ran", True), ("refused", "root_refused")),
+                                    ("miss03", RuntimeError("boom"), ("error", "root_unavailable"))):
+            new = dict(dev_jobs.new_job("r", "Fix it", "", "claude", "main"), id=jid)
+            kind = "side_effect" if isinstance(answer, Exception) else "return_value"
+            with mock.patch.object(support.turn_record, "note_job", **{kind: answer}):
+                dev_jobs.queue_job(new)
+                dev_jobs.finish_job(new, "done", "ok")
+            self.assertEqual(dev_jobs.load_job(jid)["status"], "done")
+            outcomes = [(e["outcome"], e["reason"]) for e in support.agent_actions("dev_job.activity")
+                        if e["meta"].get("job_id") == jid]
+            self.assertEqual(outcomes, [reason, reason])
 
     def test_outside_a_turn_the_job_trace_goes_to_root(self):
         env = {k: v for k, v in os.environ.items() if k != "RA_TRACE_ID"}
@@ -205,7 +261,7 @@ class QueueTraceTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             dev_jobs.queue_job(new)
         self.assertNotIn("origin_trace_id", new)
-        self.assertEqual(support.ROOT_CALLS, [("sign_job", new["trace_id"])])
+        self.assertEqual(support.ROOT_CALLS, [("sign_job", new["trace_id"]), ("note_job", new["trace_id"])])
 
     def test_signer_launch_failure_is_traced_on_the_job(self):
         new = job("sig001", "queued", "", trace_id="t_adc0000000000008")
@@ -236,11 +292,13 @@ class QueueTraceTest(unittest.TestCase):
         with mock.patch.object(dev_jobs.dev_chat, "send"):
             self.assertFalse(dev_jobs.root_checked(bad, object(), "42"))
         self.assertEqual(dev_jobs.load_job(bad["id"])["status"], "failed")
-        self.assertEqual(support.agent_actions("elsewhere.add")[-1]["meta"], {"item": f"job:{bad['id']}:failed"})
+        self.assertEqual(support.JOB_NOTES[-1], {"job": bad["id"], "event": "failed", "trace_id": "t_00000000dddddddd",
+                                                 "verdict": "failed"})
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
                          ("t_00000000dddddddd", "refused", "root_refused", {"job_id": bad["id"]}))
-        self.assertEqual(support.ROOT_CALLS[-1], ("check_job", "t_00000000dddddddd"))
+        self.assertEqual(support.ROOT_CALLS[-2:], [("check_job", "t_00000000dddddddd"),
+                                                    ("note_job", "t_00000000dddddddd")])
         with mock.patch("tracing.turn_record.check_job",
                                lambda job, run=None, trace_id=None: (None, "ra-turn didn't run (OSError)", False)), \
                 mock.patch.object(dev_jobs, "save_job"):

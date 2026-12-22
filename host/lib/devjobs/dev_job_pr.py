@@ -145,20 +145,9 @@ def format_findings(result, *, blocking_only=False):
     return "\n".join(out + finding_texts(findings))
 
 
-def review_reports(job):
-    """The last review and any merge review, or the last digest on older jobs."""
-    reviews = job.get("review_reports")
-    legacy = reviews is None
-    if legacy:
-        decision = job.get("decision") or {}
-        history = job.get("review_history") or decision.get("history")
-        reviews = history[-1:] if history else [decision]
-    return reviews, legacy
-
-
-def format_review_reports(job):
-    """Review text and trace counts for the PR Subscription Feed. Older jobs have only a digest."""
-    reviews, legacy = review_reports(job)
+def format_reviews(reviews, job, legacy=False):
+    """Review text and trace counts for the PR Subscription Feed, from reports the content reader returned
+    (loop_content.reviews or report). Older jobs have only a digest."""
     parts = []
     count = chars = 0
     for review in reviews:
@@ -181,6 +170,13 @@ def format_review_reports(job):
     if job.get("followups"):
         parts.append(f"Accepted findings / followups: {job['followups']}")
     return "\n".join(parts), {"findings": count, "finding_chars": chars}
+
+
+def format_review_reports(job):
+    """A job result's review text: its latest full round and later merge reviews (loop_content.reviews)."""
+    from devjobs import loop_content
+    reviews, legacy = loop_content.reviews(job)
+    return format_reviews(reviews, job, legacy)
 
 
 def add_followups(body, findings, *, keep_existing=False):

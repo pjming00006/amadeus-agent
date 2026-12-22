@@ -36,12 +36,20 @@ only what that turn may ask for (ra_common/signed.py).
                                  and any kept job. An optional observation records the live head, draft and state
                                  and any eligible transition under the event trace ID.
   sudo ra-turn note sub          the chat bridge: one activity line for a subscription's event ({"id", "event",
-                                 "step", "reason", "job", "pr", "trace_id"}: fixed codes and ids only)
+                                 "step", "reason", "job", "pr", "round", "verdict", "findings", "trace_id"}: fixed
+                                 codes, ids and counts; origin and clone from root's copy). Event "subscribed"
+                                 (step "notice"): its card went out, so its ending shows in the Feed
+  sudo ra-turn note job          one activity line for a dev job ({"id", "event", "trace_id", "pr", "round", "verdict",
+                                 "findings"}: fixed codes, ids and counts; origin and clone from root's copy): "queued"
+                                 from whoever queued it (id, event, trace_id only), once, before it ran and only for a
+                                 job root signed; "done" (a job that ran) / "failed" from the dev-job worker only
+                                 (ra_common/loop_events.py)
   sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
                                  stdin): root's copy of the job when the fields a Retry takes are still what root
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
-                                 stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
+                                 stdin): its stamp is valid and its id never ran; exit 0, else refused (3). Writes
+                                 the job's `job start` activity line (loop_events: it left the queue)
   sudo ra-turn inspect job       same check for a queued dependency wait, without consuming the job's run-once ID
   sudo ra-turn continue job      sign a continuation of an already checked job (dev-job worker main process only)
   sudo ra-turn migrate job       verify a legacy checkpoint digest or remove the retired digests after migration
@@ -134,7 +142,8 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, agent_profiles, approval, files, grants, routes, signed, trace, turn  # noqa: E402
+from ra_common import activity, activity_event, agent_profiles, approval, files, grants, loop_events  # noqa: E402
+from ra_common import routes, signed, trace, turn  # noqa: E402
 
 USAGE = __doc__.split("\n\n")[1]
 SECRETS_DIR = "/srv/agent/secrets"
@@ -146,7 +155,7 @@ KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
 END_REASONS = ("revoked", "cancelled", "merged", "closed", "session_gone", "no_pr", "card_failed", "unverified")
-SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended", "dev_completed", "review_completed")
+SUB_EVENTS = loop_events.SUB_EVENTS
 # note sub: step -> activity outcome. matched: a turn will look at it; the rest: what became of it.
 SUB_STEPS = {"matched": "started", "suppressed": "noop", "delivered": "sent", "silent": "noop", "failed": "failed",
              "skipped": "noop", "notice": "done"}
@@ -341,22 +350,36 @@ def cmd_end_sub(stdin, now):
             return 0
         kept["ended"] = {"at": int(now), "reason": reason}
         write_sub(kept)
+    details = loop_events.sub_details(kept, {"reason": reason, "pr": signed.bound_pr(kept),
+                                             "trace_id": trace.current_trace_id()}, {"active": kept.get("active")})
     activity.record("github", "unsubscribe", "cancelled" if reason in ("revoked", "cancelled") else "done", sid,
-                    "owner" if reason in ("revoked", "cancelled") else "system", sub_subject(kept),
-                    {"reason": reason, "trace_id": trace.current_trace_id()}, tool="ra-turn")
+                    "owner" if reason in ("revoked", "cancelled") else "system", sub_subject(kept), details,
+                    tool="ra-turn")
     print(json.dumps({"ok": True, "ended": kept["ended"]}))
     return 0
 
 
+def kept_job_file(jid):
+    """Root's kept copy file of job `jid` ({"iat", "job"} from signed.kept_copy(), and "noted" once its queueing is
+    in the log). -> (kept, None), or (None, "missing" | "unreadable")."""
+    if not (isinstance(jid, str) and signed.JOB_ID(jid)):
+        return None, "missing"
+    p = os.path.join(KEPT_DIR, f"{jid}.json")
+    if not os.path.lexists(p):
+        return None, "missing"
+    try:
+        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
+    except ValueError:
+        return None, "unreadable"
+    if not (isinstance(kept, dict) and isinstance(kept.get("job"), dict)):
+        return None, "unreadable"
+    return kept, None
+
+
 def read_kept_job(jid):
     """Root's kept copy of job `jid` (kept_copy()'s "job"), or None."""
-    p = os.path.join(KEPT_DIR, f"{jid}.json")
-    if not (isinstance(jid, str) and signed.JOB_ID(jid)) or not os.path.lexists(p):
-        return None
-    try:
-        return json.loads(files.read_private(p, KEPT_DIR, text=True)).get("job")
-    except (ValueError, AttributeError):
-        return None
+    kept, _ = kept_job_file(jid)
+    return kept["job"] if kept else None
 
 
 def cmd_pin_sub(stdin):
@@ -389,27 +412,78 @@ def cmd_note_sub(stdin):
         raise Refused("only the chat bridge notes a subscription's event")
     req = read_stdin(stdin)
     sid = req.get("id") if isinstance(req.get("id"), str) and signed.SUB_ID(req["id"]) else None
-    event, step = req.get("event"), req.get("step")
+    event, step = (v if isinstance(v, str) else None for v in (req.get("event"), req.get("step")))
     reason, job, pr, trace_id = req.get("reason"), req.get("job"), req.get("pr"), req.get("trace_id")
+    meta, bad = loop_events.checked_meta({k: req.get(k) for k in ("round", "verdict", "findings")})
     if not (sid and event in SUB_EVENTS and step in SUB_STEPS and (reason is None or SUB_REASON(str(reason)))
-            and (job is None or signed.JOB_ID(str(job))) and (pr is None or (type(pr) is int and 0 < pr < 10**9))
+            and (job is None or signed.JOB_ID(str(job))) and (pr is None or loop_events.pr_number(pr))
+            and (event != "subscribed" or step == "notice") and not bad
             and (trace_id is None or (isinstance(trace_id, str) and re.fullmatch(r"t_[0-9a-f]{8,32}", trace_id)))):
         raise Refused("not a subscription event note")
     with approval.Lock(SUB_LOCK):
         kept = read_sub(sid)
         if not kept:
             raise Refused("root has no copy of this subscription")
+        changed = False
         if step != "matched" and trace_id and (kept.get("eligible") or {}).get("trace_id") == trace_id:
             # A silent, skipped or failed event doesn't leave a reusable review request behind.
             kept.pop("eligible")
+            changed = True
+        if (event == "subscribed" or step == "delivered") and not kept.get("active"):
+            kept["active"] = True  # its card went out (a delivery says so too): its ending shows in the Feed
+            changed = True
+        if changed:
             write_sub(kept)
     trace.trace(sub=sid, event=event, step=step)
-    details = {k: v for k, v in {"sub": sid, "event": event, "step": step, "reason": reason, "job": job, "pr": pr,
-                                 "trace_id": trace_id}.items() if v is not None}
-    activity.record("github", "pr_event", SUB_STEPS[step], sid, "system",
-                    f"{event} on {f'#{pr}' if pr else 'a subscribed PR'} in {kept.get('repo')}", details, tool="ra-turn")
+    details = loop_events.sub_details(kept, {"event": event, "step": step, "reason": reason, "job": job, "pr": pr,
+                                             "trace_id": trace_id}, meta)
+    if not activity.record("github", "pr_event", SUB_STEPS[step], sid, "system",
+                           f"{event} on {f'#{pr}' if pr else 'a subscribed PR'} in {kept.get('repo')}", details,
+                           tool="ra-turn"):
+        raise Failed("the activity log couldn't be written")  # the active mark stays: the line is best effort
     print(json.dumps({"ok": True}))
     return 0
+
+
+def cmd_note_job(stdin):
+    """One activity line for a dev job's lifecycle (loop_events). queued: anyone may ask, once per job, before it ran,
+    and only for a job root signed (the line comes from root's own copy); done / failed: the dev-job worker only."""
+    trace.trace("turn.note_job")
+    req = read_stdin(stdin)
+    jid, trace_id = job_id_of(req), req.get("trace_id")
+    event = req.get("event") if isinstance(req.get("event"), str) else None  # a list or object is no event
+    meta, bad = loop_events.checked_meta(req)
+    trace.trace(job=jid, event=event if event in loop_events.JOB_EVENTS else "other")
+    if (jid == "other" or event not in loop_events.JOB_EVENTS or bad
+            or (trace_id is not None and not activity_event.valid_trace_id(trace_id))
+            or (event == "queued" and meta)):
+        raise Refused("not a job event note")
+    if event != "queued":
+        require_job_worker()
+    files.ensure_dir(SECRETS_DIR)
+    with approval.Lock(CHECKED_LOCK):
+        kept, _ = kept_job_file(jid)
+        if event == "queued":
+            if not kept:
+                raise Refused("root has no signed copy of this job")
+            if kept.get("noted") or jid in checked_jobs():
+                raise Refused("this job's queueing is already in the log")
+            files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"),
+                                json.dumps(dict(kept, noted=True), ensure_ascii=False, sort_keys=True))
+        elif event == "done" and jid not in checked_jobs():
+            raise Refused("this job never ran")
+    body = (kept or {}).get("job") or {}
+    action, outcome = loop_events.JOB_EVENTS[event]
+    details = loop_events.job_details(body, meta, trace_id)
+    if not activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn"):
+        raise Failed("the activity log couldn't be written")  # the queued mark stays: the line is best effort
+    print(json.dumps({"ok": True}))
+    return 0
+
+
+def job_subject(details):
+    repo, pr = details.get("repo"), details.get("pr") or details.get("continues")
+    return f"{repo}{f' #{pr}' if pr else ''}" if repo else ""
 
 
 def cmd_verify_job(stdin, now):
@@ -420,14 +494,12 @@ def cmd_verify_job(stdin, now):
     job = read_stdin(stdin)
     jid = job_id_of(job)
     trace.trace(job=jid)
-    p = os.path.join(KEPT_DIR, f"{jid}.json")
-    if jid == "other" or not os.path.lexists(p):
+    kept, why = kept_job_file(jid)
+    if why == "missing":
         raise Refused(f"root has no signed copy of this job (queued before root kept copies, or more than "
                       f"{KEPT_MAX_AGE // 86400} days ago)")
-    try:
-        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
-    except ValueError:
-        raise Refused("root has no signed copy of this job (its copy is unreadable)") from None
+    if why:
+        raise Refused("root has no signed copy of this job (its copy is unreadable)")
     print(json.dumps(signed.check_retry(kept, job), ensure_ascii=False))
     return 0
 
@@ -462,6 +534,13 @@ def cmd_check_job(stdin, now, *, inspect_only=False):
             return 0
         keep_job(job, job["signed"]["iat"])  # restore an expired Retry copy from the verified record
         files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
+    # It leaves the queue: the Feed drops its queued entry (loop_events). Best effort, never stops the run.
+    # From the job signed.check_job just verified (its signed fields, as keep_job kept them): no read after the
+    # run-once id is spent.
+    details = loop_events.job_details(signed.kept_copy(job, job["signed"]["iat"])["job"], {},
+                                      trace.current_trace_id())
+    action, outcome = loop_events.JOB_START
+    activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn")
     print(f"ok: job {jid} may run")
     return 0
 
@@ -634,7 +713,8 @@ def run(argv, stdin=None, now=None):
     ok = (cmd == "begin" and len(args) in (2, 3)) or \
         (cmd == "sign" and args in (["task"], ["job"], ["sub"])) or \
         (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review") and args == ["job"]) or \
-        (cmd in ("verify", "end", "pin", "note") and args == ["sub"])
+        (cmd in ("verify", "end", "pin", "note") and args == ["sub"]) or \
+        (cmd == "note" and args == ["job"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -659,7 +739,7 @@ def run(argv, stdin=None, now=None):
     if cmd == "pin":
         return cmd_pin_sub(stdin)
     if cmd == "note":
-        return cmd_note_sub(stdin)
+        return cmd_note_sub(stdin) if args == ["sub"] else cmd_note_job(stdin)
     if cmd == "continue":
         return cmd_continue_job(stdin, now)
     if cmd == "migrate":

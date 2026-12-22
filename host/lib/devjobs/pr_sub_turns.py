@@ -31,7 +31,7 @@ import named_profiles
 from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
-from devjobs import pr_sub_context, pr_subscriptions as core
+from devjobs import loop_content, pr_sub_context, pr_subscriptions as core
 from devjobs.pr_sub_binding import SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
 from devjobs.pr_sub_prompt import JOB_WORDS, PROMPTS, event_words, prompt
 from ra_common import grants
@@ -138,13 +138,17 @@ def send_card(bridge, sub):
         core.end(sid, reason, trace_id)
         return
     message = sent.messages[-1]
+    activated = None
     with core.locked() as st:
         record = st["subs"].get(sid)
         if record and record.get("status") == "new":
             record.update(status="active", card={"chat_id": message.destination.chat_id if message.destination else chat,
                                                  "message_id": message.message_id, "text": text, "open": True})
             record.update(repo=kept["repo"], origin=kept["origin"])
-            pr_sub_context.activate(st, record, trace_id)
+            pr_sub_context.board(record, trace_id)
+            activated = json.loads(json.dumps(record))
+    if activated:  # the start goes in the log (and so in the Feed); root marks it active for the ending
+        core.note(activated, {"kind": "subscribed", "trace_id": trace_id}, "notice")
     core.trace("card", "ok", None, trace_id, sub=sid)
 
 
@@ -284,7 +288,7 @@ def current_pr(sub, kept, ev, job=None):
         else:
             if ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job):
                 return invalid
-            ev.update(pr_sub_context.job_summary(job))  # includes events queued before summaries were stored
+            ev.update(loop_content.summary(job))  # includes events queued before summaries were stored
             if core.terminal_without_pr(kept, job):
                 if sub.get("pr"):
                     return invalid

@@ -246,9 +246,13 @@ runner, PR sync/validate, the pre-push guard):
   `pr_sub.end` (`sub` and a fixed reason). Never the note, PR text or branch names
   ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
   `finding_chars` at start, the count and total length of the supplied finding texts.
-  `elsewhere.add` tracks each Feed entry from activity, a Subscription or a dev job. The job writer records
-  `job:<id>:<status>` as the item ID on the job trace when it saves `queued`, `done` or `failed`.
-  Reading the same job in another chat adds no trace. `board.add`, `board.update` and `board.close`
+  `elsewhere.add` (tool `bridge`) tracks each Feed entry the bridge notes from the activity log, including dev
+  jobs and Subscriptions (`sub` for a Subscription's); `elsewhere.drop` each queued job entry taken out when the
+  job starts or the owner stops it (meta `items`, on the line's trace id). `dev_job.activity` (on the job trace, meta `event`:
+  queued / done / failed) and `pr_sub.note` (refused or error only: `sub`, `event` (a Subscription event code, else `other`), `stage`) record whether root
+  wrote a job's or a Subscription event's activity line; `dev_job.content` (outcome `error`, reason `no_job` /
+  `no_round` or the exception's class, meta `job_id`) a review report the event turn couldn't read.
+  Root's own `turn.note_job` event carries `job` and `event`. `board.add`, `board.update` and `board.close`
   track the system item's lifecycle. These actions record the `item` ID, `sub` ID when applicable,
   outcome and any failure reason. A full board records `refused` with reason `board_full` and no item ID.
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool

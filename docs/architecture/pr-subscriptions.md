@@ -26,10 +26,11 @@ See [adding a repo](../setup/pr-subscriptions.md) for setup.
 
 ## What other conversations see
 
-`pr_sub_context.py` adds an item to the [Feed](telegram.md#feed) on activation, each delivered event and
-the confirmed end. A merge or close and its ending share one entry. The bridge skips the originating
-conversation. It keeps up to 300 recent entries in the Subscription state under `elsewhere`.
-Only fixed words, IDs and counts cross over. The PR title, body, findings, owner's note and replies stay out.
+The [Feed](telegram.md#feed) reads a Subscription's activation, each delivered event and the confirmed end
+from the [activity log](activity-log.md#loop-events) only: root's `github pr_event` lines (event `subscribed` when
+the card goes out) and its `unsubscribe` line, marked `active` once the card had gone out. A merge or close and its
+ending share one entry. The originating conversation is skipped. The Subscription state keeps no Feed list of its
+own. Only fixed words, IDs and counts cross over. The PR title, body, findings, owner's note and replies stay out.
 
 The host also maintains one [Open loops](open-loops.md) item by ID for each active Subscription. It starts
 with the repo and chat, even if the PR hasn't opened yet. On activation or backfill, the host checks the
@@ -83,13 +84,17 @@ includes repos followed by live Subscriptions. No periodic polling fallback is i
   Each `dev_completed` event saves that step's summary, check result and commit. A successful edit to
   the PR description counts even when the commit stays the same. A check fix goes with the step it fixed.
   If another PR holds a lease, the parent job reports the fix once it pushes to its existing PR.
-- Before the worker starts another fix, `review_completed` saves the independent review's round, verdict,
-  reviewed commit and full findings. The final review travels with the job result, including a clean
-  approval and any merge review. Each review keeps its own commit. If a job stops for a lease or
-  cancellation after review, a separate update carries the review because there is no result event.
+- Before the worker starts another fix, `review_completed` records the independent review's round, verdict,
+  reviewed commit and finding count. The full findings stay in the job's `review_reports`, which keeps every
+  round; the event turn reads them through `loop_content.report(job, round, head)`. The final review travels
+  with the job result, including a clean approval and any merge review. Each review keeps its own commit. If a
+  job stops for a lease or cancellation after review, a separate update carries the review because there is no
+  result event.
 - The worker only queues progress. It never waits for an assessment, delivery or reply. The bridge
   checks the saved job and PR binding before resuming the conversation. It uses the queued step even
-  if the next fix has changed the PR description or a later review has replaced the job's report.
+  if the next fix has changed the PR description or a later review has been added to the job's reports.
+  If the job's record is gone, the prompt says the findings aren't available (logged and traced as
+  `dev_job.content`).
   Progress cannot request a review, control the job or count as delivery of the final result.
 - `job_queue` calls `pr_subscriptions.job_ended` for job results. Approval, findings or failure produces
   one event. A failed job's event replaces the investigation. Its reply or fallback notice carries **Retry**.
@@ -106,9 +111,10 @@ the original conversation. The prompt includes the owner's note, repo, PR, event
 and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
 
 Before posting a review, `dev_job_review.py` saves the round, commit, verdict and every graded finding in
-`review_reports`. A review stays marked unpublished until GitHub accepts it. If publication fails, the
-job's failure report includes that review. The PR Subscription Feed gets the latest full round and any
-later merge review, including suggested fixes and advisory findings even on approval. It includes the job's followup count
+`review_reports`, after the earlier rounds. A review stays marked unpublished until GitHub accepts it. If
+publication fails, the job's failure report includes that review. For a job result the PR Subscription Feed
+gets the latest full round and any later merge review (`loop_content.reviews`), including suggested fixes and
+advisory findings even on approval. It includes the job's followup count
 when present. If a job ends with only a compare link, the same review is marked unpublished.
 The agent can advise on each finding without tools. Finding count and length are uncapped.
 Older jobs may have only a shortened digest of blocking findings in `review_history` or `decision.history`.
@@ -154,7 +160,8 @@ or publishing a review of another head. A granted review leaves the PR's file le
 | `~/.local/state/remote-agent/pr-subscriptions.json` and lock, agent-owned | Bridge, jobs worker and owner-turn CLIs | The same processes. Local records hold events and delivery state |
 | `/run/remote-agent/turns/*.json`, root 0644 | `ra-turn begin` | Root tools and `turn_record.current` |
 
-Only the bridge process may use `sudo ra-turn verify sub`, `pin sub` and `note sub`. Root accepts `end sub`
+Only the bridge process may use `sudo ra-turn verify sub`, `pin sub` and `note sub`. `note job` (dev jobs'
+lifecycle lines) is described in [Loop events](activity-log.md#loop-events). Root accepts `end sub`
 from the bridge or a cancellation from the owner's chat turn. In a normal Codex chat the `pr-sub` prefix rule
 lets the CLI run outside the sandbox.
 

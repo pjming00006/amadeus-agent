@@ -43,6 +43,7 @@ _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent.parent / "rootlib"
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
 from ra_common import Failed  # noqa: E402
+from ra_common import signed as ra_signed  # noqa: E402
 from ra_common import turn  # noqa: E402
 
 RA_TURN = "/usr/local/bin/ra-turn"
@@ -219,11 +220,19 @@ def pin_sub(sub_id, pr, branch, run=None, trace_id=None, observation=None):
 
 
 def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
-    """The chat bridge has root write one activity line for a subscription's event (fixed codes and ids only:
-    reason, job, pr). -> (dict, problem, refused)."""
+    """The chat bridge has root write one activity line for a subscription's event (fixed codes, ids and counts
+    only: reason, job, pr, round, verdict, findings). -> (dict, problem, refused)."""
     req = {"id": sub_id, "event": event, "step": step, "trace_id": trace_id,
-           **{k: meta.get(k) for k in ("reason", "job", "pr")}}
+           **{k: meta.get(k) for k in ("reason", "job", "pr", "round", "verdict", "findings")}}
     return _json_answer(*_root(["note", "sub"], req, run, trace_id))
+
+
+def note_job(job_id, event, run=None, trace_id=None, **meta):
+    """Root writes one activity line for a dev job's lifecycle (ra_common/loop_events.py): "queued" (only the id),
+    "done" or "failed" (the dev-job worker only; pr, round, verdict, findings). -> (dict, problem, refused)."""
+    req = {"id": job_id, "event": event, "trace_id": trace_id,
+           **{k: v for k, v in meta.items() if k in ("pr", "round", "verdict", "findings") and v is not None}}
+    return _json_answer(*_root(["note", "job"], req, run, trace_id))
 
 
 def check_job(job, run=None, trace_id=None, *, inspect_only=False):
@@ -269,8 +278,10 @@ def migrate_job(checkpoint, trace_id=None):
 
 def verify_job(job, run=None, trace_id=None):
     """Root's own copy of failed job `job` (what it signed) when the record's Retry fields still match it.
-    -> (dict, problem, refused)."""
-    return _json_answer(*_root(["verify", "job"], job, run, trace_id))
+    Only those fields go to root (signed.RETRY_FIELDS): a finished job's review reports and logs can be larger
+    than root takes. -> (dict, problem, refused)."""
+    fields = {k: job[k] for k in ra_signed.RETRY_FIELDS if k in job} if isinstance(job, dict) else job
+    return _json_answer(*_root(["verify", "job"], fields, run, trace_id))
 
 
 def strays(me=None, proc=None, cgroup_fs=None, uid=None, bridge_pid=None):

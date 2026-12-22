@@ -5,7 +5,8 @@
 The Feed summarizes recent activity in the owner's other chats and conversations. When there are updates,
 [`chat_elsewhere.py`](../host/lib/chat/chat_elsewhere.py) adds a `[Feed since …]` line to the agent's
 next owner chat turn. Private and non-private chats have separate switches, both on by default.
-The line includes short Subscription updates from other conversations. See [what the Feed includes](architecture/telegram.md#feed).
+The line includes dev jobs and short Subscription updates from other conversations. It reads only the
+[activity log](architecture/activity-log.md#loop-events). See [what the Feed includes](architecture/telegram.md#feed).
 
 Not to be confused with the **PR Subscription Feed**, which reports on one PR in one conversation.
 
@@ -27,7 +28,15 @@ keeps the link and queues events. See [setting up a Subscription](architecture/p
 
 The PR Subscription Feed is the stream of PR changes and dev job results a Subscription delivers only to
 its original conversation. [`pr_sub_turns.py`](../host/lib/devjobs/pr_sub_turns.py) resumes that conversation
-for read-only `prsub` turns. See [delivery](architecture/pr-subscriptions.md#delivery).
+for read-only `prsub` turns. Full review findings come from the job's own record through
+[`loop_content.py`](../host/lib/devjobs/loop_content.py). See [delivery](architecture/pr-subscriptions.md#delivery).
+
+## Loop events
+
+The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed
+(and the owner's stop), and a Subscription's start, events and end. They are the one layer under the Feed.
+They hold codes, IDs and counts; the findings they point at stay in the job's record. See
+[Loop events](architecture/activity-log.md#loop-events).
 
 ## Where to look
 

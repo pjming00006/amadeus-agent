@@ -14,7 +14,7 @@ command -v gh >/dev/null || { echo "gh CLI not found (brew install gh && gh auth
 pubkey=$("${exec_argv[@]}" agentctl repo-key "$repo" | grep '^ssh-ed25519')
 key_body=$(cut -d' ' -f1-2 <<<"$pubkey")
 
-if gh api "repos/$repo/keys" --jq '.[].key' | grep -qF "$key_body"; then
+if grep -qF "$key_body" <<<"$(gh api "repos/$repo/keys" --jq '.[].key')"; then
   echo "deploy key already registered on $repo"
 else
   gh repo deploy-key add - --allow-write --title "remote-agent (aws)" -R "$repo" <<<"$pubkey"

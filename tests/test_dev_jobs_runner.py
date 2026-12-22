@@ -281,7 +281,9 @@ class RunnerFlowTest(JobHarness):
                 self.assertEqual((job["status"], job.get("verdict"), job["round"]), ("done", "changes", n))
                 self.assertEqual(len(self.calls), 2 * n)
                 self.assertNotIn("decision", job)
-                (report,) = job["review_reports"]
+                self.assertEqual([r["round"] for r in job["review_reports"]], list(range(1, n + 1)),
+                                 "every round is kept in full")
+                report = job["review_reports"][-1]
                 self.assertTrue(report["unpublished"])
                 self.assertEqual(report["round"], n)
                 self.assertIn("Suggested fix: use range(n)", report["findings"][0])

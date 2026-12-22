@@ -27,11 +27,12 @@ import threading
 import time
 
 import host_config  # same directory
-from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
+from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, loop_content, pr_sub_context
 from devjobs.pr_sub_binding import (
     SHA, Refused, adopt, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
     job_base, job_failures, job_pr, lookup, pr_facts, running_job, terminal_without_pr,
 )
+from ra_common import loop_events
 from ra_common import signed as ra_signed
 from tracing import tracing, turn_record
 
@@ -55,18 +56,16 @@ def trace(step, outcome, reason, trace_id, **meta):
 
 
 def note(sub, ev, step, reason=None, **meta):
-    """One activity line for an event (root writes it: `ra-turn note sub`, the chat bridge only). Best effort."""
-    if step == "delivered":
-        try:
-            with locked() as st:
-                pr_sub_context.feed(st, sub, ev)
-        except Exception as exc:  # noqa: BLE001 (Feed storage must not block activity or ending the Subscription)
-            tracing.write_action("pr_sub", "elsewhere.add", "error", type(exc).__name__, ev.get("trace_id"),
-                                 sub=sub["id"], item=ev.get("id"))
-    _, problem, _ = turn_record.note_sub(sub["id"], ev["kind"], step, trace_id=ev.get("trace_id"), reason=reason,
-                                         job=meta.get("job") or ev.get("job"), pr=meta.get("pr") or bound_pr(sub))
+    """One activity line for an event (root writes it: `ra-turn note sub`, the chat bridge only). The Feed reads
+    the delivered ones, the start (event "subscribed") and the ending from the log. Best effort: logged and traced."""
+    verdict = loop_events.verdict_code(ev.get("outcome")) if ev.get("kind") in ("job", "review_completed") else None
+    _, problem, refused = turn_record.note_sub(
+        sub["id"], ev["kind"], step, trace_id=ev.get("trace_id"), reason=reason, job=meta.get("job") or ev.get("job"),
+        pr=meta.get("pr") or bound_pr(sub), round=ev.get("round"), verdict=verdict, findings=ev.get("findings"))
     if problem:
         log(f"PR subscription {sub['id']}: no activity line ({problem})")
+        trace("note", "refused" if refused else "error", "root_refused" if refused else "root_unavailable",
+              ev.get("trace_id"), sub=sub["id"], event=loop_events.sub_event_code(ev.get("kind")), stage=step)
 
 
 def stderr_log(msg):
@@ -122,8 +121,7 @@ def bind_label(bind):
 
 def end_local(st, sub, ended, trace_id):
     """Apply root's recorded ending under the lock. A fresh confirmation allows another card edit."""
-    if sub.get("status") == "active":
-        pr_sub_context.feed(st, sub, {"kind": "end", "reason": ended["reason"], "trace_id": trace_id})
+    if sub.get("status") == "active":  # root's `end sub` puts the ending in the log (and so in the Feed)
         pr_sub_context.board(sub, trace_id, close=True)
     # Dropping an undelivered result must not suppress the job's ordinary failure report.
     pending = {ev.get("job") for ev in sub["events"] if ev.get("kind") == "job"}
@@ -665,9 +663,9 @@ def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check
             if check_fix:
                 fields["check_fix"] = check_fix
         else:
-            report = job["review_reports"][-1]
-            head = report["head"]
-            fields = {"report": report, **pr_sub_context.job_summary(job)}
+            # The findings stay in the job's record: the event points at them (job, round, head; loop_content).
+            head = job["review_reports"][-1]["head"]
+            fields = loop_content.summary(job)
         if not SHA.fullmatch(head):
             raise ValueError("missing step commit")
         with locked() as st:
@@ -692,7 +690,7 @@ def add_job_event(sub, job, result, head):
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
                    old=old, pushes=pushes, last=no_pr,
-                   **pr_sub_context.job_summary(job))
+                   **loop_content.summary(job))
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)
     if sub["status"] == "active":

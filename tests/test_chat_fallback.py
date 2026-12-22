@@ -684,7 +684,7 @@ class BridgeFallbackTest(unittest.TestCase):
         store.Board().add("Ask before merging", "owner", store.Settings())
         now = time.time()
         item = dict(at=now, noted=now, src="task", rid="abc123", word="confirmed")
-        with (mock.patch.object(tb.chat_elsewhere, "job_items", return_value=[item]),
+        with (mock.patch.object(tb.chat_elsewhere, "stored", return_value=[item]),
               mock.patch.object(tb, "run_agent", wraps=self.fake_agent) as run):
             self.say("summarize")
         original, fallback = [call.kwargs["trace"] for call in run.call_args_list]
