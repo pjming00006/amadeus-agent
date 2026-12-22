@@ -222,6 +222,18 @@ class QueueTraceTest(unittest.TestCase):
             dev_jobs.queue_job(new)
         self.assertEqual(held, [True])
 
+    def test_a_lock_or_save_failure_is_traced_on_the_job(self):
+        from devjobs import job_queue
+        for jid, patch in (("lock01", mock.patch.object(job_queue, "job_claim_lock", side_effect=OSError("lock"))),
+                           ("save01", mock.patch.object(dev_jobs, "save_job", side_effect=OSError("save")))):
+            new = dict(dev_jobs.new_job("r", "Fix it", "", "claude", "main"), id=jid)
+            support.JOB_NOTES.clear()
+            with self.subTest(jid=jid), patch, self.assertRaises(OSError):
+                dev_jobs.queue_job(new)
+            (ev,) = [e for e in support.agent_actions("dev_job.queue") if e["meta"].get("job_id") == jid]
+            self.assertEqual((ev["outcome"], ev["reason"]), ("error", "queue_write_failed"))
+            self.assertEqual(support.JOB_NOTES, [], "nothing noted for a job that isn't in the queue")
+
     def test_cancelled_jobs_are_not_noted(self):
         new = dev_jobs.new_job("r", "Fix it", "", "claude", "main")
         dev_jobs.queue_job(new)

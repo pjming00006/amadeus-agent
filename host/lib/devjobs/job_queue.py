@@ -318,15 +318,15 @@ def queue_job(job, trace_id=None, *, publish_continuation=None, locked=False):
     job["signed"] = stamp
     if publish_continuation is not None:
         publish_continuation()
-    with nullcontext() if locked else job_claim_lock():
-        try:
+    try:
+        with nullcontext() if locked else job_claim_lock():
             _dj().save_job(job)
-        except OSError:
-            job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
-            raise
-        # Before the lock goes: the worker claims (and root checks) under it, and root notes a queueing only
-        # before the job ran. Best effort.
-        note_activity(job, "queued")
+            # Before the lock goes: the worker claims (and root checks) under it, and root notes a queueing only
+            # before the job ran. Best effort (never raises).
+            note_activity(job, "queued")
+    except OSError:
+        job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
+        raise
 
 
 def root_checked(job, tg, default_chat, locked=False):

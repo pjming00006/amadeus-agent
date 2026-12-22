@@ -39,12 +39,14 @@ class RootBase(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.rt = support.isolated_sub_root(self, self.tmp)
+        # Root's per-run trace state is module-wide: ra-turn's main() starts with a clean one, and so does the next
+        # test (a later root tool, like the gateway's, writes its own metadata into the same dict).
+        self.addCleanup(self.rt.trace.TRACE.clear)
         self.worker = self.enterContext(mock.patch.object(self.rt.turn, "unit_main_pid", return_value=101))
         self.clock = T0
         self.enterContext(mock.patch.object(activity_event, "now_ts", lambda: at(self.clock)))
 
     def call(self, command, **req):
-        self.addCleanup(self.rt.trace.TRACE.clear)  # ra-turn's main() starts each run with a clean one
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(command(io.BytesIO(json.dumps(req).encode())), 0)
         return json.loads(out.getvalue())
@@ -322,6 +324,7 @@ class LostLineTest(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.rt = support.root_activity(self, self.tmp)
+        self.addCleanup(self.rt.trace.TRACE.clear)
         self.enterContext(mock.patch.object(self.rt.activity, "write_local", side_effect=OSError("disk full")))
         self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", self.tmp / "jobs"))
         self.enterContext(mock.patch("sys.stderr", io.StringIO()))  # ra-turn's warning
