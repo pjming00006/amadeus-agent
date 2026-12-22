@@ -272,7 +272,9 @@ def report_digest(job):
     fields = ("id", "trace_id", "repo", "github_repo", "branch", "pr_number", "pr_url", "continues",
               "review_reports", "step_reports", "progress_reviews", "status", "review_only", "sync",
               "expected_repo", "expected_head", "chat_id", "continuation_id", "pending_push", "review_published")
-    if job.get("status") != "running":
+    # Failure activity always has the fixed outcome "failed". It uses no terminal
+    # timestamp, verdict or round from the writable job file.
+    if job.get("status") not in ("running", "failed"):
         fields += ("finished", "verdict", "round")
     return job_digest([job.get(k) for k in fields])
 
@@ -285,8 +287,11 @@ def job_boundary(job, stage):
            "reports": report_digest(job)}
     if stage == "arm" and job["loop_state"]["stage"] == "settled":
         req["settlement"] = report_digest(dict(job, status="done", finished=job["settled_at"]))
+    elif stage in ("record", "arm"):
+        # If root goes offline before prepare, these exact reports can still close as a failure.
+        req["settlement"] = report_digest(dict(job, status="failed"))
     if stage == "repair" and job["status"] == "done" and job.get("verdict") == "needs attention":
-        # The only outcome we can derive from running reports alone. Never authorize a step.
+        # A stopped run cannot claim approval from running reports alone.
         req["interrupted"] = report_digest(dict(job, status="running"))
     _, problem, refused = _root(["boundary", "job"], req, trace_id=job.get("trace_id"))
     return problem, refused

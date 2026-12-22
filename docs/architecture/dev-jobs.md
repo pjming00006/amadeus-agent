@@ -67,21 +67,26 @@ The controller still checks the reviewed step and commit before counting the rou
   the PR edit. A later review resumes the completed reviewer session on the same profile
   and login. No new job signature or extra round is issued.
 - Before pushing a fix, the worker saves its report and intended commit. It records a successful
-  push before editing the PR description. If the push response is lost, the worker checks the
-  exact PR, target, repository, branch and commit on GitHub. A confirmed push gets its own
-  activity fact even when the PR edit remains uncertain. Check the description before continuing.
+  push before editing the PR description. After a Git error, timeout or restart, the worker
+  checks the exact PR, target, repository, branch and commit on GitHub. A confirmed push gets
+  its own activity fact even when the PR edit remains uncertain. For a description-only fix,
+  the worker can reconstruct the step if root recorded its report after the edit. It never
+  repeats the push or edit. Check the description before continuing.
 - A missing or spent permission, uncertain push or review post, changed head or unverifiable
   budget ends the run with **needs attention**. The worker never restarts an in-flight model
   session. Check the job with `agent-dev show ID`, inspect the PR’s commits and reviews and
   save any changes in a retained worktree before removing it. If work remains, start an
   explicit `agent-dev start --repo REPO --continue PR` with a fresh budget. Add
   `--review-only` for a review without fixes.
-- Root keeps a separate digest for report repair. It records the expected outcome while keeping
-  the running evidence. The worker saves the terminal record with `facts_pending` before root
-  closes the run. A restart on either side of the close can verify the result.
+- Root keeps a separate digest for report repair. At each running step it also records the
+  digest for a failed finish with those exact reports. If root goes offline before the worker
+  can record the outcome, that digest can confirm a failure. Approval needs its own evidence.
+  The worker saves the terminal record with `facts_pending` before root closes the run.
+  A restart on either side of the close can verify the result.
 - If root is unavailable at startup, the job stops with **needs attention**. The worker retries
-  verification of the saved reports without running another step. Running reports alone can
-  establish only that the run was interrupted. They cannot prove approval.
+  verification of the saved reports without running another step. If the outcome cannot be
+  verified, the worker can still restore the facts for reports that match root’s running record.
+  It skips the finish in that case.
 - The worker retries missing [facts](activity-log.md#loop-events) for interrupted jobs and terminal
   records marked `facts_pending`. It reuses activity IDs without scanning historical activity.
   Repair is best effort while root still has matching evidence. If root rejects the reports,

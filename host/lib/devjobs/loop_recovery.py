@@ -144,6 +144,9 @@ def verify_reports(job):
         if pending := candidate.pop("pending_push", None):
             candidate["step_reports"] = list(job.get("step_reports", []))
             loop_content.add_step(candidate, pending["head"], **pending["step"])
+        elif edit := candidate.pop("pending_edit", None):
+            candidate["step_reports"] = list(job.get("step_reports", []))
+            loop_content.add_step(candidate, **edit)
         elif job.get("review_reports"):
             *earlier, last = job["review_reports"]
             if last.get("unpublished"):
@@ -166,7 +169,7 @@ def verify_reports(job):
     return verified
 
 
-def confirm_push(job):
+def confirm_push(job, gh=None):
     """Resolve a lost push response from an authenticated intent. Never repeat the push or edit."""
     from devjobs import dev_jobs as dj
 
@@ -174,9 +177,11 @@ def confirm_push(job):
     if not pending:
         return
     try:
-        name = job["github_repo"]
-        auth = dj.GitHubAuth(name, dj.log)
-        pr = dj.GitHub(auth, name).get_pr(job["pr_number"]) if auth.mode else {}
+        if gh is None:
+            name = job["github_repo"]
+            auth = dj.GitHubAuth(name, dj.log)
+            gh = dj.GitHub(auth, name) if auth.mode else None
+        pr = gh.get_pr(job["pr_number"]) if gh else {}
         if (pr.get("base") or {}).get("ref") == pending["base"] and matches_tip(pr, job, pending["head"]):
             loop_content.add_step(job, pending["head"], **pending["step"])
             job.pop("pending_push")
@@ -239,6 +244,16 @@ def repair(jobs):
         if verified:
             terminal_facts(job, repair=True)
         elif verified is False:
+            # A changed terminal outcome cannot invalidate independent, root-confirmed reports.
+            # Never send a finish or use the claimed outcome to authorize work in this case.
+            running = dict(job, status="running")
+            reports = attest(running, "verify")
+            if reports is None:
+                continue
+            if reports:
+                if not write_reports(dict(running, status="failed"), repair=True):
+                    continue
+                job_action(job, "recovery", "ok", "reports_only")
             try:
                 clear_pending(job, refused=True)
             except (OSError, ValueError, TypeError):

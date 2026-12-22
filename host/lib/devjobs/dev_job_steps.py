@@ -150,6 +150,13 @@ class JobSteps:
             self._git(cwd, "push", "--quiet", *options, "origin", ref)
         except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
             job_action(self.job, "push", "error", "git_error", stage=stage)
+            if reporting:
+                # A transport error can follow remote acceptance. Stop before the independent PR edit.
+                if loop_recovery.attest(self.job, "verify"):
+                    loop_recovery.confirm_push(self.job, self.gh)
+                raise loop_recovery.UnverifiedStep(
+                    "Git did not confirm the push. Check the PR commits and description against the saved "
+                    "worktree before continuing.") from None
             raise
         if reporting:
             # Cancellation or a lost response to the independent PR edit must not hide the push.

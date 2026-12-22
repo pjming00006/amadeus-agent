@@ -742,10 +742,10 @@ def cmd_boundary_job(stdin):
             kept.pop("settlement", None)
         if stage == "arm":
             kept["boundary"] = digest
-            if "settlement" in req:
-                kept["settlement"] = req["settlement"]
         elif stage in ("close", "repair"):
             kept["loop_closed"] = True
+        if stage in ("arm", "record") and "settlement" in req:
+            kept["settlement"] = req["settlement"]
         kept["reports"] = reports
         files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))
     return 0
