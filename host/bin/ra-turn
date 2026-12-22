@@ -332,8 +332,10 @@ def cmd_sign(what, stdin, now):
             prune_kept_jobs(now)
             if "owner_continue" in req:
                 source = read_kept_job(req["owner_continue"])
-                if not owner_chat_turn() or not source or source.get("review_only") or source.get("sync"):
-                    raise Refused("cannot verify the original development job. Check the PR and specify a new task")
+                # A manual review may supply the owner's task. Never inherit a grant's fixed brief,
+                # even if expected_head was removed from the agent-owned job record.
+                if not owner_chat_turn() or not source or source.get("expected_head") or source.get("sync"):
+                    raise Refused("cannot verify the original job. Check the PR and specify a new task")
                 prior = source.get("continues") or {}
                 target = req.get("continues") or {}
                 branch = prior.get("branch") if prior else signed.job_branch(source)

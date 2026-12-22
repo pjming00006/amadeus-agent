@@ -19,9 +19,11 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   Use `agent-dev list` or `agent-dev show ID` for the reason a job waits.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch. For a known development PR, check status first and wait for the active job to end.
+  If a branch has had several PRs, verify the intended PR and use its number.
+  The default task comes from the latest development job. With no development history, a manual
+  review can supply the owner's task. Automatic Subscription reviews never supply a task.
   If root no longer has the signed task, check the PR and supply a new `--task` from the owner.
-  Otherwise `--task` defaults to the earlier job's task. Automatic Subscription reviews supply no task
-  to inherit. Include the owner's guidance in `--task`. A continuation fixes published blocking findings
+  Include the owner's guidance in `--task`. A continuation fixes published blocking findings
   first if they match the current PR head. Otherwise it starts with a fresh review.
   An open development PR holds its files for 60 minutes by default, even after approval or a stop.
   A continuation inherits the hold and starts a fresh window when it ends. Merge, close or **Release**

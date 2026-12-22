@@ -33,8 +33,9 @@ job waits.
 
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
 timed out. The job fixes open findings first when they match the current head. Otherwise it reviews first. --task
-defaults to the earlier task. For a development PR, supply --task if root no longer has the
-signed job. Both continuation commands require the current run to finish first.
+defaults to the earlier development task, or the owner's manual review task if that's all
+there is. Supply --task if root no longer has the signed job. A branch linked to a PR gets
+the same checks as its number. Wait for the current run to finish before continuing it.
 
 --review-only (with --continue only): review the PR once and stop. The job runs the repo check once, has the
 reviewer review the branch tip with that result, posts the review on the PR and ends. No dev, fix or sync turn
@@ -198,26 +199,32 @@ def cmd_start(a, review_grant=False, *, target=None):
         refuse_start("unsupported_effort", why)
     task, title, cont, keep_hold = (a.task or "").strip(), (a.title or "").strip(), None, a.keep_hold
     new_task = bool(task)
-    development_pr = False
+    requested_branch = None
     if a.continue_ref is not None:
         try:
             cont = dj.parse_continue_ref(a.continue_ref)
         except ValueError as e:
             refuse_start("invalid_continue", str(e))
-        development_pr = "pr" in cont and not a.review_only
-        if development_pr:
-            if target is None:
-                try:
-                    target = loop_status.pr_target(dj.list_jobs(), a.repo, cont["pr"], new_task=new_task)
-                except ValueError as e:
-                    refuse_start("invalid_continue", str(e))
+        jobs = dj.list_jobs()
+        if not a.review_only:
+            requested_branch = cont.get("branch")
+            try:
+                if requested_branch and (number := loop_status.branch_pr(jobs, a.repo, requested_branch)):
+                    cont["pr"] = number
+                if "pr" in cont and target is None:
+                    target = loop_status.pr_target(jobs, a.repo, cont["pr"], new_task=new_task)
+            except ValueError as e:
+                refuse_start("invalid_continue", str(e))
+        if "pr" in cont and not a.review_only:
             earlier = target.job if target else None
         else:
-            earlier = dj.find_earlier_job(dj.list_jobs(), a.repo, cont)
+            earlier = dj.find_earlier_job(jobs, a.repo, cont)
         if earlier:
             # A PR number known from an earlier job: check its branch now rather than in the worker.
             branch = earlier.get("branch") or (earlier.get("continues") or {}).get("branch")
             if cont.get("pr") and branch:
+                if requested_branch and requested_branch != branch:
+                    refuse_start("invalid_continue", loop_status.STALE)
                 cont["branch"] = branch
             task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
             if keep_hold is None:
@@ -248,13 +255,13 @@ def cmd_start(a, review_grant=False, *, target=None):
         except subs.Refused as e:
             refuse_start(e.reason, f"nothing queued: {e}")
     try:
-        if development_pr:
+        if cont and not a.review_only:
             if target and not new_task:
                 if (a.title or "").strip():
                     job["override_title"] = True
                 if a.keep_hold is not None:
                     job["override_keep_hold"] = True
-            loop_status.queue_continuation(target, job, new_task=new_task)
+            loop_status.queue_continuation(target, job, new_task=new_task, branch=requested_branch)
         else:
             dj.queue_job(job)  # root signs it before it is saved
     except (ValueError, OSError) as e:
@@ -262,7 +269,7 @@ def cmd_start(a, review_grant=False, *, target=None):
             subs.discard(sub["id"], tracing.current_trace_id())
         if isinstance(e, OSError):
             raise ValueError("couldn't save the job") from None
-        if development_pr and a.cmd == "start":
+        if cont and not a.review_only and a.cmd == "start":
             refuse_start("invalid_continue", str(e))
         raise
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))

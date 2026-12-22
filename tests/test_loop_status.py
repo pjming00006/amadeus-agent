@@ -268,6 +268,130 @@ class LoopStatusTest(unittest.TestCase):
             self.cli_call(*args)
         self.assertEqual(len(dj.list_jobs()), 2)
 
+    def test_branch_alias_rechecks_source_successor_and_push_destination(self):
+        self.finish()
+        args = ("start", "--repo", "r", "--continue", self.first["branch"])
+        good = self.remote.return_value
+        self.remote.side_effect = [good, "git@github.com:other/r.git"]
+        with self.assertRaisesRegex(SystemExit, "clone changed"):
+            self.cli_call(*args)
+        self.remote.side_effect = None
+        self.cli_call(*args)
+        child = dj.list_jobs()[-1]
+        self.assertEqual(child["continues"], {"pr": 7, "branch": self.first["branch"]})
+        self.assertEqual((child["owner_continue"], child["target_repo"]), ("first1", "example/r"))
+        dj.claim(child)
+        for extra in ((), ("--task", "Different work")):
+            with self.assertRaisesRegex(SystemExit, "still active"):
+                self.cli_call(*args, *extra)
+        dj.job_path(child["id"]).unlink()
+        Path(self.root.KEPT_DIR, "first1.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "specify a new task"):
+            self.cli_call(*args)
+        self.assertEqual(support.agent_actions("dev_job.start")[-1]["outcome"], "refused")
+        self.assertEqual(dj.list_jobs(), [self.first])
+
+    def test_branch_reuse_and_branch_only_recovery(self):
+        self.finish()
+        args = ("start", "--repo", "r", "--continue", self.first["branch"])
+        dj.save_job(dict(self.first, id="other1", loop_id="other1", pr_number=8))
+        with self.assertRaisesRegex(SystemExit, "multiple PRs"):
+            self.cli_call(*args)
+        dj.save_job(dict(self.first, id="other1", loop_id="other1", github_repo="other/r"))
+        with self.assertRaisesRegex(SystemExit, "multiple repositories"):
+            self.cli_call(*args)
+        dj.job_path("other1").unlink()
+        self.finish(status="failed", pr_number=None)
+        self.cli_call(*args)
+        child = dj.list_jobs()[-1]
+        self.assertEqual(child["continues"], {"branch": self.first["branch"]})
+        self.assertEqual(child["task"], self.first["task"])
+
+    def test_branch_mapping_changes_during_admission(self):
+        self.finish()
+
+        def race(*_):
+            dj.save_job(dict(self.first, id="other1", loop_id="other1", pr_number=8))
+            return "git@github.com:example/r.git"
+
+        self.remote.side_effect = race
+        with self.assertRaisesRegex(SystemExit, "multiple PRs"):
+            self.cli_call("start", "--repo", "r", "--continue", self.first["branch"])
+        self.assertEqual(len(dj.list_jobs()), 2)
+
+    def test_early_end_keeps_the_loop_before_and_after_claim(self):
+        for number, cancelled in (("7", True), ("8", False)):
+            with self.subTest(cancelled=cancelled):
+                self.cli_call("start", "--repo", "r", "--continue", number, "--task", "First task")
+                first, = [j for j in dj.list_jobs() if j.get("continues") == {"pr": int(number)}]
+                if cancelled:
+                    self.cli_call("stop", first["id"], "now")
+                else:
+                    dj.claim(first)
+                    dj.finish_job(first, "failed", "error", "checkout_failed")
+                self.assertNotIn("pr_number", dj.load_job(first["id"]))
+                self.cli_call("continue", first["id"], "--rounds", "2")
+                child, = [j for j in dj.list_jobs() if j.get("owner_continue") == first["id"]]
+                for claimed in (False, True):
+                    if claimed:
+                        dj.claim(child)
+                        self.assertEqual(child["loop_id"], first["id"])
+                    status = self.cli_call("status", "--repo", "r", "--pr", number)
+                    self.assertIn(f"Loop: {first['id']} · Active job: {child['id']}", status)
+                    for jid in (first["id"], child["id"]):
+                        self.assertEqual(status, self.cli_call("status", jid))
+
+    def test_repeated_cancellation_does_not_create_extra_roots(self):
+        self.finish()
+        latest = "first1"
+        for _ in range(2):
+            self.cli_call("continue", latest, "--rounds", "1")
+            child, = [j for j in dj.list_jobs() if j["status"] == "queued"]
+            latest = child["id"]
+            self.cli_call("stop", latest, "now")
+        self.cli_call("continue", latest, "--rounds", "1")
+        child, = [j for j in dj.list_jobs() if j["status"] == "queued"]
+        dj.claim(child)
+        self.assertEqual(child["loop_id"], "first1")
+        self.assertIn(f"Active job: {child['id']}", self.cli_call("status", "--repo", "r", "--pr", "7"))
+
+    def test_manual_review_alone_supplies_a_verified_task_for_legacy_start(self):
+        args = ("start", "--repo", "r", "--continue", "7")
+        self.cli_call(*args, "--review-only", "--task", "Check the parser", "--keep-hold")
+        review = dj.list_jobs()[-1]
+        review.update(status="done", finished=dj.now_iso(), pr_number=7, github_repo="example/r", branch="agent/test")
+        dj.save_job(review)
+        with self.assertRaisesRegex(SystemExit, "development job"):
+            self.cli_call("continue", review["id"], "--rounds", "1")
+        dj.save_job(dict(review, task="Edited"))
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.cli_call(*args)
+        dj.save_job(review)
+        self.cli_call(*args)
+        child, = [j for j in dj.list_jobs() if j.get("owner_continue") == review["id"]]
+        self.assertEqual((child["task"], child["keep_hold"]), ("Check the parser", True))
+        self.assertNotIn("review_only", child)
+        self.assertIn(f"Loop: {child['id']}", self.cli_call("status", "--repo", "r", "--pr", "7"))
+        dj.job_path(child["id"]).unlink()
+        Path(self.root.KEPT_DIR, review["id"] + ".json").unlink()
+        with self.assertRaisesRegex(SystemExit, "specify a new task"):
+            self.cli_call(*args)
+        self.cli_call(*args, "--task", "Fix the parser")
+
+    def test_granted_review_never_supplies_a_task_even_if_the_local_marker_is_removed(self):
+        args = ("start", "--repo", "r", "--continue", "7")
+        review = dj.new_job("r", agent="claude", account="main", **self.root.signed.review_request(7, HEAD, "example/r"))
+        dj.queue_job(review)
+        review.update(status="done", finished=dj.now_iso(), pr_number=7, github_repo="example/r", branch="agent/test")
+        dj.save_job(review)
+        with self.assertRaisesRegex(SystemExit, "pass --task"):
+            self.cli_call(*args)
+        del review["expected_head"]
+        dj.save_job(review)
+        with self.assertRaisesRegex(SystemExit, "specify a new task"):
+            self.cli_call(*args)
+        self.assertEqual(len(dj.list_jobs()), 2)
+
     def test_mismatched_push_url_blocks_admission_and_publication(self):
         self.finish()
         good = "git@github.com:example/r.git"

@@ -1063,7 +1063,8 @@ class ContinueCliTest(unittest.TestCase):
 
     def test_branch_and_explicit_task(self):
         job, _ = self.start("--continue", "agent/original-old123", "--task", "Finish the fix round.")
-        self.assertEqual(job["continues"], {"branch": "agent/original-old123"})
+        self.assertEqual(job["continues"], {"pr": 49, "branch": "agent/original-old123"})
+        self.assertEqual(job["target_repo"], "example/r")
         self.assertEqual(job["task"], "Finish the fix round.")
 
     def test_task_required_without_an_earlier_job(self):

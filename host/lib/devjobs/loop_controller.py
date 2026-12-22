@@ -12,16 +12,20 @@ def mode(job):
     return "review_only" if job.get("review_only") else "sync" if job.get("sync") else "development"
 
 
+def lineage_key(job):
+    """A pinned owner continuation identifies its PR even if checkout never started."""
+    from devjobs.dev_job_gates import pr_key
+    if not job.get("pr_number") and job.get("target_repo"):
+        return pr_key(dict(job, pr_number=(job.get("continues") or {}).get("pr")))
+    return pr_key(job)
+
+
 def lineage(job, jobs):
     """Display reference only. A signed handoff can precede PR creation. An owner continuation
     needs a resolved PR. Never copy a budget, findings or instructions from a related record."""
-    from devjobs.dev_job_gates import pr_key
     jid = job["id"]
     parent = job.get("continuation_of")
-    key = pr_key(job)
-    if not key and job.get("target_repo"):
-        # The explicit command already selected a known PR under the claim lock.
-        key = pr_key(dict(job, pr_number=(job.get("continues") or {}).get("pr")))
+    key = lineage_key(job)
     if not job.get("continues") or (not parent and (mode(job) != "development" or not key)):
         return jid
     roots = set()
@@ -34,10 +38,11 @@ def lineage(job, jobs):
             if (prior["id"] != parent or prior.get("continuation_id") != jid
                     or not job.get("origin_trace_id") or job["origin_trace_id"] != prior.get("trace_id")):
                 continue
-        elif pr_key(prior) != key:
+        elif lineage_key(prior) != key:
             continue
-        if (prior.get("github_repo") and job.get("github_repo")
-                and str(prior["github_repo"]).lower() != job["github_repo"].lower()):
+        remote = job.get("github_repo") or job.get("target_repo")
+        previous = prior.get("github_repo") or prior.get("target_repo")
+        if previous and remote and previous.lower() != remote.lower():
             continue
         root = prior.get("loop_id", prior["id"])
         if isinstance(root, str) and JOB_ID(root):

@@ -51,12 +51,24 @@ class Target:
             raise ValueError("choose a development job with a PR. Check agent-dev list.")
         if not self.remote:
             raise ValueError("missing repository identity. Check the clone and PR before continuing.")
+        self.check_source(new_task)
+        if resolve(jobs, repo=self.job["repo"], pr=self.pr).loop != self.loop:
+            raise ValueError(STALE)
+
+    def check_source(self, new_task):
         if not new_task and (not self.job.get("task") or not self.job.get("trace_id")):
             raise ValueError("missing job identity or task. Check the PR and use start with an explicit task.")
         if self.observation()[1] in ("merged", "closed"):
             raise ValueError("the PR is closed. Check its state before starting more work.")
-        if resolve(jobs, repo=self.job["repo"], pr=self.pr).loop != self.loop:
-            raise ValueError(STALE)
+
+
+def pr_numbers(jobs):
+    return {n for j in jobs for n in (j.get("pr_number"), (j.get("continues") or {}).get("pr")) if n}
+
+
+def repositories(jobs):
+    return {name.lower(): name for j in jobs for name in
+            (j.get("github_repo"), j.get("expected_repo"), j.get("target_repo")) if name}
 
 
 def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
@@ -80,9 +92,7 @@ def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
     loop = matches.pop()
     history = [j for j in jobs if roots[j["id"]] == loop]
     repos = {j.get("repo") for j in history}
-    numbers = {n for j in history for n in (j.get("pr_number"), (j.get("continues") or {}).get("pr")) if n}
-    remotes = {name.lower(): name for j in history for name in
-               (j.get("github_repo"), j.get("expected_repo"), j.get("target_repo")) if name}
+    numbers, remotes = pr_numbers(history), repositories(history)
     if (not signed.JOB_ID(loop) or len(repos) != 1 or not loop_events.repo_of(history[0])
             or len(numbers) > 1 or any(not loop_events.pr_number(n) for n in numbers) or len(remotes) > 1
             or any(j.get("status") not in (*ACTIVE, "done", "failed", "cancelled") for j in history)):
@@ -97,14 +107,7 @@ def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
     if not latest:
         raise ValueError(STALE)
 
-    def order(record):
-        return (record.get("finished") or "", record.get("lease_decided_at") or 0, record.get("created") or "")
-
-    newest = max(map(order, latest))
-    candidates = [j for j in latest if order(j) == newest]
-    if len(candidates) != 1:
-        raise ValueError("cannot identify the latest job. Check agent-dev list and the PR.")
-    job = candidates[0]
+    job = newest_job(latest)
     if write:
         if jid != job["id"]:
             raise ValueError(STALE)
@@ -112,6 +115,31 @@ def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
                for other in jobs):
             raise ValueError(CONFLICT)
     return Target(loop, job, history, number, next(iter(remotes.values()), None))
+
+
+def newest_job(records):
+    def order(record):
+        return (record.get("finished") or "", record.get("lease_decided_at") or 0, record.get("created") or "")
+
+    newest = max(map(order, records))
+    candidates = [j for j in records if order(j) == newest]
+    if len(candidates) != 1:
+        raise ValueError("cannot identify the latest job. Check agent-dev list and the PR.")
+    return candidates[0]
+
+
+def branch_pr(jobs, repo, branch):
+    """Resolve a branch alias only in this clone. Reused branches need a PR number."""
+    matches = [j for j in jobs if j.get("repo") == repo
+               and branch in (j.get("branch"), (j.get("continues") or {}).get("branch"))]
+    numbers = pr_numbers(matches)
+    if len(repositories(matches)) > 1:
+        raise ValueError("this branch has multiple repositories. Check the clone and PR before continuing.")
+    if len(numbers) > 1:
+        raise ValueError("multiple PRs used this branch. Check agent-dev list and specify a PR number.")
+    if any(j["status"] in ACTIVE and not job_pr(j) for j in matches):
+        raise ValueError("a job on this branch is still active. Wait for its result or stop it first.")
+    return next(iter(numbers), None)
 
 
 def pr_target(jobs, repo, pr, *, new_task):
@@ -122,34 +150,53 @@ def pr_target(jobs, repo, pr, *, new_task):
     if not any(loop_controller.mode(j) == "development" for j in matches):
         if any(j["status"] in ACTIVE for j in matches):
             raise ValueError(CONFLICT)
-        return None
+        # Legacy start can reuse an owner's manual review brief. A granted review has
+        # a fixed task and expected_head. Neither kind of review starts a development loop.
+        manual = [j for j in matches if j.get("review_only") and not j.get("expected_head")]
+        if not manual:
+            return None
+        source = resolve(jobs, newest_job(manual)["id"], write=True)
+        source.check_source(new_task)
+        return source
     target = resolve(jobs, repo=repo, pr=pr)
     target.continuation(jobs, new_task=new_task)
     return target
 
 
-def queue_continuation(target, job, *, new_task=False):
+def queue_continuation(target, job, *, new_task=False, branch=None):
     from devjobs import dev_jobs as dj, job_queue
-    try:
-        remote = dj.dev_job_git.target_repo(dj.WORKSPACE / job["repo"], target.remote if target else None)
-    except dj.JobError as exc:
-        raise ValueError(str(exc)) from None
-    if not signed.matches_job_repo(job, remote):
-        raise ValueError(STALE)
-    job["target_repo"] = remote
+    pr = job["continues"].get("pr")
+    if pr:
+        try:
+            remote = dj.dev_job_git.target_repo(dj.WORKSPACE / job["repo"], target.remote if target else None)
+        except dj.JobError as exc:
+            raise ValueError(str(exc)) from None
+        if not signed.matches_job_repo(job, remote):
+            raise ValueError(STALE)
+        job["target_repo"] = remote
     if target and not new_task:
         job.update(owner_continue=target.job["id"], source_trace_id=target.job["trace_id"])
     with job_queue.job_claim_lock():
         jobs = dj.list_jobs()
+        # A recovery branch can acquire a PR between selection and admission.
+        if branch and branch_pr(jobs, job["repo"], branch) != pr:
+            raise ValueError(STALE)
         if target is None:
-            if pr_target(jobs, job["repo"], job["continues"]["pr"], new_task=new_task):
+            if pr and pr_target(jobs, job["repo"], pr, new_task=new_task):
                 raise ValueError(STALE)
             return dj.queue_job(job, locked=True)
         current = resolve(jobs, target.job["id"], write=True)
-        current.continuation(jobs, new_task=new_task)
+        if target.job.get("review_only"):
+            if pr_target(jobs, job["repo"], pr, new_task=new_task) != current:
+                raise ValueError(STALE)
+        else:
+            current.continuation(jobs, new_task=new_task)
+            # Keep the selected root even if this job is cancelled before claim.
+            job["loop_id"] = current.loop
         if (current.loop != target.loop or current.pr != target.pr or current.remote != target.remote
                 or any(current.job.get(k) != target.job.get(k)
-                       for k in ("repo", "trace_id", "task", "title", "branch", "continues", "keep_hold", "status"))):
+                       for k in ("repo", "trace_id", "task", "title", "branch", "continues", "keep_hold", "status",
+                                 "review_only", "expected_head"))):
             raise ValueError(STALE)
         dj.queue_job(job, locked=True)
 

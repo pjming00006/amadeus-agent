@@ -56,14 +56,18 @@ exists and after the original conversation ends. It makes no GitHub call. If the
 and the last PR observation disagree, status shows both commits. A different head needs
 its own review. Only an observed merge confirms a merge.
 
-- A queued continuation can already name its PR. The lookup uses the controller's lineage rules
-  without changing the signed request. Multiple matching loops or conflicting jobs require
+- A queued continuation already identifies its loop and PR. A signed PR number and repository
+  keep that link even if the job ends before checkout. Multiple matching loops or conflicting jobs require
   inspection with `agent-dev list`. An older job ID follows the loop for reads only.
 - Stop and round requests name the active job. For a finished PR, use the latest job ID,
   for example `agent-dev continue ef34gh --rounds 2 --profile main`. The new job uses the normal
   dev route unless the owner pins a profile. It inherits the task and hold choice. The requesting
   chat becomes the new job's origin. Dev chat routing and existing Subscriptions still apply.
-- Both continuation commands recheck the development PR under the claim lock. Root requires the owner's interactive turn
+- Both continuation commands recheck the development PR under the claim lock. A known branch
+  goes through the same checks. A reused branch needs a PR number. Branch recovery still works
+  before a PR exists. With no development history, `start --continue` can inherit a manual
+  review task. Automatic Subscription reviews never supply a task or authorize fixes.
+  Root requires the owner's interactive turn
   and checks the inherited fields against its signed copy. If that copy has expired, check the PR
   and supply the owner's task with `start --repo NAME --continue N --task TEXT`. The worker checks
   the signed repository and PR before checkout and all push destinations again under the Git lock.
