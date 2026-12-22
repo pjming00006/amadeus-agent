@@ -12,7 +12,8 @@ from support import FakeGitHub
 
 support.stub_boto3()
 from devjobs import dev_job_worker, dev_jobs, job_queue, loop_facts, loop_recovery, pr_subscriptions  # noqa: E402
-from devjobs import dev_job_routing  # noqa: E402
+from devjobs import dev_job_cards, dev_job_routing  # noqa: E402
+from chat.notice_format import Detailed  # noqa: E402
 from ra_common import agent_profiles  # noqa: E402
 from test_dev_jobs_salvage import GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
@@ -473,32 +474,72 @@ class RestartTest(GitJobTest):
         self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed"])
         return saved
 
-    def test_root_outage_before_prepare_preserves_failure_and_local_review(self):
-        saved = self.fail_before_prepare()
-        self.assertTrue(turn_record.job_boundary(dict(saved, status="done", verdict="approve"), "repair")[1])
-        done = self.restart()
-        self.assertEqual(done["status"], "failed")
+    def assert_needs_attention(self, done, claimed):
+        """Every owner-facing view shows the inspection step and never the rejected outcome."""
+        self.assertTrue(done["facts_unverified"])
         self.assertNotIn("facts_pending", done)
-        self.assertNotIn("facts_unverified", done)
+        self.assertEqual((done["status"], done["verdict"]), ("done", "needs attention"))
+        self.assertIn("Check the saved worktree", done["attention"])
+        self.assertEqual({k: done["unverified_outcome"].get(k) for k in claimed}, claimed)
+        card = dev_job_cards.job_card(done)
+        self.assertTrue(card.startswith("⚠️"), card)
+        self.assertIn("needs attention · outcome not verified", card)
+        self.assertIn("Check: the saved worktree, the PR and its reviews", card)
+        listing = dev_jobs.jobs_summary("UTC")
+        shown = dev_jobs.describe(done, verbose=True, tz_name="UTC")
+        for text in (card, listing, shown.split(Detailed.marker.strip())[0]):
+            self.assertNotIn("✅", text)
+            self.assertNotIn("❌", text)
+            self.assertNotIn("approved", text)
+            self.assertNotIn("failed", text)
+        self.assertIn("⚠️", listing)
+        self.assertIn("Check:", shown)
+
+    def test_failure_root_never_saw_repairs_reports_and_needs_attention(self):
+        saved = self.fail_before_prepare()
+        for claim in (saved, dict(saved, status="done", verdict="approve")):
+            self.assertTrue(turn_record.job_boundary(claim, "repair")[1])
+        done = self.restart()
+        self.assert_needs_attention(done, {"status": "failed"})
         self.assertEqual(self.restart(), done)
         self.assertEqual(self.gh.comments(), [])
         self.assertEqual(len(self.calls), 2)
-        self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed", "review_completed", "job_finish"])
-        self.assertEqual(self.facts()[-2]["review_status"], "final_local")
-        self.assertEqual(self.facts()[-1]["verdict"], "failed")
+        self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed", "review_completed"])
+        self.assertEqual(self.facts()[-1]["review_status"], "final_local")
         self.assertTrue(all(f["trace_id"] == self.tid for f in self.facts()))
 
     def test_unverified_outcome_can_only_repair_authenticated_reports(self):
         saved = self.fail_before_prepare()
         dev_jobs.save_job(dict(saved, status="done", verdict="approve"))
         done = self.restart()
-        self.assertTrue(done["facts_unverified"])
+        self.assert_needs_attention(done, {"status": "done", "verdict": "approve"})
         self.assertEqual(self.restart(), done)
         self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed", "review_completed"])
         self.assertEqual(self.facts()[-1]["review_status"], "final_local")
         actions = [e for e in support.agent_actions("dev_job.recovery") if e["trace_id"] == self.tid]
         self.assertIn("reports_only", [e["reason"] for e in actions])
         self.assertNotIn(saved["task"], json.dumps(actions))
+
+    def test_running_record_claiming_failure_cannot_finish_as_failed(self):
+        saved = self.interrupt("developed")
+        claim = dict(saved, status="failed", facts_pending=True, finished=dev_jobs.now_iso())
+        self.assertTrue(turn_record.job_boundary(claim, "repair")[1])  # root never saw this failure
+        dev_jobs.save_job(claim)
+        done = self.restart()
+        self.assert_needs_attention(done, {"status": "failed"})
+        self.assertEqual(self.restart(), done)
+        self.assertNotIn("job_finish", [f["kind"] for f in self.facts()])
+        self.assertEqual(len(self.calls), 1)
+        actions = [e for e in support.agent_actions("dev_job.recovery") if e["trace_id"] == self.tid]
+        self.assertIn("reports_only", [e["reason"] for e in actions])
+
+    def test_root_refuses_an_advance_settlement_at_a_running_boundary(self):
+        saved = self.interrupt("developed")
+        req = {"id": saved["id"], "trace_id": self.tid, "stage": "record", "digest": "0" * 64,
+               "reports": turn_record.report_digest(saved),
+               "settlement": turn_record.report_digest(dict(saved, status="failed"))}
+        self.assertTrue(turn_record._root(["boundary", "job"], req, trace_id=self.tid)[2])
+        self.assertTrue(turn_record.job_boundary(dict(saved, status="failed"), "repair")[1])
 
     def test_startup_outage_retries_only_the_interrupted_reports(self):
         with mock.patch.object(turn_record, "note_fact", return_value=(None, "offline", False)):

@@ -78,15 +78,15 @@ The controller still checks the reviewed step and commit before counting the rou
   save any changes in a retained worktree before removing it. If work remains, start an
   explicit `agent-dev start --repo REPO --continue PR` with a fresh budget. Add
   `--review-only` for a review without fixes.
-- Root keeps a separate digest for report repair. At each running step it also records the
-  digest for a failed finish with those exact reports. If root goes offline before the worker
-  can record the outcome, that digest can confirm a failure. Approval needs its own evidence.
-  The worker saves the terminal record with `facts_pending` before root closes the run.
+- Root keeps a separate digest for report repair. A terminal outcome needs its own evidence:
+  a settled review for approval, or the worker's report of the actual end for a failure. Running
+  steps never confirm a failure in advance. The worker saves the terminal record with `facts_pending` before root closes the run.
   A restart on either side of the close can verify the result.
 - If root is unavailable at startup, the job stops with **needs attention**. The worker retries
   verification of the saved reports without running another step. If the outcome cannot be
   verified, the worker can still restore the facts for reports that match root’s running record.
-  It skips the finish in that case.
+  It skips the finish in that case. The job then shows **needs attention** with the check to run,
+  and keeps the rejected outcome in `unverified_outcome`.
 - The worker retries missing [facts](activity-log.md#loop-events) for interrupted jobs and terminal
   records marked `facts_pending`. It reuses activity IDs without scanning historical activity.
   Repair is best effort while root still has matching evidence. If root rejects the reports,

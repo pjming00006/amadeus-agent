@@ -709,6 +709,9 @@ def cmd_boundary_job(stdin):
     digest, reports = req.get("digest"), req.get("reports")
     if stage not in ("arm", "record", "take", "verify", "prepare", "close", "repair") or jid == "other":
         raise Refused("invalid job boundary")
+    if "settlement" in req and stage != "arm":
+        # Only a settled review arms an outcome in advance. A failure needs its own prepare.
+        raise Refused("invalid job boundary")
     trace.trace(job=jid, stage=stage)
     hashes = [reports, digest, *(req[k] for k in ("settlement", "interrupted") if k in req)]
     if not all(isinstance(v, str) and signed.HEX64(v) for v in hashes):
@@ -744,7 +747,7 @@ def cmd_boundary_job(stdin):
             kept["boundary"] = digest
         elif stage in ("close", "repair"):
             kept["loop_closed"] = True
-        if stage in ("arm", "record") and "settlement" in req:
+        if stage == "arm" and "settlement" in req:
             kept["settlement"] = req["settlement"]
         kept["reports"] = reports
         files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))

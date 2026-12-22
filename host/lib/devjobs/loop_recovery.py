@@ -203,6 +203,19 @@ def write_reports(job, *, repair):
     return False
 
 
+UNVERIFIED_ACTION = ("The host could not confirm how this job ended. Check the saved worktree, the PR and its reviews "
+                     "before starting a continuation.")
+OUTCOME_FIELDS = ("status", "verdict", "finished", "attention", "error")
+
+
+def flag_unverified(record):
+    """Never show a claimed outcome root rejected. Keep the claim apart as evidence for the owner."""
+    record["facts_unverified"] = True
+    record["unverified_outcome"] = {k: record[k] for k in OUTCOME_FIELDS if k in record}
+    record.pop("error", None)
+    record.update(status="done", verdict="needs attention", attention=UNVERIFIED_ACTION)
+
+
 def clear_pending(job, *, refused=False):
     """Retire the marker only for this snapshot. Keep any concurrent Retry fields."""
     from devjobs import dev_jobs as dj
@@ -214,7 +227,7 @@ def clear_pending(job, *, refused=False):
                 record.pop("facts_pending", None)
                 record.pop("retry_facts", None)
                 if refused:
-                    record["facts_unverified"] = True
+                    flag_unverified(record)
             dj.save_job(current)
 
 
@@ -244,8 +257,8 @@ def repair(jobs):
         if verified:
             terminal_facts(job, repair=True)
         elif verified is False:
-            # A changed terminal outcome cannot invalidate independent, root-confirmed reports.
-            # Never send a finish or use the claimed outcome to authorize work in this case.
+            # Root has no evidence for this outcome, e.g. a failure it never saw. Repair only the
+            # root-confirmed running reports, never send a finish and show the job as needs attention.
             running = dict(job, status="running")
             reports = attest(running, "verify")
             if reports is None:

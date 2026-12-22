@@ -286,10 +286,8 @@ def job_boundary(job, stage):
            "digest": job_digest({k: v for k, v in job.items() if k != "retry_facts"}),
            "reports": report_digest(job)}
     if stage == "arm" and job["loop_state"]["stage"] == "settled":
+        # A settled review is an observed outcome. A failure is only evidence once prepare reports it.
         req["settlement"] = report_digest(dict(job, status="done", finished=job["settled_at"]))
-    elif stage in ("record", "arm"):
-        # If root goes offline before prepare, these exact reports can still close as a failure.
-        req["settlement"] = report_digest(dict(job, status="failed"))
     if stage == "repair" and job["status"] == "done" and job.get("verdict") == "needs attention":
         # A stopped run cannot claim approval from running reports alone.
         req["interrupted"] = report_digest(dict(job, status="running"))
