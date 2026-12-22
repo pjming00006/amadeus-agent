@@ -320,9 +320,29 @@ def cmd_sign(what, stdin, now):
         out = cmd_sign_sub(req, kind, now)
     else:
         trace.trace(job=job_id_of(req))
+        # Only the bridge itself queues Retry and Sync taps. The grant below still checks
+        # every field of an automatic review. A manual continuation needs a live owner turn.
+        if (req.get("continues") and kind != grants.SUB_KIND and turn.sudo_caller() != turn.bridge_main_pid()
+                and not owner_chat_turn()):
+            raise Refused("only the owner's chat turn can continue a job")
         out = sign_review(req, kind, now) if kind == grants.SUB_KIND else signed.sign_job(load_key(), req, kind, now)
         files.ensure_dir(SECRETS_DIR)
         with approval.Lock(CHECKED_LOCK):
+            if "owner_continue" in req:
+                source = read_kept_job(req["owner_continue"])
+                if not owner_chat_turn() or not source or source.get("review_only") or source.get("sync"):
+                    raise Refused("cannot verify the original development job. Check the PR and specify a new task")
+                prior = source.get("continues") or {}
+                target = req.get("continues") or {}
+                branch = prior.get("branch") if prior else signed.job_branch(source)
+                if (not source.get("trace_id") or source["trace_id"] != req.get("source_trace_id")
+                        or not isinstance(target, dict) or not isinstance(req.get("target_repo"), str)
+                        or not signed.matches_job_repo(source, req["target_repo"])
+                        or any(source.get(k) != req.get(k) for k in ("repo", "task", "title", "keep_hold"))
+                        or not loop_events.pr_number(target.get("pr"))
+                        or (prior.get("pr") and prior["pr"] != target["pr"])
+                        or (branch and branch != target.get("branch"))):
+                    raise Refused("the job changed. Check agent-dev status again")
             prune_kept_jobs(now)
             keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
@@ -651,14 +671,18 @@ def cmd_control_job(stdin, now, *, take):
     trace.trace(job=jid)
     with approval.Lock(CHECKED_LOCK):
         seen = checked_jobs()
-        job = read_kept_job(jid)
+        kept, _ = kept_job_file(jid)
+        if not take and kept and (kept.get("finished") or kept.get("loop_closed")):
+            raise Refused("the job has ended. Check agent-dev status again")
+        job = kept and kept["job"]
         if not job and not take and isinstance(req.get("queued"), dict):
             # The Retry copy may already have expired before the owner sent the command.
             job = req["queued"]
             if signed.check_job(load_key(), job, now, seen) != jid:
                 raise Refused("no matching queued job")
             keep_job(job, job["signed"]["iat"])
-        if not job or not job.get("trace_id") or job["trace_id"] != req.get("trace_id"):
+        if (not job or not job.get("trace_id") or job["trace_id"] != req.get("trace_id")
+                or ("repo" in req and req["repo"] != job.get("repo"))):
             raise Refused("no matching signed job")
         path, control = job_control(jid)
         if control and control.get("trace_id") != job["trace_id"]:

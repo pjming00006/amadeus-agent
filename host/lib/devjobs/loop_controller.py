@@ -19,6 +19,9 @@ def lineage(job, jobs):
     jid = job["id"]
     parent = job.get("continuation_of")
     key = pr_key(job)
+    if not key and job.get("owner_continue"):
+        # The explicit command already selected a known PR under the claim lock.
+        key = pr_key(dict(job, pr_number=(job.get("continues") or {}).get("pr")))
     if not job.get("continues") or (not parent and (mode(job) != "development" or not key)):
         return jid
     roots = set()

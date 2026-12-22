@@ -78,6 +78,22 @@ def sub_event_code(value):
     return value if isinstance(value, str) and value in SUB_EVENTS else "other"
 
 
+FINISH_PHASES = ("ended", "exhausted", "stopped", "unpublished")
+
+
+def finish_fields(req):
+    """Only the worker supplies these fields, with a terminal job event."""
+    out = {}
+    for key in ("head", "reviewed_head", "phase"):
+        value = req.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not (value in FINISH_PHASES if key == "phase" else signed.GIT_OID(value)):
+            return None
+        out[key] = value
+    return out
+
+
 def checked_meta(req):
     """The caller's pr / round / verdict / findings when well-formed. -> (dict, None) or (None, the bad field)."""
     out = {}
@@ -89,7 +105,10 @@ def checked_meta(req):
         if check(value) is None:
             return None, key
         out[key] = value
-    return out, None
+    finish = finish_fields(req)
+    if finish is None:
+        return None, "finish"
+    return {**out, **finish}, None
 
 
 def checked_origin(chat, conv):
@@ -226,7 +245,7 @@ def job_finish(ev):
     d = ev.get("details") or {}
     return {"id": f"finish:{ev['request_id']}", "kind": "job_finish", "ts": ev.get("ts"), "job": ev["request_id"],
             "repo": d.get("repo"), "pr": pr_number(d.get("pr")) or pr_number(d.get("continues")),
-            "outcome": ev.get("outcome"), "head": None, "round": round_value(d.get("round")),
+            "outcome": ev.get("outcome"), "head": None, **(finish_fields(d) or {}), "round": round_value(d.get("round")),
             "verdict": d.get("verdict"), "findings": count(d.get("findings")), "trace_id": d.get("trace_id")}
 
 
@@ -257,7 +276,7 @@ def job_details(kept_job, meta, trace_id):
     continues = pr_number((job.get("continues") or {}).get("pr")) if isinstance(job.get("continues"), dict) else None
     details = {**job_origin(job), "repo": repo_of(job), "pr": meta.get("pr") or pr_number(job.get("pr_number")),
                "continues": continues, "round": meta.get("round"), "verdict": meta.get("verdict"),
-               "findings": meta.get("findings"), "trace_id": trace_id}
+               "findings": meta.get("findings"), "trace_id": trace_id, **(finish_fields(meta) or {})}
     return {k: v for k, v in details.items() if v is not None}
 
 
@@ -322,7 +341,9 @@ def feed_item(ev):
         return {"src": "job", "rid": rid, "key": f"job:{rid}", "drop": True}  # it left the queue: no Feed entry
     if is_job_event(ev) and rid and ev.get("outcome") in JOB_WORDS:
         return {"src": "job", "rid": rid, "key": f"job:{rid}", "word": JOB_WORDS[ev["outcome"]],
-                "pr": pr_number(d.get("pr"))}
+                "pr": pr_number(d.get("pr")) or pr_number(d.get("continues")), "repo": repo_of(d),
+                "outcome": verdict_code(d.get("verdict")), "round": round_value(d.get("round")),
+                "findings": count(d.get("findings")), **(finish_fields(d) or {})}
     if not is_sub_event(ev) or not rid:
         return None
     if ev["action"] == "unsubscribe":

@@ -7,16 +7,13 @@ current state: a slower event turn must never roll the board back to an older re
 
 import host_config
 from board import store
-from devjobs import loop_content
+from devjobs import dev_job_cards, loop_content
 from tracing import tracing
 
 EVENTS = {"subscribed": "subscribed", "push": "new commits", "ready": "ready for review",
           "merged": "merged", "closed": "closed", "ended": "job ended without a PR"}
 ENDINGS = {"merged": "merged", "closed": "closed", "revoked": "revoked", "cancelled": "cancelled",
            "session_gone": "session gone", "no_pr": "no PR", "unverified": "unverified"}
-RESULTS = {"approve": "approved", "changes": "findings left",
-           "clean": "merges cleanly", "needs attention": "needs attention", "failed": "job failed",
-           "accepted": "accepted with follow-ups"}
 
 
 def result_head(job):
@@ -68,9 +65,13 @@ def words(event, *, board=False):
         return "development step published"
     if kind in ("job", "review_completed"):
         result = event.get("outcome")
-        outcome = RESULTS.get(result, "job ended")
+        outcome = dev_job_cards.result_words(event)
+        if result == "failed":
+            outcome = "job failed"
         rnd, count = event.get("round"), event.get("findings")
         label = f"review round {rnd}" if type(rnd) is int else "merge review" if rnd == "merge" else "review"
+        if (rnd or count) and outcome == "review approved":
+            outcome = "approved"  # the round label already says review
         if type(count) is int and count > 0:
             findings = f"{count} finding{'s' if count != 1 else ''}"
             outcome = findings if result == "changes" else f"{findings}, {outcome}"

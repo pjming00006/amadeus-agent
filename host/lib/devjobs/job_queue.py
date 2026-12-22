@@ -60,7 +60,7 @@ def job_action(job, action, outcome, reason=None, **meta):
 def note_activity(job, event):
     """Have root record the job's queued / done / failed in the activity log (ra_common/loop_events.py: the one
     record the Feed reads). Best effort: a problem is logged and traced (dev_job.activity), never stops the job."""
-    from devjobs import loop_content
+    from devjobs import dev_job_cards as cards, loop_content
     from ra_common import loop_events
     try:
         meta = {}
@@ -68,6 +68,8 @@ def note_activity(job, event):
             summary, pr = loop_content.summary(job), job.get("pr_number")
             meta = {"pr": loop_events.pr_number(pr), "round": summary["round"], "findings": summary["findings"],
                     "verdict": loop_events.verdict_code("failed" if event == "failed" else job.get("verdict"))}
+            if job.get("loop_state") or job.get("review_rounds"):
+                meta.update(cards.finish_fields(job))
         _, problem, refused = turn_record.note_job(job["id"], event, trace_id=job.get("trace_id"), **meta)
     except Exception as exc:  # noqa: BLE001 (the log never decides what a job does)
         problem, refused = type(exc).__name__, False
@@ -212,7 +214,13 @@ def request_control(job_id, rounds):
             job = dj.load_job(job_id)
             if (job.get("id") != job_id or job.get("status") not in ("queued", "running")
                     or job.get("finishing")):
-                raise ValueError("the job has finished or is stopping")
+                raise ValueError("the job has finished or is stopping. Check agent-dev status again.")
+            if job.get("repo"):
+                from devjobs import loop_status
+                selected = loop_status.resolve(dj.list_jobs(), job_id, write=True)
+                if (not selected.active or selected.job.get("finishing")
+                        or any(job.get(k) != selected.job.get(k) for k in ("trace_id", "repo", "status"))):
+                    raise ValueError(loop_status.STALE)
             if not job.get("trace_id"):
                 raise ValueError("missing job trace")
             _, problem, refused = turn_record.control_job(job, rounds, trace_id=tracing.current_trace_id())

@@ -41,6 +41,18 @@ def github_repo_from_url(url):
     return m.group(1)
 
 
+def target_repo(repo_dir, expected):
+    """Bind a continuation to the same origin, even for a clone without webhooks."""
+    from ra_common import instance_switches
+    try:
+        url = git(repo_dir, "remote", "get-url", "origin")
+        if instance_switches.matches_github_repo(url, expected):
+            return expected
+    except (OSError, JobError, subprocess.TimeoutExpired, ValueError):
+        pass
+    raise JobError("The clone changed or is unavailable. Check its GitHub origin.", reason="pr_head_changed")
+
+
 def subscription_repo(repo_dir):
     """The allowed GitHub owner/name for this clone. Never include the remote URL in an error."""
     from ra_common import instance_switches, signed

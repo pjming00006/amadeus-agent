@@ -117,7 +117,7 @@ def finished_before_open(job, facts):
 def terminal_without_pr(kept, job):
     """Only the signed job binding can end without a PR. Never take finality from a queued event."""
     return bool(job and kept["bind"].get("job") == job.get("id") and job.get("repo") == kept["repo"]
-                and (job.get("expected_repo") or kept["full_name"]).lower() == kept["full_name"].lower()
+                and ra_signed.matches_job_repo(job, kept["full_name"])
                 and not (ra_signed.bound_pr(kept) or kept.get("initial") or job_pr(job))
                 and job.get("status") in ("done", "cancelled", "failed"))
 
@@ -140,7 +140,7 @@ def verify_branch_job(kept, candidate, job, trace_id):
     if (not job or job.get("status") not in ("running", "done", "failed", "cancelled")
             or (job.get("status") == "running" and job_pr(job) != number)
             or job.get("repo") != kept["repo"] or candidate.get("branch") != branch
-            or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()
+            or not ra_signed.matches_job_repo(job, kept["full_name"])
             or (job.get("branch") or (job.get("continues") or {}).get("branch")) != branch
             or type(number) is not int or not 0 < number < 10**9 or (job_pr(job) and job_pr(job) != number)):
         raise Refused("wrong_pr", "the worker match does not belong to this job and branch")

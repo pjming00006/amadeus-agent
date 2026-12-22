@@ -32,6 +32,13 @@ its original conversation. [`pr_sub_turns.py`](../host/lib/devjobs/pr_sub_turns.
 for read-only `prsub` turns. Full review findings come from the job's own record through
 [`loop_content.py`](../host/lib/devjobs/loop_content.py). See [delivery](architecture/pr-subscriptions.md#delivery).
 
+## Internal development loop
+
+A development job and its linked continuations share the first job's ID. Each run has its own
+job ID, profile and round limit. From any owner chat, `agent-dev status ID` follows the loop.
+Controls name the exact job. The loop runs independently of Subscriptions and the Open loops board.
+See [owner controls](architecture/dev-jobs.md#background-dev-jobs).
+
 ## Loop events
 
 The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed
@@ -45,7 +52,8 @@ They hold codes, IDs and counts; the findings they point at stay in the job's re
 
 - What happened recently in other chats? → **Feed**, included in enabled owner chats when there are updates.
 - What's unfinished, waiting or off limits? → **Open loops** in owner turns. Run `loops list` for all items.
-- How is this PR doing? → **PR Subscription Feed**, delivered only to the subscribing conversation.
+- Where does a development PR stand? → `agent-dev status --repo NAME --pr N` from any owner conversation.
+- What changed on a followed PR? → **PR Subscription Feed**, delivered to the subscribing conversation.
 - What was said earlier? → Search [`recall`](architecture/chat-channels.md#searching-transcripts-recall) for 90 days of owner messages and delivered replies, without tool output.
 - What did the owner approve or what actually happened? → Check [`activity`](architecture/activity-log.md), a source for the Feed.
 - Which decisions and preferences should last? → Keep them in [agent memory](setup/memory.md).

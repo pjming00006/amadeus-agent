@@ -37,7 +37,7 @@ PR_FACTS = loop_events.PR_FACTS
 PROGRESS = ("dev_completed", "review_completed")
 REPLAY_WAIT = 3600  # a replayed fact root hasn't written yet is waited for this long, then left out
 DELIVERY_FIELDS = ("kind", "job", "pr", "changes", "head", "old", "pushes", "last", "result", "round", "stage",
-                   "outcome", "findings")
+                   "outcome", "findings", "reviewed_head", "phase")
 
 
 def trace_for(fid, sub_id):
@@ -179,13 +179,19 @@ def progress_event(sub, f, job):
     return ev
 
 
+def finish_summary(f):
+    return {"outcome": (f.get("verdict") or "unknown").replace("_", " "), "round": f.get("round"),
+            "findings": f.get("findings"), "phase": f["phase"], "reviewed_head": f.get("reviewed_head")}
+
+
 def job_event(sub, f, job):
     if job is None or job["id"] in sub.get("jobs", []):
         return None
     result = core.job_result(job)
     if not result:
         return None
-    head = job["finished_head"] if "finished_head" in job else core.branch_head(job)
+    head = f.get("head") if f.get("phase") else (
+        job["finished_head"] if "finished_head" in job else core.branch_head(job))
     had_pr = bool(sub.get("pr"))
     old, pushes = core.record_job_head(sub, job, head)
     if sub.get("pr") and not had_pr:
@@ -194,7 +200,7 @@ def job_event(sub, f, job):
     sub.setdefault("jobs", []).append(job["id"])
     return {"fact": f["id"], "facts": [f["id"]], "kind": "job", "result": result, "job": job["id"],
             "head": head or old, "old": old, "pushes": pushes, "last": no_pr, "origin": f.get("trace_id"),
-            **loop_content.summary(job)}
+            **(finish_summary(f) if f.get("phase") else loop_content.summary(job))}
 
 
 def advance(sub, facts, effects, now=None):
@@ -275,6 +281,8 @@ def event_of(sub, facts):
             ev.update(outcome=verdict.replace("_", " ") if verdict else "unknown", findings=primary.get("findings"))
     else:
         ev.update(kind="job", job=primary["job"])
+        if primary.get("phase"):
+            ev.update(finish_summary(primary), head=primary.get("head"))
     return ev
 
 

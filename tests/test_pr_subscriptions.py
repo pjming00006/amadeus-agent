@@ -1948,6 +1948,24 @@ class ProgressTest(Base):
         self.assertIn("All review rounds used", self.calls[-1]["text"])
         self.assertEqual(self.events(sid), [])
 
+    def test_finish_uses_event_budget_and_head_with_full_findings(self):
+        sid = self.active()
+        report = {"round": 1, "head": HEAD_A, "verdict": "changes", "findings": ["full private finding"]}
+        job = failed_job(status="done", pr_number=7, round=1, review_rounds=1, verdict="changes",
+                         review_reports=[report], review_commit=HEAD_A, finished_head=HEAD_A)
+        self.end_job(job)
+        dev_jobs.save_job(dict(job, review_rounds=4, finished_head=HEAD_B))
+        self.gh.prs[7] = pr(head=HEAD_B)
+        event, = self.events(sid)
+        self.assertEqual((event["phase"], event["head"]), ("exhausted", HEAD_A))
+        self.deliver("Check the remaining finding.")
+        text = self.calls[-1]["text"]
+        for word in ("All review rounds used", "full private finding", f"Earlier head: {HEAD_A[:7]}",
+                     f"Current PR head: {HEAD_B[:7]}"):
+            self.assertIn(word, text)
+        self.assertNotIn("full private finding", json.dumps(self.activities()))
+        self.assertEqual(self.events(sid), [])
+
     def test_revocation_drops_queued_progress_and_ignores_later_steps(self):
         job = failed_job(status="running", pr_number=7)
         with mock.patch.object(dev_jobs, "git", return_value=HEAD_A):

@@ -29,7 +29,7 @@ one of these, read its file first:
   tasks.md and then todos.md. The owner confirms with a tap. A to-do gives the owner a card with Clear
   and runs no agent. For a check-back for yourself, read followups.md.
 - `agent-tasks checkin`: read checkins.md when the owner mentions a dated plan worth asking about.
-- `agent-dev`: background coding jobs that open a PR: dev-jobs.md
+- Background coding jobs, PR progress and owner controls in any chat, `agent-dev`. Read dev-jobs.md
 - Inspect routing and profiles or propose changes for owner approval with `sudo ra-routes`. Read routing.md
 - View settings or request an owner-directed change with `sudo ra-settings`: settings.md
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,

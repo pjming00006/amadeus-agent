@@ -1,0 +1,181 @@
+"""Resolve a controller snapshot for an owner request. Feed events never select a job."""
+
+from dataclasses import dataclass
+
+from devjobs import dev_job_cards as cards, dev_job_gates as gates, dev_job_leases as leases
+from devjobs import loop_controller, loop_facts
+from devjobs.pr_sub_binding import job_pr
+from ra_common import loop_events, signed
+
+ACTIVE = ("running", "queued")
+AMBIGUOUS = "multiple loops match. Check agent-dev list and specify a job ID."
+CONFLICT = "conflicting jobs on this PR. Check agent-dev list before changing a job."
+STALE = "the target changed. Check agent-dev status again before acting."
+
+
+def root_id(job, jobs):
+    # A queued continuation has no controller yet. Project the same lineage as record_pr
+    # without editing the signed queue or treating a branch name alone as a PR.
+    if job.get("loop_id") and job["loop_id"] != job["id"]:
+        return job["loop_id"]
+    if job.get("continues") and not job.get("pr_number") and (
+            job.get("continuation_of") or job_pr(job)):
+        return loop_controller.lineage(dict(job, pr_number=job_pr(job)), jobs)
+    return job.get("loop_id") or job["id"]
+
+
+@dataclass(frozen=True)
+class Target:
+    loop: str
+    job: dict
+    history: list
+    pr: int | None
+    remote: str | None
+
+    @property
+    def active(self):
+        return self.job["status"] in ACTIVE
+
+    def observation(self):
+        if not self.pr:
+            return {}, None
+        repo = self.job["repo"]
+        seen = loop_facts.load_state()["prs"].get(f"{repo}#{self.pr}", {})
+        gate = gates.pr_status(gates.load(), (repo, self.pr))
+        return seen, gate if gate in ("merged", "closed") else seen.get("state") or gate
+
+    def continuation(self, jobs):
+        if self.active:
+            raise ValueError("a job is still active. Wait for its result or stop it first.")
+        if not self.pr or loop_controller.mode(self.job) != "development":
+            raise ValueError("choose a development job with a PR. Check agent-dev list.")
+        if not self.remote or not self.job.get("task") or not self.job.get("trace_id"):
+            raise ValueError("missing job identity or task. Check the PR and use start with an explicit task.")
+        if self.observation()[1] in ("merged", "closed"):
+            raise ValueError("the PR is closed. Check its state before starting more work.")
+        if resolve(jobs, repo=self.job["repo"], pr=self.pr).loop != self.loop:
+            raise ValueError(STALE)
+
+
+def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
+    """Reads follow an old ID. Writes always name the exact active or latest job."""
+    if jid is not None:
+        if repo is not None or pr is not None or not signed.JOB_ID(jid):
+            raise ValueError("use one loop or job ID, or --repo NAME --pr N.")
+    elif not (repo and signed.REPO_NAME(repo) and loop_events.pr_number(pr)):
+        raise ValueError("use a loop or job ID, or both --repo NAME and --pr N.")
+
+    roots = {j["id"]: root_id(j, jobs) for j in jobs}
+    if jid is not None:
+        matches = {root for key, root in roots.items() if jid in (key, root)}
+    else:
+        matches = {roots[j["id"]] for j in jobs if j.get("repo") == repo and job_pr(j) == pr
+                   and loop_controller.mode(j) == "development"}
+    if not matches:
+        raise ValueError("no matching loop. Check agent-dev list for the repo and job ID.")
+    if len(matches) != 1:
+        raise ValueError(AMBIGUOUS)
+    loop = matches.pop()
+    history = [j for j in jobs if roots[j["id"]] == loop]
+    repos = {j.get("repo") for j in history}
+    numbers = {n for j in history for n in (j.get("pr_number"), (j.get("continues") or {}).get("pr")) if n}
+    remotes = {name.lower(): name for j in history for name in
+               (j.get("github_repo"), j.get("expected_repo"), j.get("target_repo")) if name}
+    if (not signed.JOB_ID(loop) or len(repos) != 1 or not loop_events.repo_of(history[0])
+            or len(numbers) > 1 or any(not loop_events.pr_number(n) for n in numbers) or len(remotes) > 1
+            or any(j.get("status") not in (*ACTIVE, "done", "failed", "cancelled") for j in history)):
+        raise ValueError("inconsistent loop identity. Check the repo and job IDs in agent-dev list.")
+    number = next(iter(numbers), None)
+    active = [j for j in history if j["status"] in ACTIVE]
+    if len(active) > 1:
+        raise ValueError(CONFLICT)
+    # Older stamps have only second precision. Never break a tie by directory order.
+    parents = {j.get("continuation_of") or j.get("owner_continue") for j in history}
+    latest = active or [j for j in history if j["id"] not in parents]
+    if not latest:
+        raise ValueError(STALE)
+
+    def order(record):
+        return (record.get("finished") or "", record.get("lease_decided_at") or 0, record.get("created") or "")
+
+    newest = max(map(order, latest))
+    candidates = [j for j in latest if order(j) == newest]
+    if len(candidates) != 1:
+        raise ValueError("cannot identify the latest job. Check agent-dev list and the PR.")
+    job = candidates[0]
+    if write:
+        if jid != job["id"]:
+            raise ValueError(STALE)
+        if any(other["id"] != jid and other["status"] in ACTIVE and leases.same_pr(job, other)
+               for other in jobs):
+            raise ValueError(CONFLICT)
+    return Target(loop, job, history, number, next(iter(remotes.values()), None))
+
+
+def queue_continuation(target, job):
+    from devjobs import dev_jobs as dj, job_queue
+    try:
+        remote = dj.dev_job_git.target_repo(dj.WORKSPACE / job["repo"], target.remote)
+    except dj.JobError as exc:
+        raise ValueError(str(exc)) from None
+    job.update(owner_continue=target.job["id"], source_trace_id=target.job["trace_id"], target_repo=remote)
+    with job_queue.job_claim_lock():
+        jobs = dj.list_jobs()
+        current = resolve(jobs, target.job["id"], write=True)
+        current.continuation(jobs)
+        if (current.loop != target.loop or current.pr != target.pr or current.remote != target.remote
+                or any(current.job.get(k) != target.job.get(k)
+                       for k in ("repo", "trace_id", "task", "title", "branch", "keep_hold", "status"))):
+            raise ValueError(STALE)
+        dj.queue_job(job, locked=True)
+
+
+def status(target, jobs):
+    from devjobs import dev_jobs as dj
+
+    job = dj.with_control_status(target.job)
+    seen, pr_state = target.observation()
+    label = "Active" if target.active else "Latest"
+    repo = job["repo"] + (f" #{target.pr}" if target.pr else " · no PR yet")
+    history = sorted(target.history, key=lambda j: (j is target.job, j.get("finished", "")), reverse=True)
+    last = next((j for j in history if cards.job_head(j)), job)
+    head = cards.job_head(last)
+    finished = cards.parse_time(last.get("finished"))
+    if seen.get("head") and (not head or (finished and seen.get("at", 0) >= finished.timestamp())):
+        head = seen["head"]
+    review = None
+    for record in history:
+        if record.get("facts_unverified"):
+            break
+        if review := cards.last_review(record):
+            break
+    stage, actor = cards.progress(job)
+    if job["status"] == "queued":
+        _, waits = dj.startable(jobs, leases.mem_available_mb())
+        if wait := waits.get(job["id"]):
+            actor = wait if wait.startswith("Blocked: ") else f"waiting for {wait}"
+    if pr_state in ("merged", "closed"):
+        repo += " · PR merged" if pr_state == "merged" else " · PR closed without merging"
+        if not target.active and job.get("verdict") != "needs attention" and not job.get("facts_unverified"):
+            actor = "no further steps"
+    elif (job["status"] == "done" and job.get("verdict") == "approve" and review and head and review[1]
+          and head != review[1] and not job.get("facts_unverified")):
+        stage, actor = "earlier review approved", "owner requests review of the new head"
+    lines = [f"Loop: {target.loop} · {label} job: {job['id']} · {repo}",
+             f"Stage: {stage} · round {cards.round_label(job)} · Next: {actor}"]
+    if target.active and (pending := cards.pending_control(job)):
+        lines.append(pending)
+    if job.get("facts_pending"):
+        lines.append("Activity update pending")
+    if not target.active and job.get("pending_push"):
+        lines.append("Push unconfirmed. Check the PR and saved worktree.")
+    words = "none recorded"
+    if review:
+        verdict, reviewed, local = review
+        words = f"{verdict} at {cards.short_head(reviewed)}"
+        if local:
+            words += " (unpublished)"
+        if head and reviewed and reviewed != head:
+            words += " (older head)"
+    lines.append(f"Last known head: {cards.short_head(head)} · Last review: {words}")
+    return "\n".join(lines)

@@ -93,8 +93,7 @@ class RootBase(unittest.TestCase):
 
 class NoteJobTest(RootBase):
     def test_job_feed_parity_with_the_job_records(self):
-        """Before: '[Feed since 01:00: 01:59 job m1lke7 done (PR #125) in a group]' from the job files, the queued
-        job left out in its own conversation."""
+        """Only the event's verdict and signed origin reach other conversations."""
         self.keep("m1lke7", chat_id=GROUP, origin={"conv_id": "0a0b0c0d"})
         self.keep("abc123", origin={"conv_id": "aaaa0001"})
         self.clock = T0 - 900
@@ -106,15 +105,32 @@ class NoteJobTest(RootBase):
         self.clock = T0 - 30
         self.call(self.rt.cmd_note_job, id="abc123", event="queued")
         self.clock = T0
-        self.assertEqual(self.digest("aaaa0001"), "[Feed since 01:00: 01:59 job m1lke7 done (PR #125) in a group]")
+        self.assertEqual(self.digest("aaaa0001"), "[Feed since 01:00: 01:59 job m1lke7 review approved (r #125) in a group]")
         self.assertEqual(self.digest("other"),
-                         "[Feed since 01:00: 01:59 job abc123 queued · 01:59 job m1lke7 done (PR #125) in a group]")
+                         "[Feed since 01:00: 01:59 job abc123 queued · 01:59 job m1lke7 review approved (r #125) in a group]")
         done = [ev for ev in self.events() if ev["action"] == "finish"][0]
         self.assertEqual((done["source"], done["outcome"], done["actor"], done["request_id"], done["subject"]),
                          ("job", "done", "system", "m1lke7", "r #125"))
         self.assertEqual(done["details"], {"chat": GROUP, "conv": "0a0b0c0d", "repo": "r", "pr": 125, "round": 2,
                                            "verdict": "approve", "findings": 0, "trace_id": "t_00000000aaaaaaaa"})
         self.assertNotIn("Private", json.dumps(self.events()))
+
+    def test_review_summary_uses_the_event_heads_without_reading_jobs(self):
+        self.keep("early1", chat_id=GROUP, origin={"conv_id": "0a0b0c0d"})
+        self.ran("early1")
+        request = dict(id="early1", event="done", pr=7, round=2, verdict="approve", findings=1,
+                       head="b" * 40, reviewed_head="a" * 40, phase="ended")
+        for field in ("head", "reviewed_head", "phase"):
+            self.refused(self.rt.cmd_note_job, **{**request, field: "private finding"})
+        self.call(self.rt.cmd_note_job, **request)
+        with mock.patch.object(dev_jobs, "list_jobs", side_effect=AssertionError), \
+                mock.patch.object(dev_jobs, "load_job", side_effect=AssertionError):
+            text = self.digest("other")
+        self.assertIn("job early1 earlier review approved at aaaaaaa (r #7)", text)
+        self.assertNotIn("merged", text)
+        finish = loop_events.job_finish(self.events()[-1])
+        for field in ("head", "reviewed_head", "phase", "round", "findings"):
+            self.assertEqual(finish[field], request[field])
 
     def test_failed_and_continuations(self):
         self.keep("cont01", chat_id=OWNER, origin={"conv_id": "aaaa0001"}, continues={"pr": 9, "branch": "agent/x"})
@@ -125,7 +141,7 @@ class NoteJobTest(RootBase):
         self.assertEqual(queued["details"]["continues"], 9)
         self.assertNotIn("pr", queued["details"], "the Feed shows a PR once the job has one")
         self.assertEqual((failed["outcome"], unsigned["details"]), ("failed", {"verdict": "failed"}))
-        self.assertEqual(self.digest("other"), "[Feed since 01:00: 02:00 job cont01 failed here (another conversation)"
+        self.assertEqual(self.digest("other"), "[Feed since 01:00: 02:00 job cont01 failed (r #9) here (another conversation)"
                                                " · 02:00 job nosig1 failed]")
 
     def test_queued_only_once_only_signed_and_only_before_it_ran(self):
@@ -209,7 +225,7 @@ class QueueExitTest(RootBase):
         self.clock = T0 + 120
         self.call(self.rt.cmd_note_job, id="run001", event="done", pr=12, trace_id=job["trace_id"])
         self.feed(st, seen)
-        self.assertEqual(self.line(st, "late0001"), "[Feed since 01:00: 02:02 job run001 done (PR #12) here "
+        self.assertEqual(self.line(st, "late0001"), "[Feed since 01:00: 02:02 job run001 done (r #12) here "
                                                     "(another conversation)]")
         self.assertNotIn("Private", json.dumps(self.events()))
 

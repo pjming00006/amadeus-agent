@@ -523,7 +523,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
                          kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id,
                          after=kept.get("after"), keep_hold=kept.get("keep_hold"), review_only=kept.get("review_only"),
                          expected_head=kept.get("expected_head"), expected_repo=kept.get("expected_repo"),
-                         max_rounds=kept.get("max_rounds"),
+                         max_rounds=kept.get("max_rounds"), target_repo=kept.get("target_repo"),
                          **dj.route_fields(kept))
         try:
             dj.queue_job(new, trace_id=trace_id)

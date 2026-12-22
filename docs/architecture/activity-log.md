@@ -143,9 +143,13 @@ details root writes and how readers take them.
   Subscription, never from the request. The caller passes only fixed codes, ids and counts, which root checks:
   `pr`, `round` (0-99 or `merge`), `verdict` (approve, changes, clean, needs_attention, accepted, failed, pr_wait,
   unknown), `findings` (a count). A queued job's PR (`pr` once it has one, `continues` for a continuation) comes
-  from root's copy too. No titles, tasks, notes, PR text or findings.
+  from root's copy too. On finish the worker can include the last known `head`, `reviewed_head`
+  and `phase` (ended, exhausted, stopped or unpublished). Root checks commit IDs and phase codes.
+  No titles, tasks, notes, PR text or findings.
 - **The Feed** takes a job's queued / done / failed and a Subscription's start, delivered events and ending
-  (only when its card had gone out) from these lines (`loop_events.feed_item()`), with the words it always used.
+  (once its card went out) from these lines (`loop_events.feed_item()`). Job summaries use the
+  outcome and reviewed commit at event time. The PR Subscription Feed uses the same outcome
+  and includes the full matching findings. Neither Feed requests an extra turn to check status.
   A merge or close and the ending after it share one entry. A job's `start` or the owner's stop only takes its
   queued entry out (`chat_elsewhere.drop()`), for every conversation, also one that reads the Feed later; nothing
   shows until it's done or failed. `chat_decisions` tells two Subscription events in one second apart by their own
@@ -165,7 +169,7 @@ details root writes and how readers take them.
 - **Readers.** A Subscription reads the facts after its cursor (`pr_sub_feed.py`, see
   [Subscriptions](pr-subscriptions.md#events)); `activity --repo NAME --pr N` lists every line about one PR,
   including the lines of jobs linked to it (`loop_events.about_pr()`: a job line naming the PR or a `job_pr`
-  fact). The Feed's words don't change: facts aren't Feed items.
+  fact). Individual facts stay out of the ordinary Feed.
 - **Content.** `host/lib/devjobs/loop_content.py` reads what a line points at: `report(job, round, head)` from the
   job's `review_reports`, which keeps every round (a later round never drops an earlier one), `step(job, round,
   head)` from its `step_reports` (each published step's summary and check), and `reviews(job)`, the latest full
