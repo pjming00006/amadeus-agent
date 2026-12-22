@@ -71,6 +71,7 @@ and search files. The other commands you may run are `git diff`, `git log`, `git
 - When the runner supplies a review policy, report the facts for each finding:
   - `effect`: `security` (including privacy or approval bypass), `duplicate_or_skipped_execution` (an
     unauthorized repeat or skipped authorized side effect), `data`, `functional`, `observability` or `docs`.
+    Use `slow_test` for a test timing warning only when the supplied policy defines that effect.
   - `trigger`: `normal` for ordinary use or expected errors, `rare` otherwise. Use `owner_only_rare`
     when the supplied policy defines it and the rare trigger requires the owner's own action on their
     host. Use `normal` or `rare` if a third party, web content, email, repo content or another agent can

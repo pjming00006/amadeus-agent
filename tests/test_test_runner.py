@@ -113,6 +113,7 @@ class TestRunnerTest(unittest.TestCase):
         self.assertEqual(summary["passed"], 1)
         self.assertEqual(summary["failed"], [])
         self.assertEqual(summary["errors"], [])
+        self.assertEqual(summary["over_budget"], [])
         self.assertEqual(list(timings), ["test_one.Cases.test_pass"])
         self.assertGreater(timings["test_one.Cases.test_pass"], 0)
         self.assertGreaterEqual(summary["duration_s"], timings["test_one.Cases.test_pass"])
@@ -120,6 +121,37 @@ class TestRunnerTest(unittest.TestCase):
         self.assertIn("private stdout", run.stdout)
         self.assertNotIn("private stdout", self.results.read_text())
         self.assertNotIn("private stdout", json.dumps(summary))
+
+    def test_budget_warnings_include_every_slow_case_without_failing(self):
+        # Drive only the runner's timer. Include a case exactly on the boundary
+        # and enough long names to exceed both the top 20 and the line limit.
+        names = [f"test_slow_{i:02d}_{'x' * 180}" for i in range(22)]
+        self.write_module("test_times", f"""
+            import __main__
+            import types
+            import unittest
+
+            marks = range(5, 6 + 6 * {len(names)}, 6)
+            ticks = iter([0, 0] + [t for mark in marks for t in (mark, mark)])
+            __main__.time = types.SimpleNamespace(perf_counter=ticks.__next__)
+            class Cases(unittest.TestCase):
+                def test_boundary(self):
+                    pass
+            for name in {names!r}:
+                setattr(Cases, name, lambda self: None)
+        """)
+        run = self.run_command(sys.executable, "-m", "scripts.test_runner")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        line = run.stdout.splitlines()[-1]
+        self.assertTrue(line.startswith(PREFIX))
+        summary = json.loads(line[len(PREFIX):])
+        report = json.loads(self.results.read_text())
+        self.assertEqual(summary["budget_s"], 5)
+        expected = [{"id": f"test_times.Cases.{name}", "s": 6} for name in names]
+        self.assertEqual(summary["over_budget"], expected)
+        self.assertEqual(report["over_budget"], expected)
+        warnings = [line for line in run.stdout.splitlines() if line.startswith("Warning: ")]
+        self.assertEqual(warnings, [f"Warning: {entry['id']} took 6 s (budget 5 s)" for entry in expected])
 
     def test_failure_keeps_console_and_exit_status(self):
         self.write_module("test_outcomes", """

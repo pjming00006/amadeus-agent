@@ -8,6 +8,7 @@ trap 'rm -f "$output"' EXIT
 if "$@" >"$output" 2>&1; then
     if [[ $step == unittest ]]; then
         awk '/^Ran [0-9]+ tests? in / { count = $2 }
+             /^Warning: .* took [0-9.]+ s \(budget [0-9.]+ s\)$/ { print }
              /^RA_TEST_SUMMARY / { summary = $0 }
              END {
                  if (count != "") printf "validate ok: %s tests, 0 failures\n", count

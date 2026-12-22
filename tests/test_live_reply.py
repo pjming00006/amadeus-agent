@@ -2097,7 +2097,7 @@ class WrapperTest(GatewayChatHarness):
 
         self.fake("claude", 'cat >/dev/null\ncat "$HOME/events"\n')
         script = (f". '{support.ROOT}/host/lib/common.sh'; . '{support.ROOT}/host/providers/claude/provider.sh'; "
-                  "provider_chat")
+                  f"{support.STDLIB_PYTHON}provider_chat")
         for events in ([note("last", '{"input":{"command":"hidden"}')],
                        [note("last", '{"accessToken":"hidden"}')],
                        [note("last", '{"accessToken":{"type":"main","value":"hidden"}}')],

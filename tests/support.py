@@ -833,6 +833,11 @@ def stub_boto3():
     sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
 
 
+# These offline shell pipelines use only the standard library. Avoid site
+# initialization on every helper launch and keep the AWS SDK out of settings reads.
+STDLIB_PYTHON = 'python3() { command python3 -S "$@"; }; '
+
+
 def write_provider(ra_root, name, body=""):
     """Write <ra_root>/providers/<name>/provider.sh and return its path."""
     path = pathlib.Path(ra_root) / "providers" / name / "provider.sh"

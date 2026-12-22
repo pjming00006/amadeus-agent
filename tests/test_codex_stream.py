@@ -393,12 +393,13 @@ class CodexStreamTest(GatewayChatHarness):
 
     def start(self, provider, session, env, **options):
         account = self.tmp / ("account-" + provider)
-        env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work),
+        # Keep the compaction helper offline even on a configured host.
+        env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work), AWS_REGION="",
                    RA_ACCOUNT_DIR=str(account), CODEX_HOME=str(account), RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"),
                    RA_GPU_TOOL=str(self.gpu), RA_LAUNCH_SETTINGS='{"tool_trace":"on"}',
                    RA_TRACES=str(self.tmp / "traces")) | env
         script = (f". '{support.ROOT}/host/lib/common.sh'; . '{support.ROOT}/host/providers/{provider}/provider.sh'; "
-                  'provider_chat "$1"')
+                  f'{support.STDLIB_PYTHON}provider_chat "$1"')
         return subprocess.Popen(["bash", "-euo", "pipefail", "-c", script, "fixture", session or ""],
                                 env={k: v for k, v in env.items() if v is not None}, text=True,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -408,7 +409,7 @@ class CodexStreamTest(GatewayChatHarness):
     def run_chat(self, provider="codex", session="", scenario="normal", enabled=True, **extra):
         model = {"codex": "model", "local": "local-qwen", "deepseek": "deepseek-flash"}[provider]
         env = dict(RA_TRACE_ID=TRACE, RA_ATTEMPT_ID="t_0123456789abcdff", RA_MODEL=model,
-                   RA_CONV_ID="c0ffee01", RA_REASONING_EFFORT="high", RA_INSTRUCTIONS="hidden instructions",
+                   RA_REASONING_EFFORT="high", RA_INSTRUCTIONS="hidden instructions",
                    RA_IMAGES=str(self.image), RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", SCENARIO=scenario) | extra
         turn = chat_turn.Turn("42", body={"chat_id": 42})
         settings = {"values": {"telegram_streaming": "on" if enabled else "off"}}
@@ -442,7 +443,8 @@ class CodexStreamTest(GatewayChatHarness):
         return json.loads(out)
 
     def check_route(self, provider, scenario="normal"):
-        with self.run_chat(provider, scenario=scenario) as (turn, proc):
+        # Only these end-to-end cases need the extra compaction lookup and window recording.
+        with self.run_chat(provider, scenario=scenario, RA_CONV_ID="c0ffee01") as (turn, proc):
             self.wait_for_draft(proc)
             observed = turn.preview.last[1]
             result = self.finish(proc)
@@ -507,6 +509,7 @@ class CodexStreamTest(GatewayChatHarness):
         self.check_route("codex", "moderation")
 
     def test_restriction_before_flush_clears_only_the_pending_answer(self):
+        self.enterContext(patch.object(telegram_preview, "WORKING_DELAY_S", 0.01))
         start = telegram_preview.Preview.start
         for scenario in ("queued_notice", "queued_item", "queued_completed"):
             self.updates.clear()
@@ -713,6 +716,8 @@ class CodexStreamTest(GatewayChatHarness):
 
         def start(agent, account, session, extra, root, *, legacy_gateway_resume, **options):
             launches.append((agent, account))
+            # Keep the real transport and retry decisions, without looking up compaction on each attempt.
+            extra.pop("RA_CONV_ID", None)
             extra["SCENARIO"] = scenario if len(launches) == 1 else "normal"
             if probe and len(launches) == 1:
                 extra["PROBE_GATEWAY"] = "1"

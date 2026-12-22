@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from support import ROOT
+from support import ROOT, STDLIB_PYTHON
 from test_local_provider import HAVE_SHELL, GatewayChatHarness
 
 import model_capabilities as caps  # noqa: E402
@@ -396,17 +396,17 @@ class CodexChatTest(GatewayChatHarness):
                 if window is None:
                     # The first turn on the new model has no usage to record.
                     write_rollout(self.tmp / ".codex", SESSION, [])
-                self.chat(settings=settings, **chat_env())
+                self.chat(settings=settings, prelude=STDLIB_PYTHON, **chat_env())
                 self.assertEqual(self.args()[self.args().index("-m") + 1], model)
                 if window is not None:
-                    self.chat(settings=settings, **chat_env())
+                    self.chat(settings=settings, prelude=STDLIB_PYTHON, **chat_env())
                 self.assertIn(f"model_auto_compact_token_limit={point}", self.args())
                 report = caps.chat_report(caps.describe(dest, cfg), setting=200_000, path=path, cfg=cfg)
                 self.assertEqual(report.model_context_limit_tokens.value, window)
                 self.assertEqual(report.settings.compaction_threshold_tokens.effective.value, point)
         self.assertEqual(set(self.windows()), {"codex/main/gpt-6.2-sol"})
         write_rollout(self.tmp / ".codex", SESSION, [token_count(150_000, 61_000)])
-        self.chat(settings=settings, RA_MODEL="", **chat_env())
+        self.chat(settings=settings, RA_MODEL="", prelude=STDLIB_PYTHON, **chat_env())
         report = caps.chat_report(caps.describe(dest, cfg), setting=200_000, path=path, cfg=cfg)
         self.assertEqual(report.model_context_limit_tokens.value, 150_000)
         self.assertEqual(report.settings.compaction_threshold_tokens.effective.value, 100_000)

@@ -18,6 +18,7 @@ RESULTS = Path(".build/test-results.json")
 SUMMARY_PREFIX = "RA_TEST_SUMMARY "
 SUMMARY_LIMIT = 4096
 LIST_LIMIT = 20
+TEST_BUDGET_S = 5
 
 
 def test_id(test):
@@ -44,7 +45,7 @@ class TimedResult(unittest.TextTestResult):
 
     def stopTest(self, test):
         elapsed = time.perf_counter() - self.test_started
-        self.durations_by_id[test_id(test)] = round(elapsed, 6)
+        self.durations_by_id[test_id(test)] = elapsed
         super().stopTest(test)
 
     def addSuccess(self, test):
@@ -63,7 +64,8 @@ def summary_line(summary):
             if key != "slowest" and limit < len(items):
                 compact[key].append(f"+{len(items) - limit} more")
         line = SUMMARY_PREFIX + json.dumps(compact, separators=(",", ":"))
-        if len(line) + 1 <= SUMMARY_LIMIT:
+        # Keep every budget warning even when those alone exceed the usual limit.
+        if len(line) + 1 <= SUMMARY_LIMIT or not any(limits.values()):
             return line
         largest = max((key for key in lists if limits[key]), key=lambda key: len(json.dumps(compact[key])))
         limits[largest] -= 1
@@ -79,8 +81,10 @@ class ReportingRunner(unittest.TextTestRunner):
         start = time.perf_counter()
         result = super().run(test)
         duration_s = round(time.perf_counter() - start, 6)
-        durations = result.durations_by_id
-        slowest = sorted(durations, key=durations.get, reverse=True)[:LIST_LIMIT]
+        elapsed = result.durations_by_id
+        durations = {name: round(seconds, 6) for name, seconds in elapsed.items()}
+        ordered = sorted(elapsed, key=elapsed.get, reverse=True)
+        over_budget = [{"id": name, "s": durations[name]} for name in ordered if elapsed[name] > TEST_BUDGET_S]
         summary = {
             "v": 1,
             "started": started,
@@ -93,10 +97,14 @@ class ReportingRunner(unittest.TextTestRunner):
             "expected_failures": len(result.expectedFailures),
             "unexpected_successes": len(result.unexpectedSuccesses),
             "python": platform.python_version(),
-            "slowest": [{"id": name, "s": durations[name]} for name in slowest],
+            "slowest": [{"id": name, "s": durations[name]} for name in ordered[:LIST_LIMIT]],
+            "budget_s": TEST_BUDGET_S,
+            "over_budget": over_budget,
         }
         write_json(RESULTS, {**summary, "v": 2, "durations": durations, "passed_tests": result.passed_tests},
                    indent=2, unique_temp=True)
+        for entry in over_budget:
+            self.stream.writeln(f"Warning: {entry['id']} took {entry['s']} s (budget {TEST_BUDGET_S} s)")
         print("\n" + summary_line(summary), flush=True)
         return result
 

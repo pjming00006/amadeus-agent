@@ -87,6 +87,7 @@ class BridgeTest(unittest.TestCase):
         self.agent_log = []   # prompts in the order the agent ran them
         self.aborted = []     # prompts whose turn /new stopped
         self.agent_delay = 1.0
+        self.release_agent = threading.Event()
         self.sqs = FakeSQS()
         self.tg = FakeTelegram()
         self.marker_path = pathlib.Path(self.tmp.name) / "last-turn.json"
@@ -121,7 +122,8 @@ class BridgeTest(unittest.TestCase):
         self.agent_log.append(text)
         end = time.monotonic() + self.agent_delay
         while time.monotonic() < end and not (turn and turn.aborted):
-            time.sleep(0.01)
+            if self.release_agent.wait(0.01):
+                break
         if turn and turn.aborted:
             self.aborted.append(text)
             return None, "", None
@@ -330,7 +332,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.tg.texts()[0],
                          "🆕 New conversation\nProfile: legacy:fake:main\nStopped the unfinished reply.\nDropped 1 waiting message.")
         self.pump(lambda: self.aborted == ["first"])
-        self.agent_delay = 0.05
+        self.release_agent.set()  # also releases work that started before /new
         self.pump(lambda: len(self.tg.texts()) == 3)
         time.sleep(0.2)
         self.assertNotIn("second", self.agent_log)

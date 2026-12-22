@@ -77,6 +77,8 @@ follow-ups can ship.
 - **R-TEST-1 · Tests.** `**`, including `tests/**` and `Makefile`. `make validate` must pass,
   and tests must cover requested behavior. Missing requested coverage or a failing check is at
   least `major`. Missing tests for rare paths are `followup` when the brief leaves them out.
+  If a new or changed test takes more than 5 seconds and the PR gives no reason, report a
+  `followup` with effect `slow_test`. Use this effect only for the timing warning.
 - **R-ENV-1 · Runtime environment.** `host/rootlib/ra_common/**`, `host/lib/common.sh`,
   `host/systemd/**`, `scripts/**`, `laptop/**` and `Makefile`. Code runs in more places than the
   dev worktree: systemd sandboxes (`DynamicUser`, `ProtectHome`, `InaccessiblePaths`), Codex's
@@ -224,6 +226,7 @@ requirement for a particular rare condition applies to that finding alone.
     "data": {"normal": "major", "rare": "followup"},
     "functional": {"normal": "major", "rare": "followup"},
     "observability": {"normal": "minor", "rare": "followup"},
+    "slow_test": {"normal": "followup", "rare": "followup"},
     "docs": {"normal": "minor", "rare": "minor"}
   },
   "cases": {
