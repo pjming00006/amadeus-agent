@@ -30,6 +30,81 @@ class JobSteps:
                      and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
         apply_control(self.job, stop_only=bool(reviewing))
 
+    def run_steps(self, pr=None, result=None):
+        job = self.job
+        while True:
+            step = self.loop.step
+            if step.action == "review_only":
+                return self.begin_review_only(pr)
+            if step.action == "sync":
+                self.begin_continuation(pr)
+                return self.run_sync_job()
+            if step.action in ("continue", "resume"):
+                self.last_comment = self.begin_continuation(pr)
+                prior = self.open_review() if self.pr_number and step.action == "continue" else None
+                head = self._git(self.dev_dir, "rev-parse", "HEAD")
+                self.loop = self.loop.refresh(job).complete(step, head=head,
+                                                           verified_head=prior and prior["review_commit"])
+                if self.loop.action == "fix":
+                    self.update(previous_round=prior["published_round"])
+                    result = {"summary": "Open findings from the previous review.", "findings": prior["open_findings"]}
+                    self.result = result
+                if self.pr_number:
+                    loop_recovery.save(self, "continued", resume=True)
+                    loop_recovery.take(job)
+            elif step.action in ("dev", "fix"):
+                if step.action == "dev":
+                    self.run_dev()
+                else:
+                    self.report_pending_review(resume=True)
+                    self.run_review_fix(step.round, self.summary, result)
+                self.loop = self.loop.complete(step, head=self._git(self.dev_dir, "rev-parse", "HEAD")).refresh(job)
+                if self.pending_step:
+                    self.report_published_step(resume=True)
+                elif self.pr_number:
+                    loop_recovery.save(self, "developed", resume=True)
+                    loop_recovery.take(job)
+            elif step.action == "review":
+                if step.round == 1:
+                    self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
+                result = self.review_round(self.last_comment)
+            elif step.action == "final_check":
+                self.tell(f"review {step.round} approved", emoji="✅")
+                if not self.final_check():  # A final sync reports its own merge review.
+                    self.loop = self.loop.complete(step)
+            elif step.action == "finish":
+                self.phase = None
+                return self.loop.verdict, result
+            else:
+                self.fail("Unknown development step.")
+
+    def resume_steps(self):
+        """Continue a claimed boundary. A published review still needs its normal acceptance checks."""
+        job, result = self.job, self.result
+        stage = job["loop_state"]["stage"]
+        if stage == "settled":
+            return job["verdict"], result
+        if stage == "accepted":
+            if self.loop.kind == "review_only":
+                return self.finish_review_only(result)
+            if self.loop.action != "final_check":
+                self.finish_steps(after_review=True)
+        if stage == "published":
+            rnd = job["published_round"]
+            step = self.loop.step if self.loop.kind == "development" else None
+            self.phase = ("review", job.get("round", 0))
+            self.accept_review(step, rnd, result, job["review_commit"], self.recovered_pr)
+            if self.loop.kind == "review_only":
+                return self.finish_review_only(result)
+            if rnd == "merge":
+                if result["verdict"] != "approve":
+                    raise NeedsAttention("The reviewer found issues in the merge resolution.")
+                if self.refresh_conflicts():
+                    raise NeedsAttention("The base branch changed. Check the merge again.")
+                return "approve", result
+            self.finish_review(rnd, result)
+        return self.run_steps(result=result)
+
     def finish_steps(self, *, after_review=False):
         """Serialize the last control check with closing the run or handing it to a deferred job."""
         with job_claim_lock():
