@@ -31,7 +31,7 @@ import host_config  # same directory
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, loop_content, loop_facts, pr_sub_context
 from devjobs.pr_sub_binding import (
     SHA, Refused, adopt, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
-    job_base, job_failures, job_pr, lookup, pr_facts, running_job, terminal_without_pr,
+    job_base, job_failures, job_pr, lookup, pr_facts, running_job,
 )
 from ra_common import loop_events
 from ra_common import signed as ra_signed
@@ -297,7 +297,16 @@ def public(sub):
     """A record as `pr-sub list` shows it."""
     return {"id": sub["id"], "repo": sub["repo"], "bind": sub["bind"], "pr": bound_pr(sub), "status": sub["status"],
             "note": sub["note"], "grants": sub.get("grants") or [], "created": sub.get("created"),
-            "pending_events": 1 if queued(sub) else 0, "ended": sub.get("ended")}
+            "pending_events": waiting_count(sub), "ended": sub.get("ended")}
+
+
+def waiting_count(sub):
+    """How many events the subscription hasn't delivered (its delivery and what the log holds for it)."""
+    from devjobs import pr_sub_feed  # lazily: it imports this module
+    try:
+        return len(pr_sub_feed.pending_of(sub))
+    except Exception:  # noqa: BLE001 (a listing never fails on the log)
+        return 1 if queued(sub) else 0
 
 
 def listing():

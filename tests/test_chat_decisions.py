@@ -156,6 +156,15 @@ class OriginTest(unittest.TestCase):
 
 
 class PassiveTest(Base):
+    def test_feed_items_are_noted_on_the_turns_clock(self):
+        """chat_elsewhere's watermark keeps fractions of a second: an item noted in the same second as a turn's read
+        must be noted after it, not at the rounded-down second (which hid it for good)."""
+        self.propose()
+        self.record("email", "send", "sent", "d1e2f3a4b5c6", "system")
+        with mock.patch.object(cd.chat_elsewhere, "note", wraps=cd.chat_elsewhere.note) as note:
+            self.tick(later=0.7)
+        self.assertEqual({c.args[5] for c in note.call_args_list}, {self.now + 0.7})
+
     def test_proposed_events_get_the_origin(self):
         self.propose()
         ev, = activity.read_local(activity.parse_since("1h"))

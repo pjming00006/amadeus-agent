@@ -33,7 +33,9 @@ from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import loop_content, pr_sub_context, pr_sub_feed as feed, pr_subscriptions as core
-from devjobs.pr_sub_binding import SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
+from devjobs.pr_sub_binding import (
+    SHA, agent_pr_problem, binding, lookup, pr_facts, terminal_without_pr, waiting_branch,
+)
 from devjobs.pr_sub_prompt import JOB_WORDS, PROMPTS, event_words, prompt
 from ra_common import grants
 from ra_common import signed as ra_signed
@@ -233,7 +235,7 @@ def end_without_pr(sub):
         return
     trace_id = feed.trace_for(f"ended:{job['id']}", sub["id"])
     kept, problem, _ = turn_record.verify_sub(sub["id"], trace_id=trace_id)
-    if problem or not core.terminal_without_pr(kept, job):
+    if problem or not terminal_without_pr(kept, job):
         return
     ev = {"kind": "ended", "trace_id": trace_id, "job": job["id"]}
     core.trace("matched", "ok", None, trace_id, sub=sub["id"], event="ended", pr=None)
@@ -288,7 +290,7 @@ def current_pr(sub, kept, ev, job=None):
             if ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job):
                 return invalid
             ev.update(loop_content.summary(job))  # includes events queued before summaries were stored
-            if core.terminal_without_pr(kept, job):
+            if terminal_without_pr(kept, job):
                 if sub.get("pr"):
                     return invalid
                 ev["last"] = True

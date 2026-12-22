@@ -646,6 +646,7 @@ def reset_facts():
     FACT_IDS.clear()
     loop_facts.STATE.unlink(missing_ok=True)
     loop_facts._pending.clear()
+    loop_facts._cache.clear()
 
 
 _isolate_job_failures()

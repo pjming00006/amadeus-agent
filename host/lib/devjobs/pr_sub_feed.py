@@ -122,8 +122,8 @@ def pr_event(sub, group, effects, replayed=()):
             seen["head"] = head
             if f.get("job"):
                 sub["pushes"].append(push)
-                effects.append(("suppressed", {"kind": "push", "trace_id": trace_for(f["id"], sub["id"]), "job": f["job"],
-                                               "origin": f.get("trace_id")}))
+                effects.append(("suppressed", {"kind": "push", "trace_id": trace_for(f["id"], sub["id"]),
+                                               "job": f["job"], "origin": f.get("trace_id")}))
             else:
                 changes.append("push")
                 new_pushes.append(push)

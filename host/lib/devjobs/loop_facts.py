@@ -32,6 +32,7 @@ OWNER = None  # who must own them (None: root)
 log = host_config.log
 _lock = threading.Lock()
 _pending = []  # the worker's job facts root couldn't write yet: (kind, fields, trace_id)
+_cache = {}  # day file -> ((path, size, mtime), its facts)
 
 
 # --- reading ----------------------------------------------------------------------------------------------------
@@ -40,18 +41,41 @@ def parse_ts(ts):
     return datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 
 
+def day_facts(day, problems):
+    """The facts and job results in one day's host file (cached by its size and change time: the bridge reads after
+    every poll, and the file only grows)."""
+    base = BASE or activity.ACTIVITY_DIR
+    path = pathlib.Path(base) / f"{day.isoformat()}.jsonl"
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return []
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if _cache.get(str(path), (None,))[0] != key:
+        start = datetime.datetime.combine(day, datetime.time(), datetime.timezone.utc)
+        events = activity.read_local(start, base=base, owner_uid=OWNER, problems=problems,
+                                     now=start + datetime.timedelta(hours=23, minutes=59))
+        _cache[str(path)] = (key, loop_events.loop_facts(events))
+    return _cache[str(path)][1]
+
+
 def read(since):
     """The facts and job results at or after `since` (a log timestamp, "...Z"), oldest first, each id once. A log
     that can't be read gives what could be read (the problem logged)."""
-    problems = []
+    problems, items = [], []
     try:
-        events = activity.read_local(parse_ts(since), base=BASE, owner_uid=OWNER, problems=problems)
+        for day in activity.days(parse_ts(since)):
+            items += [f for f in day_facts(day, problems) if f["ts"] >= since]
     except (OSError, ValueError) as e:
         problems.append(type(e).__name__)
-        events = []
     for p in problems:
         log(f"loop facts: {p}")
-    return loop_events.loop_facts(events)
+    seen, out = set(), []
+    for f in items:
+        if f["id"] not in seen:
+            seen.add(f["id"])
+            out.append(f)
+    return out
 
 
 def position():
@@ -173,7 +197,8 @@ def observe_prs(repo, prs, trace_id, *, busy=None, lookup=None):
                 if facts:
                     found[p["number"]] = facts
             if len(st["prs"]) > KEEP_PRS:
-                order = sorted(st["prs"], key=lambda k: (st["prs"][k].get("state") == "open", st["prs"][k].get("at", 0)))
+                prs = st["prs"]
+                order = sorted(prs, key=lambda k: (prs[k].get("state") == "open", prs[k].get("at", 0)))
                 for key in order[:len(st["prs"]) - KEEP_PRS]:
                     del st["prs"][key]
     except Exception as e:  # noqa: BLE001  (facts never stop a scan)

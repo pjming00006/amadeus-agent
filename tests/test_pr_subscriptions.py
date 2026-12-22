@@ -2659,6 +2659,166 @@ class ReviewGrantTest(Base):
 
 # --- 9. tracing --------------------------------------------------------------------------------------------------------
 
+class FactTest(Base):
+    """Facts are logged once whether or not anything follows the PR; a Subscription reads them after its cursor."""
+
+    def facts(self):
+        return loop_facts.read("2000-01-01T00:00:00Z")
+
+    def test_facts_are_logged_with_no_subscription(self):
+        from ra_common import loop_events
+        listed = [{"number": 9, "branch": "agent/other", "draft": True, "state": "open", "head": HEAD_A}]
+        subs.observe("r", self.gh, tracing.new_trace_id(), open_prs=listed)  # first seen: a baseline, no fact
+        self.assertEqual(self.facts(), [])
+        listed[0].update(head=HEAD_B, draft=False)
+        subs.observe("r", self.gh, tracing.new_trace_id(), open_prs=listed)
+        self.assertEqual([(f["kind"], f["pr"], f["head"]) for f in self.facts()],
+                         [("pr_push", 9, HEAD_B), ("pr_ready", 9, HEAD_B)])
+        self.gh.prs[9] = pr(9, head=HEAD_B, branch="agent/other", state="closed", merged=True)
+        subs.observe("r", self.gh, tracing.new_trace_id(), open_prs=[])  # gone from the list: GitHub says merged
+        self.assertEqual(self.facts()[-1]["kind"], "pr_merged")
+        job = failed_job("abc123", status="running", pr_number=9)
+        subs.job_linked(job)
+        with mock.patch.object(dev_jobs, "git", return_value=HEAD_C):
+            subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="step", check="passed")
+        self.assertEqual([(f["kind"], f["job"]) for f in self.facts()[-2:]],
+                         [("job_pr", "abc123"), ("dev_completed", "abc123")])
+        self.assertEqual(loop_content.step("abc123", None, HEAD_C)["summary"], "step")
+        events = activity.read_local(datetime(2000, 1, 1, tzinfo=UTC), base=str(support.FACT_LOG),
+                                     owner_uid=os.geteuid())
+        self.assertEqual(len(loop_events.about_pr(events, "r", 9)), 5)
+
+    def test_the_same_fact_twice_is_one_delivery(self):
+        sid = self.active()
+        self.push(HEAD_B)
+        self.assertEqual(loop_facts.write("pr_push", None, repo="r", pr=7, head=HEAD_B)[:2], "f_")  # root: known
+        (line,) = (support.FACT_LOG).glob("*.jsonl")
+        line.write_text(line.read_text() + line.read_text().splitlines()[-1] + "\n")  # a copy in the log
+        self.assertEqual(len(self.facts()), 1)
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["push"])
+        self.deliver("New commits")
+        turns.tick(self.bridge, self.now)
+        self.assertFalse(self.bridge.pending)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_pending_delivery_resumes_after_a_bridge_restart(self):
+        sid = self.active()
+        self.push(HEAD_B)
+        turns.tick(self.bridge, self.now)
+        (mid,) = self.bridge.pending
+        with self.bridge.cond:  # the bridge restarts: its in-memory queue is gone, the record keeps the delivery
+            self.bridge.pending.clear()
+            self.bridge.done.clear()
+        self.assertEqual(self.record(sid)["delivery"]["state"], "pending")
+        self.deliver("New commits")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual((self.record(sid)["delivery"]["state"], self.record(sid)["delivery"]["tries"]),
+                         ("delivered", 1))
+        self.assertEqual(self.record(sid)["cursor"]["fact"], mid.rsplit(":", 1)[1])
+        turns.tick(self.bridge, self.now)
+        self.assertFalse(self.bridge.pending, "a delivered fact is not read again")
+
+    def test_a_delivery_stops_after_its_tries(self):
+        sid = self.active()
+        self.push(HEAD_B)
+        turns.tick(self.bridge, self.now)
+        self.tamper(sid, delivery=dict(self.record(sid)["delivery"], tries=feed.MAX_TRIES))
+        self.work_once()
+        self.assertEqual((self.calls, self.record(sid)["delivery"]["state"]), ([], "failed"))
+
+    def test_a_failed_write_is_tried_again(self):
+        sid = self.active()
+        with mock.patch.object(turn_record, "note_fact", return_value=(None, "ra-turn didn't run", False)):
+            self.push(HEAD_B)
+        self.assertEqual((self.facts(), self.events(sid)), ([], []))
+        error = support.agent_actions("pr_sync.fact")[-1]
+        self.assertEqual((error["outcome"], error["reason"], error["meta"]["event"]),
+                         ("error", "root_unavailable", "pr_push"))
+        self.rescan()  # the next scan: the PR's state didn't move on, so the push is written now
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["push"])
+        job = failed_job("abc123", status="running", pr_number=7)
+        with mock.patch.object(turn_record, "note_fact", return_value=(None, "ra-turn didn't run", False)):
+            subs.job_linked(job)
+        self.assertEqual(len(loop_facts._pending), 1)
+        with mock.patch.object(dev_jobs, "git", return_value=HEAD_C):
+            subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="step", check="passed")  # next step
+        self.assertEqual(loop_facts._pending, [])
+        self.assertEqual([f["kind"] for f in self.facts()[-2:]], ["job_pr", "dev_completed"])
+
+    def test_review_findings_unavailable_when_the_job_record_is_gone(self):
+        sid = self.active()
+        job = failed_job("abc123", status="running", pr_number=7, verdict="changes",
+                         review_reports=[{"round": 1, "head": HEAD_A, "verdict": "changes", "findings": ["x"]}])
+        subs.job_progress(job, "review_completed")
+        dev_jobs.job_path("abc123").unlink()
+        (ev,) = self.events(sid)
+        self.deliver("Review done")
+        self.assertIn(pr_sub_prompt.MISSING, self.calls[-1]["text"])
+        self.assertIn("Event: review 1 completed", self.calls[-1]["text"])
+        (content,) = [a for a in support.agent_actions("dev_job.content") if a["trace_id"] == ev["trace_id"]]
+        self.assertEqual((content["outcome"], content["reason"]), ("error", "no_job"))
+        self.assertEqual(self.notes(sid)[-1]["step"], "delivered")
+
+
+class ParityTest(Base):
+    """The turn's prompt from facts is the prompt the old event queue made (same event fields, same text)."""
+
+    TAG = "abc12345"
+
+    def delivered(self, sid, job=None, may_review=False):
+        with mock.patch.object(pr_sub_prompt.secrets, "token_hex", return_value=self.TAG):
+            self.deliver("Noted.")
+        return self.calls[-1]["text"]
+
+    def expected(self, sid, legacy, job=None, may_review=False):
+        kept = support.SIGNED_SUBS[sid]
+        text, _ = pr_sub_prompt.prompt(kept, self.record(sid), legacy, may_review, dict(self.gh.prs[7]), job,
+                                       tag=self.TAG)
+        return text
+
+    def test_push(self):
+        sid = self.active()
+        self.push(HEAD_B)
+        text = self.delivered(sid)
+        legacy = {"kind": "push", "changes": ["push"], "head": HEAD_B, "old": HEAD_A, "last": False,
+                  "pushes": [{"job": None, "commits": None, "old": HEAD_A, "new": HEAD_B}]}
+        self.assertEqual(text, self.expected(sid, legacy))
+
+    def test_ready(self):
+        self.gh.prs[7]["draft"] = True
+        sid = self.active()
+        self.gh.prs[7]["draft"] = False
+        self.rescan()
+        text = self.delivered(sid)
+        legacy = {"kind": "ready", "changes": ["ready"], "head": HEAD_A, "old": HEAD_A, "last": False, "pushes": []}
+        self.assertEqual(text, self.expected(sid, legacy))
+
+    def test_review_completed(self):
+        sid = self.active()
+        job = failed_job("abc123", status="running", pr_number=7, verdict="changes", review_reports=[
+            {"round": 1, "head": HEAD_A, "verdict": "changes", "findings": ["1. [major] a: full finding " * 40]}])
+        subs.job_progress(job, "review_completed")
+        text = self.delivered(sid)
+        legacy = {"kind": "review_completed", "job": "abc123", "pr": 7, "head": HEAD_A, "old": HEAD_A,
+                  "pushes": [], "outcome": "changes", "round": 1, "findings": 1}
+        self.assertEqual(text, self.expected(sid, legacy, job))
+        self.assertEqual(text.count("full finding"), 40, "no cap")
+
+    def test_job_ended(self):
+        sid = self.active()
+        job = self.end_job_record()
+        text = self.delivered(sid)
+        legacy = {"kind": "job", "result": "findings", "job": "abc123", "head": HEAD_A, "old": HEAD_A, "pushes": [],
+                  "last": False, **loop_content.summary(job)}
+        self.assertEqual(text, self.expected(sid, legacy, job))
+
+    def end_job_record(self):
+        job = failed_job("abc123", status="done", verdict="changes", pr_number=7, finished_head=HEAD_A,
+                         review_reports=[{"round": 2, "head": HEAD_A, "verdict": "changes", "findings": ["left"]}])
+        self.end_job(job)
+        return job
+
+
 class TraceTest(Base):
     def test_one_trace_id_per_event(self):
         """The event's trace id comes from its fact (the same fact always starts the same trace): only this test's
