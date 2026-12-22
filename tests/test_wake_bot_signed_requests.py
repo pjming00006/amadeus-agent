@@ -225,7 +225,11 @@ class RaTurnSignTest(unittest.TestCase):
     def test_sync_continuation_cannot_drop_sync_mode(self):
         target = {"branch": "agent/branch", "pr": 49}
         parent = dj.new_job("r", "Sync", "", "claude", "main", continues=target, sync=True)
-        _, stamp, _ = self.ra_turn(["sign", "job"], parent)
+        # The bridge queues the Sync tap. The jobs worker continues it later.
+        with mock.patch.object(turn, "bridge_main_pid", return_value=1234), \
+                mock.patch.object(turn, "sudo_caller", return_value=1234):
+            code, stamp, err = self.ra_turn(["sign", "job"], parent)
+        self.assertEqual(code, 0, err)
         parent["signed"] = json.loads(stamp)
         child = dj.new_job("r", "Sync", "", "claude", "main", continues=target, sync=True,
                            after=["hold01"], continuation_of=parent["id"])
