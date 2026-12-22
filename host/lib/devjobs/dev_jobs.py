@@ -590,19 +590,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             else:
                 raise JobError("Unknown development step.")
 
-    def run_dev(self):
-        job, dev_dir, base_ref = self.job, self.dev_dir, self.base_ref
-        self.phase = ("dev", 0)
-        dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, self.dev_rules)
-        self.update(dev_session=dev_session, dev_sessions=[dev_session])
-        self.note(f"dev:\n{summary}")
-        self.summary = summary
-        self.check_cancel()
-        if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
-            raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
-        self.turn_check("dev", 0)
-        self.publish_initial(summary)
-
     def review_checkout(self):
         """A fresh checkout of the branch tip for the reviewer, so it can't see or keep dev leftovers."""
         git(self.repo_dir, "worktree", "remove", "--force", str(self.review_dir), check=False)

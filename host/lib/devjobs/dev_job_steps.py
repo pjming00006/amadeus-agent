@@ -1,4 +1,4 @@
-"""The runner's publish and review steps.
+"""The runner's development, publish and review steps.
 
 Review only (job["review_only"], agent-dev --continue PR --review-only): begin_review_only instead of
 begin_continuation. It needs the open PR (never opens one) and a local branch that isn't ahead of origin, runs the
@@ -233,6 +233,19 @@ class JobSteps:
         if verdict == "approve" and not job.get("expected_head"):  # grant jobs announce only after final verification
             self.tell("review 1 approved", emoji="✅")
         return verdict, result
+
+    def run_dev(self):
+        job, dev_dir, base_ref = self.job, self.dev_dir, self.base_ref
+        self.phase = ("dev", 0)
+        dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, self.dev_rules)
+        self.update(dev_session=dev_session, dev_sessions=[dev_session])
+        self.note(f"dev:\n{summary}")
+        self.summary = summary
+        self.check_cancel()
+        if not self._git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
+            self.fail(f"the dev agent made no commits. It said:\n{summary[:1500]}")
+        self.turn_check("dev", 0)
+        self.publish_initial(summary)
 
     def publish_initial(self, summary):
         job, dev_dir, branch, gh = self.job, self.dev_dir, self.branch, self.gh
