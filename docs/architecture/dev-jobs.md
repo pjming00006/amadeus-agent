@@ -63,14 +63,18 @@ its own review. Only an observed merge confirms a merge.
   for example `agent-dev continue ef34gh --rounds 2 --profile main`. The new job uses the normal
   dev route unless the owner pins a profile. It inherits the task and hold choice. The requesting
   chat becomes the new job's origin. Dev chat routing and existing Subscriptions still apply.
+- `--repo` must be the exact clone name. Other spellings are refused before any lookup.
 - Both continuation commands recheck the development PR under the claim lock. A known branch
   goes through the same checks. A reused branch needs a PR number. Branch recovery still works
-  before a PR exists. With no development history, `start --continue` can inherit a manual
+  before a PR exists. Its newest earlier job is the source, and the queue rechecks it under the lock.
+  With no development history, `start --continue` can inherit a manual
   review task. Automatic Subscription reviews never supply a task or authorize fixes.
   Root requires the owner's interactive turn
-  and checks the inherited fields against its signed copy. If that copy has expired, check the PR
-  and supply the owner's task with `start --repo NAME --continue N --task TEXT`. The worker checks
-  the signed repository and PR before checkout and all push destinations again under the Git lock.
+  and checks the inherited fields and branch against its signed copy. If that copy has expired, check the PR
+  and supply the owner's task with `start --repo NAME --continue PR_OR_BRANCH --task TEXT`.
+  Every development continuation, with or without a PR, is signed with the clone's verified
+  repository. It must match the repository earlier jobs recorded. The worker checks
+  that repository and any PR before checkout and all push destinations again under the Git lock.
   Neither Feed issues controls.
 
 **Worker restart.** The worker saves `loop_state` in the atomic job record. It includes the

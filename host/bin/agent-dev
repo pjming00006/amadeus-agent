@@ -17,7 +17,7 @@
 Status follows a loop or linked job ID across conversations. Use the active job ID for stop and
 rounds. Use the latest finished development job ID for continue. No Subscription is needed.
 
-NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
+NAME is the exact name of a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
 opens a PR, and a reviewer agent reviews it (3 rounds by default). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
@@ -35,7 +35,8 @@ job waits.
 timed out. The job fixes open findings first when they match the current head. Otherwise it reviews first. --task
 defaults to the earlier development task, or the owner's manual review task if that's all
 there is. Supply --task if root no longer has the signed job. A branch linked to a PR gets
-the same checks as its number. Wait for the current run to finish before continuing it.
+the same checks as its number. A branch without a PR is bound to the clone's repository and
+its earlier job. Wait for the current run to finish before continuing it.
 
 --review-only (with --continue only): review the PR once and stop. The job runs the repo check once, has the
 reviewer review the branch tip with that result, posts the review on the PR and ends. No dev, fix or sync turn
@@ -176,6 +177,8 @@ def cmd_start(a, review_grant=False, *, target=None):
     if a.review_only and not a.continue_ref:
         refuse_start("review_only_needs_continue",
                      "--review-only needs --continue PR_OR_BRANCH: it reviews an existing PR once")
+    if not signed.REPO_NAME(a.repo or ""):  # before any job lookup or clone access
+        refuse_start("invalid_repo", "use the exact clone name under ~/workspace, e.g. remote-agent")
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
         refuse_start("clone_missing", f"no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
@@ -209,13 +212,11 @@ def cmd_start(a, review_grant=False, *, target=None):
         if not a.review_only:
             requested_branch = cont.get("branch")
             try:
-                if requested_branch and (number := loop_status.branch_pr(jobs, a.repo, requested_branch)):
-                    cont["pr"] = number
-                if "pr" in cont and target is None:
-                    target = loop_status.pr_target(jobs, a.repo, cont["pr"], new_task=new_task)
+                if target is None:  # `continue` already resolved its PR target
+                    target = loop_status.continuation_target(jobs, a.repo, cont, new_task=new_task)
             except ValueError as e:
                 refuse_start("invalid_continue", str(e))
-        if "pr" in cont and not a.review_only:
+        if not a.review_only:
             earlier = target.job if target else None
         else:
             earlier = dj.find_earlier_job(jobs, a.repo, cont)

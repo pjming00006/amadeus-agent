@@ -307,6 +307,96 @@ class LoopStatusTest(unittest.TestCase):
         self.assertEqual(child["continues"], {"branch": self.first["branch"]})
         self.assertEqual(child["task"], self.first["task"])
 
+    def queued(self):
+        return [j for j in dj.list_jobs() if j["id"] != "first1"]
+
+    def test_branch_only_recovery_verifies_the_signed_source_and_binds_the_repository(self):
+        self.finish(status="failed", pr_number=None)
+        branch = self.first["branch"]
+        args = ("start", "--repo", "r", "--continue", branch)
+        good, wrong = "git@github.com:example/r.git", "git@github.com:other/r.git"
+        # The source recorded example/r. A clone that now fetches or pushes elsewhere is refused.
+        for fetch, pushes in ((wrong, wrong), (good, wrong), (good, good + "\n" + wrong)):
+            self.remote.side_effect = [fetch, pushes]
+            with self.subTest(fetch=fetch, pushes=pushes), self.assertRaisesRegex(SystemExit, "clone changed"):
+                self.cli_call(*args)
+        self.remote.side_effect = None
+        self.assertEqual(self.queued(), [])
+        # An edited writable record no longer matches root's signed copy.
+        self.finish(status="failed", pr_number=None, task="private edited task")
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.cli_call(*args)
+        self.assertEqual(self.queued(), [])
+        self.finish(status="failed", pr_number=None, task="private task")
+        self.cli_call(*args)
+        child, = self.queued()
+        self.assertEqual(child["continues"], {"branch": branch})
+        self.assertEqual((child["owner_continue"], child["source_trace_id"], child["target_repo"], child["task"]),
+                         ("first1", self.first["trace_id"], "example/r", "private task"))
+        self.assertTrue(self.root.read_kept_job(child["id"]))
+        req = [req for verb, req in support.ROOT_RUNS if verb == ("sign", "job")][-1]
+        for cont in ({"branch": "agent/other"}, {"pr": 9}, {}):
+            with self.subTest(cont=cont):
+                self.assertTrue(turn_record.sign("job", dict(req, id="other2", continues=cont))[2])
+        # The binding survives until publication: a push destination added later is refused under the Git lock.
+        runner = dj.Runner(child, None, None)
+        self.addCleanup(runner.logf.close)
+        self.remote.side_effect = [good, good + "\n" + wrong]
+        with mock.patch.object(runner, "check_cancel"), mock.patch.object(dj.dev_job_git, "vault_git_disabled",
+                return_value=False), mock.patch.object(dj.dev_job_git.leases, "repo_name", return_value=None), \
+                mock.patch.object(dj.dev_job_git.subprocess, "run") as run, self.assertRaisesRegex(dj.JobError, "clone changed"):
+            runner.push_branch(dj.WORKSPACE / "r", branch, "continue")
+        run.assert_not_called()
+        self.remote.side_effect = None
+        # An expired signed copy needs the owner's explicit task, which still gets the repository checks.
+        dj.job_path(child["id"]).unlink()
+        Path(self.root.KEPT_DIR, "first1.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "specify a new task"):
+            self.cli_call(*args)
+        self.assertEqual(self.queued(), [])
+        self.remote.return_value = wrong
+        with self.assertRaisesRegex(SystemExit, "clone changed"):
+            self.cli_call(*args, "--task", "Recover the branch")
+        self.remote.return_value = good
+        self.cli_call(*args, "--task", "Recover the branch")
+        child, = self.queued()
+        self.assertEqual((child["task"], child["target_repo"]), ("Recover the branch", "example/r"))
+        self.assertNotIn("owner_continue", child)
+
+    def test_branch_without_history_binds_the_clone_with_an_explicit_task(self):
+        args = ("start", "--repo", "r", "--continue", "agent/new-recovery")
+        with self.assertRaisesRegex(SystemExit, "pass --task"):
+            self.cli_call(*args)
+        self.cli_call(*args, "--task", "Recover it")
+        child = dj.list_jobs()[-1]
+        self.assertEqual((child["continues"], child["target_repo"]), ({"branch": "agent/new-recovery"}, "example/r"))
+        self.assertNotIn("owner_continue", child)
+
+    def test_noncanonical_clone_names_are_refused_before_lookup(self):
+        self.first["branch"] = dj.job_branch(self.first)
+        dj.save_job(self.first)  # an active development job on this branch
+        for name in ("r/", "./r", "r/.", "../r"):
+            for ref in (self.first["branch"], "7"):
+                with self.subTest(name=name, ref=ref), self.assertRaisesRegex(SystemExit, "exact clone name"):
+                    self.cli_call("start", "--repo", name, "--continue", ref, "--task", "Different work")
+                self.assertEqual(support.agent_actions("dev_job.start")[-1]["reason"], "invalid_repo")
+        self.remote.assert_not_called()
+        self.assertEqual(dj.list_jobs(), [self.first])
+
+    def test_branch_recovery_rechecks_source_and_repository_under_the_claim_lock(self):
+        self.finish(status="failed", pr_number=None)
+        args = ("start", "--repo", "r", "--continue", self.first["branch"])
+        for extra in ({"github_repo": None}, {"github_repo": "other/r", "status": "done"}):
+            def race(*_, extra=extra):
+                dj.save_job(dict(self.first, id="other1", loop_id="other1", finished="2026-01-03T00:00:00Z", **extra))
+                return "git@github.com:example/r.git"
+
+            self.remote.side_effect = race
+            with self.subTest(extra=extra), self.assertRaisesRegex(SystemExit, "target changed|multiple repositories"):
+                self.cli_call(*args)
+            self.assertEqual(self.queued(), [dj.load_job("other1")])
+            dj.job_path("other1").unlink()
+
     def test_branch_mapping_changes_during_admission(self):
         self.finish()
 

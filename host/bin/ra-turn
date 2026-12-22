@@ -337,17 +337,20 @@ def cmd_sign(what, stdin, now):
                 if not owner_chat_turn() or not source or source.get("expected_head") or source.get("sync"):
                     raise Refused("cannot verify the original job. Check the PR and specify a new task")
                 prior = source.get("continues") or {}
-                target = req.get("continues") or {}
+                target = req.get("continues") if isinstance(req.get("continues"), dict) else {}
                 branch = prior.get("branch") if prior else signed.job_branch(source)
+                # Before a PR exists, the branch alone names the work: it must be the source's own.
+                if "pr" in target:
+                    same_work = loop_events.pr_number(target["pr"]) and prior.get("pr") in (None, target["pr"])
+                else:
+                    same_work = not prior.get("pr") and bool(branch)
                 if (not source.get("trace_id") or source["trace_id"] != req.get("source_trace_id")
-                        or not isinstance(target, dict) or not isinstance(req.get("target_repo"), str)
+                        or not isinstance(req.get("target_repo"), str)
                         or not signed.matches_job_repo(source, req["target_repo"])
                         or any(source.get(k) != req.get(k) for k in ("repo", "task"))
                         or any(source.get(k) != req.get(k) and not req.get(f"override_{k}")
                                for k in ("title", "keep_hold"))
-                        or not loop_events.pr_number(target.get("pr"))
-                        or (prior.get("pr") and prior["pr"] != target["pr"])
-                        or (branch and branch != target.get("branch"))):
+                        or not same_work or (branch and branch != target.get("branch"))):
                     raise Refused("the job changed. Check agent-dev status again")
             keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
