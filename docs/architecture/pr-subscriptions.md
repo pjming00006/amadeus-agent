@@ -110,7 +110,9 @@ failed, with a try count) and its binding and push accounting.
   names can be verified, and the prompt says the findings aren't available (logged and traced as
   `dev_job.content`). Progress cannot request a review, control the job or count as delivery of the final result.
 - A job result (approval, findings or failure) produces one event. A failed job's event replaces the
-  investigation. Its reply or fallback notice carries **Retry**. The investigation waits on the spool during
+  investigation. Its reply or fallback notice carries **Retry**. If the finish line is missing, the bridge
+  can take the investigation or send its limit notice. It records that choice under the Subscription
+  lock so a later repair cannot trigger a second report. The investigation waits on the spool during
   activation. If the FYI card fails, normal failure handling resumes. A `--job` Subscription whose job ends
   without a PR and without a result ends.
 

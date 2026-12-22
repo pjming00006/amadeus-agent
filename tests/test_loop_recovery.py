@@ -11,6 +11,8 @@ from support import FakeGitHub
 
 support.stub_boto3()
 from devjobs import dev_job_worker, dev_jobs, job_queue, loop_facts, loop_recovery, pr_subscriptions  # noqa: E402
+from devjobs import dev_job_routing  # noqa: E402
+from ra_common import agent_profiles  # noqa: E402
 from test_dev_jobs_salvage import GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 from tracing import tracing, turn_record  # noqa: E402
@@ -60,8 +62,12 @@ class RestartTest(GitJobTest):
 
     def restart(self):
         fake = self.popen()
+        def start(agent, account, session, extra, root):
+            self.sessions.append(session)
+            self.last_route = agent, account, extra["RA_REVIEW_MODEL"]
+            return fake([], env=extra)
         loop_facts._pending.clear()  # the worker has lost its in-memory retries
-        with mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=lambda *a: fake([], env=a[3])), \
+        with mock.patch.object(dev_jobs.accounts, "start_chat", start), \
                 mock.patch.object(turn_record, "check_job", side_effect=AssertionError("replayed claim")):
             dev_job_worker.recover_jobs(dev_jobs.list_jobs(), None, None)
         self.assertEqual(dev_jobs.active_ids(), [])
@@ -75,6 +81,7 @@ class RestartTest(GitJobTest):
                          ("done", "approve", 2), done.get("error") or done.get("attention"))
         self.assertEqual(self.restart(), done)
         self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.sessions, [None, None, None, "s2"])
         self.assertEqual(len(self.gh.comments()), 2)
         self.assertEqual(self.origin_log(done["branch"])[:2], ["one fix", "first"])
         self.assertEqual([f["kind"] for f in self.facts()],
@@ -100,23 +107,102 @@ class RestartTest(GitJobTest):
         self.assertEqual(len([c for c in self.gh.calls if c[0] == "open_pr"]), 1)
 
     def test_published_fix_resumes_with_review_only(self):
-        self.interrupt("developed", after_fix=True)
-        self.assertEqual(len(self.calls), 3)
-        done = self.restart()
+        profile = agent_profiles.Profile("p-" + "1" * 24, "other", "codex", "alt", "dev-model",
+                                         {}, review_model="review-model")
+        with mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
+                mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)):
+            self.interrupt("developed", after_fix=True, route_id=profile.id)
+            self.assertEqual(len(self.calls), 3)
+            done = self.restart()
         self.assertEqual((done["verdict"], done["completed_rounds"]), ("approve", 2))
+        self.assertEqual(self.sessions[-1], "s2")
+        self.assertEqual(self.last_route, ("codex", "alt", "review-model"))
         self.assertEqual(len(self.calls), 4)
         self.assertEqual(self.origin_log(done["branch"])[:2], ["one fix", "first"])
         self.assertEqual(len(self.gh.comments()), 2)
         self.assertEqual(self.restart(), done)
 
     def test_original_deadline_is_not_renewed(self):
-        self.interrupt("developed")
-        with mock.patch.object(loop_recovery, "parse_time") as parse:
-            parse.return_value.timestamp.return_value = 0
+        saved = self.interrupt("developed")
+        with mock.patch.object(loop_recovery, "time", wraps=time) as clock:
+            clock.time.return_value = saved["loop_state"]["deadline"] + 1
             done = self.restart()
         self.assertEqual(done["verdict"], "needs attention")
         self.assertEqual(len(self.calls), 1)
         self.assertIn("deadline", [e["reason"] for e in support.agent_actions("dev_job.recovery")])
+
+    def test_completed_lease_wait_extends_the_authenticated_deadline(self):
+        def wait(_):
+            with mock.patch.object(dev_jobs.leases, "time", wraps=time) as clock:
+                clock.monotonic.side_effect = [100, 700]
+                self.runner.wait_for("holder", "busy", ignore_pr_holds=True)
+        self.steps[0].insert(1, wait)
+        self.steps[1] = REVIEW_APPROVE
+        saved = self.interrupt("developed")
+        original = time.time() + saved["timeout_minutes"] * 60
+        self.assertGreater(saved["loop_state"]["deadline"], original + 590)
+        with mock.patch.object(loop_recovery, "time", wraps=time) as clock:
+            clock.time.return_value = original + 60
+            self.assertEqual(self.restart()["verdict"], "approve")
+
+    def test_interrupted_pr_edit_keeps_the_confirmed_fix(self):
+        with mock.patch.object(FakeGitHub, "update_pr_body", side_effect=Interrupted) as edit:
+            with mock.patch.object(turn_record, "note_fact", return_value=(None, "offline", False)):
+                saved = self.interrupt("never")
+            self.assertEqual(saved["loop_state"]["stage"], "pushed")
+            self.assertEqual(len(saved["step_reports"]), 2)
+            done = self.restart()
+            self.assertEqual(self.restart(), done)
+            edit.assert_called_once()
+        self.assertEqual(done["verdict"], "needs attention")
+        self.assertEqual(len(self.calls), 3)
+        fixes = [f for f in self.facts() if f["kind"] == "dev_completed" and f["round"] == 1]
+        self.assertEqual([f["head"] for f in fixes], [self.sh(self.origin, "rev-parse", done["branch"])])
+
+    def test_lost_push_response_reconciles_on_the_exact_remote_head(self):
+        git = dev_jobs.git
+        def lose_ack(cwd, *args, **kwargs):
+            result = git(cwd, *args, **kwargs)
+            if args[0] == "push" and len(self.calls) == 3:
+                raise Interrupted()
+            return result
+        with mock.patch.object(dev_jobs, "git", lose_ack):
+            saved = self.interrupt("never")
+        self.assertEqual(saved["loop_state"]["stage"], "push_pending")
+        done = self.restart()
+        self.assertEqual(done["verdict"], "needs attention")
+        self.assertEqual(done["step_reports"][-1]["head"], saved["pending_push"]["head"])
+        self.assertEqual(len([f for f in self.facts() if f["kind"] == "dev_completed"]), 2)
+        self.assertEqual(self.restart(), done)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_push_attestation_before_local_save_keeps_the_pending_evidence(self):
+        save = dev_jobs.save_job
+        def crash(job):
+            if job.get("loop_state", {}).get("stage") == "pushed":
+                raise Interrupted()
+            save(job)
+        with mock.patch.object(dev_jobs, "save_job", crash):
+            saved = self.interrupt("never")
+        self.assertEqual(saved["loop_state"]["stage"], "push_pending")
+        done = self.restart()
+        self.assertEqual(done["verdict"], "needs attention")
+        self.assertEqual(done["step_reports"][-1]["head"], saved["pending_push"]["head"])
+        self.assertEqual(len([f for f in self.facts() if f["kind"] == "dev_completed"]), 2)
+
+    def test_unconfirmed_push_on_a_different_head_cannot_create_a_fix_fact(self):
+        git = dev_jobs.git
+        def crash(cwd, *args, **kwargs):
+            if args[0] == "push" and len(self.calls) == 3:
+                raise Interrupted()
+            return git(cwd, *args, **kwargs)
+        with mock.patch.object(dev_jobs, "git", crash):
+            self.interrupt("never")
+        done = self.restart()
+        self.assertEqual(done["verdict"], "needs attention")
+        self.assertEqual(len(done["step_reports"]), 1)
+        self.assertEqual(len([f for f in self.facts() if f["kind"] == "dev_completed"]), 1)
+        self.assertIn("push_unverified", [e["reason"] for e in support.agent_actions("dev_job.recovery")])
 
     def test_live_refusal_stops_before_dispatch_and_keeps_the_step(self):
         boundary = turn_record.job_boundary
@@ -212,7 +298,12 @@ class RestartTest(GitJobTest):
 
     def test_settled_approval_before_terminal_save_skips_the_patch_and_review(self):
         self.steps[1] = REVIEW_APPROVE
-        with mock.patch.object(dev_jobs.Runner, "end_loop", side_effect=Interrupted):
+        save = dev_jobs.save_job
+        def crash(job):
+            if job["status"] == "done":
+                raise Interrupted()
+            save(job)
+        with mock.patch.object(dev_jobs, "save_job", crash):
             saved = self.interrupt("never")
         self.assertEqual(saved["loop_state"]["stage"], "settled")
         with mock.patch.object(dev_jobs.Runner, "publish_followups", side_effect=AssertionError("repeated patch")):
@@ -221,12 +312,121 @@ class RestartTest(GitJobTest):
         self.assertEqual(len(self.gh.comments()), 1)
         self.assertEqual(self.facts()[-2]["review_status"], "final_published")
 
+    def test_interruption_after_root_close_finds_the_terminal_save(self):
+        self.steps[1] = REVIEW_APPROVE
+        boundary = turn_record.job_boundary
+        def crash(job, stage):
+            result = boundary(job, stage)
+            if stage == "close":
+                self.assertEqual(result, (None, False))
+                raise Interrupted()
+            return result
+        with mock.patch.object(turn_record, "job_boundary", crash):
+            saved = self.interrupt("never")
+        self.assertEqual(saved["status"], "done")
+        self.assertTrue(saved["facts_pending"])
+        done = self.restart()
+        self.assertEqual(self.restart(), done)
+        self.assertEqual(done["verdict"], "approve")
+        self.assertEqual([f["kind"] for f in self.facts()][-2:], ["review_completed", "job_finish"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_root_outage_at_close_and_both_writers_uses_settled_evidence(self):
+        self.steps[1] = REVIEW_APPROVE
+        root = turn_record._root
+        offline = False
+        def outage(argv, data, *args, **kwargs):
+            nonlocal offline
+            if argv == ["boundary", "job"] and data["stage"] == "close":
+                offline = True
+            return (None, "offline", False) if offline else root(argv, data, *args, **kwargs)
+        with mock.patch.object(turn_record, "_root", outage):
+            saved = self.run_job(trace_id=self.tid)
+        self.assertTrue(saved["facts_pending"])
+        self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed"])
+        self.assertTrue(turn_record.job_boundary(dict(saved, verdict="changes"), "repair")[1])
+        done = self.restart()
+        self.assertNotIn("facts_pending", done)
+        self.assertEqual(self.restart(), done)
+        self.assertEqual([f["kind"] for f in self.facts()][-2:], ["review_completed", "job_finish"])
+        self.assertEqual(self.facts()[-1]["verdict"], "approve")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_failed_publication_survives_interruption_before_close(self):
+        boundary = turn_record.job_boundary
+        def crash(job, stage):
+            if stage == "close":
+                raise Interrupted()
+            return boundary(job, stage)
+        with mock.patch.object(turn_record, "job_boundary", crash), \
+                mock.patch.object(FakeGitHub, "comment", side_effect=OSError("offline")):
+            saved = self.interrupt("never")
+        self.assertEqual(saved["status"], "failed")
+        done = self.restart()
+        self.assertEqual(self.restart(), done)
+        self.assertEqual(done["status"], "failed")
+        self.assertNotIn("facts_pending", done)
+        self.assertEqual(self.facts()[-2]["review_status"], "final_local")
+        self.assertEqual(self.facts()[-1]["verdict"], "failed")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_startup_outage_retries_only_the_interrupted_reports(self):
+        with mock.patch.object(turn_record, "note_fact", return_value=(None, "offline", False)):
+            saved = self.interrupt("published")
+        with mock.patch.object(turn_record, "job_boundary", return_value=("offline", False)):
+            stopped = self.restart()
+        self.assertTrue(stopped["facts_pending"])
+        self.assertEqual(stopped["verdict"], "needs attention")
+        self.assertEqual(stopped["review_reports"], saved["review_reports"])
+        self.assertEqual(self.facts(), [])
+        done = self.restart()
+        self.assertNotIn("facts_pending", done)
+        self.assertEqual(self.restart(), done)
+        self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed", "review_completed", "job_finish"])
+        self.assertEqual(self.facts()[-1]["verdict"], "needs_attention")
+        self.assertTrue(turn_record.job_boundary(saved, "take")[1])
+        self.assertEqual(len(self.calls), 2)
+        actions = [e for e in support.agent_actions("dev_job.recovery") if e["trace_id"] == self.tid]
+        self.assertIn("root_unavailable", [e["reason"] for e in actions])
+        self.assertNotIn("off-by-one", json.dumps(actions))
+
+    def test_tampered_reports_after_an_outage_are_refused_once(self):
+        self.interrupt("published")
+        with mock.patch.object(turn_record, "job_boundary", return_value=("offline", False)):
+            stopped = self.restart()
+        stopped["review_reports"][0]["verdict"] = "approve"
+        dev_jobs.save_job(stopped)
+        done = self.restart()
+        self.assertTrue(done["facts_unverified"])
+        self.assertNotIn("facts_pending", done)
+        with mock.patch.object(turn_record, "job_boundary", side_effect=AssertionError("retried refusal")):
+            self.assertEqual(self.restart(), done)
+        self.assertEqual([f["kind"] for f in self.facts()], ["job_pr", "dev_completed"])
+
     def test_unconfirmed_publication_before_post_is_not_retried(self):
         with mock.patch.object(FakeGitHub, "comment", side_effect=Interrupted):
             self.interrupt("never")
         self.assertEqual(self.restart()["verdict"], "needs attention")
         self.assertEqual(self.gh.comments(), [])
         self.assertEqual(self.facts()[-2]["review_status"], "final_local")
+
+    def test_root_attested_review_survives_interruption_before_published_save(self):
+        save = dev_jobs.save_job
+        def crash(job):
+            if job.get("loop_state", {}).get("stage") == "published":
+                raise Interrupted()
+            save(job)
+        with mock.patch.object(dev_jobs, "save_job", crash):
+            saved = self.interrupt("never")
+        self.assertFalse(saved["review_published"])
+        done = self.restart()
+        self.assertEqual(self.restart(), done)
+        self.assertTrue(done["review_published"])
+        self.assertEqual(done["verdict"], "needs attention")
+        self.assertEqual(self.facts()[-2]["review_status"], "final_published")
+        self.assertEqual(self.facts()[-2]["verdict"], "changes")
+        self.assertEqual(len(self.gh.comments()), 1)
+        self.assertEqual(len(self.calls), 2)
 
     def test_root_refuses_nonworker_and_records_only_fixed_metadata(self):
         saved = self.interrupt("developed")

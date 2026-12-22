@@ -32,7 +32,7 @@ support.stub_boto3()
 from board import store as board_store  # noqa: E402
 from chat import bridge_buttons, chat_decisions, chat_elsewhere, chat_reply, turn_core  # noqa: E402
 from devjobs import dev_jobs, job_failures, job_queue  # noqa: E402
-from devjobs import loop_content, loop_facts, pr_sub_prompt  # noqa: E402
+from devjobs import loop_content, loop_facts, loop_recovery, pr_sub_prompt  # noqa: E402
 from devjobs import pr_sub_feed as feed  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
@@ -2202,6 +2202,40 @@ class JobEventTest(Base):
         job = failed_job(pr_number=7)
         subs.job_ended(job)  # the worker finished but root couldn't write the finish line
         self.assert_investigation_queued(sid, job)
+
+    def test_investigation_before_finish_repair_owns_the_failure_report(self):
+        sid = self.active()
+        job = failed_job(pr_number=7, trace_id=tracing.new_trace_id(), facts_pending=True)
+        support.SIGNED_JOBS[job["id"]] = self.now
+        self.addCleanup(support.SIGNED_JOBS.pop, job["id"], None)
+        self.assertEqual(turn_record.job_boundary(job, "close"), (None, False))
+        with mock.patch.object(turn_record, "note_job", return_value=(None, "offline", False)):
+            loop_recovery.terminal_facts(job)
+        self.assert_investigation_queued(sid, job)
+        self.work_once()
+        self.assertEqual(len(self.calls), 1)
+        loop_recovery.repair([dev_jobs.load_job(job["id"])])
+        self.assertNotIn("facts_pending", dev_jobs.load_job(job["id"]))
+        self.assertEqual(loop_facts.read("2000-01-01T00:00:00Z")[-1]["kind"], "job_finish")
+        self.assertIsNone(feed.next_delivery(sid))
+        turns.tick(self.bridge, self.now)
+        self.assertFalse(self.bridge.pending)
+        self.assertEqual(len(self.calls), 1)
+        claim = support.agent_actions("dev_job.failure_report")[-1]
+        self.assertEqual((claim["trace_id"], claim["reason"]), (job["trace_id"], "investigation"))
+        self.assertNotIn(job["task"], json.dumps(claim))
+
+    def test_feed_takes_repaired_finish_before_queued_investigation_starts(self):
+        sid = self.active()
+        job = failed_job(pr_number=7)
+        self.assert_investigation_queued(sid, job)
+        self.end_job(job)
+        self.assertIsNotNone(feed.next_delivery(sid))
+        self.work_once()  # The investigation must yield to the claimed result.
+        self.assertFalse(self.calls)
+        self.deliver()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.events(sid), [])
 
     def test_branch_matched_after_finish_leaves_the_failure_for_investigation(self):
         self.gh = FakeGitHub()

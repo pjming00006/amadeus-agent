@@ -195,11 +195,12 @@ def recover_loop(job, tg, default_chat):
             loop_recovery.take(job)
         except loop_recovery.UnverifiedStep:
             # No execution, checkout cleanup or model-based investigation from untrusted state.
-            verified = loop_recovery.attest(job, "verify")
+            verified = loop_recovery.verify_reports(job)
             reason = ("The worker stopped during a step. Check the saved worktree and PR reviews "
                       "before starting a continuation.")
             job.pop("waiting", None)
             if verified:
+                loop_recovery.confirm_push(job)
                 job["retry_facts"] = True
                 try:
                     dj.apply_control(job, stop_only=True)
@@ -216,6 +217,9 @@ def recover_loop(job, tg, default_chat):
             else:
                 # Do not attest a modified report, look up its repo or use its chat destination.
                 job.update(status="done", finished=dj.now_iso(), verdict="needs attention", attention=reason)
+                if verified is None:
+                    # Root is unavailable. Retry report verification only, never dispatch.
+                    job["facts_pending"] = True
                 with job_claim_lock():
                     dj.save_job(job)
                 dj.job_action(job, "state", "error", "unverified", status="done")

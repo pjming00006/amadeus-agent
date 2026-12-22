@@ -707,31 +707,44 @@ def cmd_boundary_job(stdin):
     req = read_stdin(stdin)
     jid, stage = job_id_of(req), req.get("stage")
     digest, reports = req.get("digest"), req.get("reports")
-    if stage not in ("arm", "record", "take", "verify", "close") or jid == "other":
+    if stage not in ("arm", "record", "take", "verify", "prepare", "close", "repair") or jid == "other":
         raise Refused("invalid job boundary")
     trace.trace(job=jid, stage=stage)
-    if not all(isinstance(v, str) and signed.HEX64(v) for v in (reports, digest)):
+    hashes = [reports, digest, *(req[k] for k in ("settlement", "interrupted") if k in req)]
+    if not all(isinstance(v, str) and signed.HEX64(v) for v in hashes):
         raise Refused("invalid boundary digest")
     with approval.Lock(CHECKED_LOCK):
         kept, _ = kept_job_file(jid)
         if (not kept or jid not in checked_jobs() or not req.get("trace_id")
                 or kept["job"].get("trace_id") != req["trace_id"]):
             raise Refused("no matching checked job")
-        if stage == "verify":
+        if stage == "verify" or (stage == "repair" and kept.get("loop_closed")):
             if kept.get("reports") != reports:
                 raise Refused("job reports changed")
             return 0
         if kept.get("loop_closed"):
             raise Refused("job already closed")
+        if stage == "prepare":
+            # Keep the running evidence until the worker saves the terminal record.
+            kept["settlement"] = reports
+            files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))
+            return 0
+        if stage == "repair" and kept.get("settlement") != reports and not (
+                req.get("interrupted") and kept.get("reports") == req["interrupted"]):
+            raise Refused("no matching terminal outcome")
         # Retire even a mismatched snapshot. Restoring an older queue file cannot retry the step.
         boundary = kept.pop("boundary", None)
         if stage == "take" and (boundary != digest or kept.get("reports") != reports):
             if boundary:
                 files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))
             raise Refused("no matching unused job boundary")
+        if stage != "take":
+            kept.pop("settlement", None)
         if stage == "arm":
             kept["boundary"] = digest
-        elif stage == "close":
+            if "settlement" in req:
+                kept["settlement"] = req["settlement"]
+        elif stage in ("close", "repair"):
             kept["loop_closed"] = True
         kept["reports"] = reports
         files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))

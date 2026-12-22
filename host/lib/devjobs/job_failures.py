@@ -80,6 +80,7 @@ MAX_FILE = 4096
 LOG_LINES, LOG_CHARS, TASK_CHARS, ERROR_CHARS = 40, 3000, 3000, 1500
 log = host_config.log
 _retry_lock = threading.Lock()  # two taps on Retry at once queue one job
+_done_lock = threading.Lock()
 
 
 def dev_jobs():
@@ -120,11 +121,30 @@ def load_done(path=None):
     return {k: e for k, e in v.items() if isinstance(e, dict) and type(e.get("at")) is int}
 
 
-def mark_done(job_id, ran, now=None, path=None):
+def mark_done(job_id, ran, now=None, path=None, *, reporting=False):
     now = int(now or time.time())
-    done = {k: e for k, e in load_done(path).items() if e["at"] > now - DONE_KEEP}
-    done[job_id] = {"at": now, "ran": bool(ran)}
-    host_config.write_json(path or DONE, done)
+    with _done_lock:
+        done = {k: e for k, e in load_done(path).items() if e["at"] > now - DONE_KEEP}
+        if not done.get(job_id, {}).get("reporting"):
+            done[job_id] = {"at": now, "ran": bool(ran), "reporting": reporting}
+            host_config.write_json(path or DONE, done)
+
+
+def claim_report(job_id, ran, now=None):
+    """Serialize the investigation or limit notice with the Feed taking the result."""
+    job = load(job_id) or {"id": job_id}
+    try:
+        with pr_subscriptions.locked() as st:
+            taken = any(job_id in s.get("jobs", []) for s in st["subs"].values() if s.get("card"))
+            mark_done(job_id, ran, now, reporting=not taken)
+    except (OSError, ValueError):
+        # An unreadable subscription store must not suppress the ordinary failure report.
+        dev_jobs().job_action(job, "failure_report", "error", "claim_unavailable")
+        mark_done(job_id, ran, now, reporting=True)
+        taken = False
+    reason = "subscription" if taken else "investigation" if ran else "limit_notice"
+    dev_jobs().job_action(job, "failure_report", "ok", reason)
+    return not taken
 
 
 def ran_since(done, since):
@@ -249,7 +269,8 @@ def _tick(bridge, now):
             limit = host_config.operational_limit("dev_investigations", 0)
         recent = investigation_times(load_done(), now - 86400)
         if len(recent) + queued >= limit:
-            mark_done(job_id, False, now)
+            if not claim_report(job_id, False, now):
+                continue
             log(f"job {job_id} failed: {limit} investigations in 24 h already, not investigated")
             text = notice(f"🛠 Job {job_id} not investigated",
                           ("Limit", f"{limit} automatic investigations per rolling 24 h"),
@@ -274,7 +295,7 @@ def taken(item):
     """The worker took a pending item: an investigation is recorded as done before it runs."""
     if item.get("jobfail_id"):
         try:
-            mark_done(item["jobfail_id"], True)
+            claim_report(item["jobfail_id"], True)
         except OSError as e:
             log(f"couldn't record the investigation of job {item['jobfail_id']} as done: {e!r}")
 

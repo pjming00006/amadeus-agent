@@ -59,21 +59,34 @@ The controller still checks the reviewed step and commit before counting the rou
   and recovery consume the same permission once under the claim and root locks. Replacing a
   job file, reading activity or copying a PR comment cannot grant another step.
 - At startup, each interrupted job keeps its lease and worker slot. The worker checks the
-  original deadline, controls, checkout, repository, open PR, target, branch and head. GitHub
+  saved deadline, controls, checkout, repository, open PR, target, branch and head. Completed
+  lease waits extend the deadline. Time offline counts against it. GitHub
   reads run in job threads. A confirmed development step can go to review, and a published
   review can finish acceptance without posting again. An accepted round keeps its count.
   The controller decides whether to fix, check the merge or finish. A settled result skips
-  the PR edit. No new job signature or extra round is issued.
+  the PR edit. A later review resumes the completed reviewer session on the same profile
+  and login. No new job signature or extra round is issued.
+- Before pushing a fix, the worker saves its report and intended commit. It records a successful
+  push before editing the PR description. If the push response is lost, the worker checks the
+  exact PR, target, repository, branch and commit on GitHub. A confirmed push gets its own
+  activity fact even when the PR edit remains uncertain. Check the description before continuing.
 - A missing or spent permission, uncertain push or review post, changed head or unverifiable
   budget ends the run with **needs attention**. The worker never restarts an in-flight model
   session. Check the job with `agent-dev show ID`, inspect the PR’s commits and reviews and
   save any changes in a retained worktree before removing it. If work remains, start an
   explicit `agent-dev start --repo REPO --continue PR` with a fresh budget. Add
   `--review-only` for a review without fixes.
-- Root keeps a separate digest for report repair. The worker retries missing [facts](activity-log.md#loop-events)
-  for interrupted jobs and terminal records marked `facts_pending`. These retries cannot run
-  a step. They use the existing activity IDs and never scan historical activity. Repair is
-  best effort while root still has its checked job copy.
+- Root keeps a separate digest for report repair. It records the expected outcome while keeping
+  the running evidence. The worker saves the terminal record with `facts_pending` before root
+  closes the run. A restart on either side of the close can verify the result.
+- If root is unavailable at startup, the job stops with **needs attention**. The worker retries
+  verification of the saved reports without running another step. Running reports alone can
+  establish only that the run was interrupted. They cannot prove approval.
+- The worker retries missing [facts](activity-log.md#loop-events) for interrupted jobs and terminal
+  records marked `facts_pending`. It reuses activity IDs without scanning historical activity.
+  Repair is best effort while root still has matching evidence. If root rejects the reports,
+  the worker marks them `facts_unverified` and stops retrying. Check the worktree and GitHub
+  directly in that case.
 
 **Dev chat.** `/devchat here` sent in a group (owner only: the Lambda's allowlist, then the bridge's; recorded
 by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/chat/dev_chat.py`, `~/.local/state/remote-agent/

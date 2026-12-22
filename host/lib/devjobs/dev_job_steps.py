@@ -141,11 +141,19 @@ class JobSteps:
             self.check_cancel()
         options = ("-u",) if upstream else ()
         ref = f"{head}:refs/heads/{branch}" if head else branch
+        reporting = (stage in ("fix", "continue", "defer") and self.job.get("pr_number") and self.pending_step)
+        if reporting:
+            self.job["pending_push"] = {"head": head or self._git(cwd, "rev-parse", "HEAD"),
+                                        "base": self.base, "step": self.pending_step}
+            loop_recovery.save(self, "push_pending")
         try:
             self._git(cwd, "push", "--quiet", *options, "origin", ref)
         except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
             job_action(self.job, "push", "error", "git_error", stage=stage)
             raise
+        if reporting:
+            # Cancellation or a lost response to the independent PR edit must not hide the push.
+            self.report_published_step(head=self.job.pop("pending_push")["head"])
         job_action(self.job, "push", "ok", stage=stage)
         if not self.job.get("finishing"):
             self.check_cancel()
@@ -233,7 +241,6 @@ class JobSteps:
         if recovered:
             self.verify_pr("continue")
             self.push_branch(dev_dir, branch, "continue")
-            self.report_published_step()
             self.note(f"pushed the commits local branch {branch} had that origin didn't")
         # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
         if pr:
@@ -486,16 +493,20 @@ class JobSteps:
         pushed = self._git(dev_dir, "rev-parse", "HEAD") != head
         if not pushed:
             self.note("dev agent made no new commits")
+            if self.job.get("pr_number") and self.pending_step:
+                self.job["pending_edit"] = dict(self.pending_step, head=head)
+                loop_recovery.save(self, "edit_pending")
         else:
             self.lease_check("push")
             self.push_branch(dev_dir, branch, "fix")
-        return self.refresh_pr_body(gh, pr_number, reply) or pushed
+        edited = self.refresh_pr_body(gh, pr_number, reply)
+        self.job.pop("pending_edit", None)
+        return edited or pushed
 
-    def report_published_step(self, *, resume=False):
+    def report_published_step(self, *, resume=False, head=None):
         if self.pending_step and self.pr_number:
-            head = self.loop.head if resume else self._git(self.dev_dir, "rev-parse", "HEAD")
-            report = loop_content.add_step(self.job, head, **self.pending_step)
-            loop_recovery.save(self, "developed", resume=resume)
+            report = loop_content.add_step(self.job, head or self.loop.head, **self.pending_step)
+            loop_recovery.save(self, "developed" if resume else "pushed", resume=resume)
             if report["stage"] == "dev":
                 pr_subscriptions.job_linked(self.job)
             pr_subscriptions.job_progress(self.job, "dev_completed", report=report)

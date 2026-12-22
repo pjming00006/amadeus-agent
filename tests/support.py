@@ -475,10 +475,10 @@ def _worker_root(argv, data, run=None, trace_id=None):
     if argv == ["boundary", "job"]:
         key, stage = (data["id"], data["trace_id"]), data["stage"]
         digest, reports = JOB_BOUNDARIES.get(key, (None, None))
-        if ((stage in ("take", "verify") and reports != data["reports"])
+        if ((stage in ("take", "verify", "repair") and reports != data["reports"])
                 or (stage == "take" and digest != data["digest"])):
             return None, "no matching boundary", True
-        if stage != "verify":
+        if stage not in ("verify", "prepare"):
             JOB_BOUNDARIES[key] = (data["digest"] if stage == "arm" else None, data["reports"])
         return "", None, False
     if argv == ["review", "job"]:

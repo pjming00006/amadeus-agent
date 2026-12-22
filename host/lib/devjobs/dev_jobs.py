@@ -605,7 +605,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
             if not job.get("review_only"):
                 self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
-                self.report_published_step()
 
         retained_lease = self.deferred_lease(original_lease, holder)
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)

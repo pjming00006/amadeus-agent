@@ -268,17 +268,26 @@ def job_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def report_digest(job):
+    fields = ("id", "trace_id", "repo", "github_repo", "branch", "pr_number", "pr_url", "continues",
+              "review_reports", "step_reports", "progress_reviews", "status", "review_only", "sync",
+              "expected_repo", "expected_head", "chat_id", "continuation_id", "pending_push", "review_published")
+    if job.get("status") != "running":
+        fields += ("finished", "verdict", "round")
+    return job_digest([job.get(k) for k in fields])
+
+
 def job_boundary(job, stage):
     # Bind the entire execution snapshot, including the lease and controls. Report repair
     # can still work after the next step starts or a Retry adds fields to a terminal job.
-    fields = ("id", "trace_id", "repo", "github_repo", "branch", "pr_number", "pr_url", "continues",
-              "review_reports", "step_reports", "progress_reviews", "status", "review_only", "sync",
-              "expected_repo", "expected_head", "chat_id", "continuation_id")
-    if job.get("status") != "running":
-        fields += ("finished", "verdict", "round", "review_published")
     req = {"id": job["id"], "trace_id": job.get("trace_id"), "stage": stage,
            "digest": job_digest({k: v for k, v in job.items() if k != "retry_facts"}),
-           "reports": job_digest([job.get(k) for k in fields])}
+           "reports": report_digest(job)}
+    if stage == "arm" and job["loop_state"]["stage"] == "settled":
+        req["settlement"] = report_digest(dict(job, status="done", finished=job["settled_at"]))
+    if stage == "repair" and job["status"] == "done" and job.get("verdict") == "needs attention":
+        # The only outcome we can derive from running reports alone. Never authorize a step.
+        req["interrupted"] = report_digest(dict(job, status="running"))
     _, problem, refused = _root(["boundary", "job"], req, trace_id=job.get("trace_id"))
     return problem, refused
 
