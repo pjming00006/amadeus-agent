@@ -8,8 +8,8 @@ Producers:
                  pr_ready (draft -> ready, or "opened" when first seen ready), pr_merged, pr_closed. A PR's state moves
                  on only once its facts are in the log, so a failed write is tried again on the next scan.
   job_fact()     the dev-job worker: dev_completed, review_completed (job_progress) and job_pr (record_pr). A failed
-                 write waits in this process and is tried again at the job's next step (flush()), then dropped with
-                 the job (best effort: logged and traced as dev_job.fact).
+                 write waits in this process and is tried again at the job's next step (flush()), and by the worker from verified
+                 reports after interruption or a failed terminal write.
 Readers: read(since) -> the facts and job results after `since` (loop_events.loop_facts), each id once.
 """
 
@@ -216,6 +216,7 @@ def _try(kind, fields, trace_id):
     if fid == "refused":
         tracing.write_action("dev_job", "dev_job.fact", "refused", "root_refused", trace_id,
                              job_id=fields.get("job"), event=kind)
+        return None
     return True
 
 
@@ -224,7 +225,11 @@ def flush():
     with _lock:
         waiting, _pending[:] = list(_pending), []
     for kind, fields, trace_id in waiting:
-        if not _try(kind, fields, trace_id):
+        try:
+            done = _try(kind, fields, trace_id)
+        except Exception:  # noqa: BLE001 (never block the next job on a writer failure)
+            done = False
+        if done is False:
             with _lock:
                 _pending.append((kind, fields, trace_id))
 
@@ -236,12 +241,46 @@ def job_fact(job, kind, **fields):
     try:
         flush()
         fields = dict(fields, job=job["id"])
-        if not _try(kind, fields, trace_id):
+        done = _try(kind, fields, trace_id)
+        if done:
+            return True
+        if done is False:
             with _lock:
-                if len(_pending) < PENDING_MAX:
-                    _pending.append((kind, fields, trace_id))
+                entry = (kind, fields, trace_id)
+                if len(_pending) < PENDING_MAX and entry not in _pending:
+                    _pending.append(entry)
             tracing.write_action("dev_job", "dev_job.fact", "error", "root_unavailable", trace_id,
                                  job_id=job["id"], event=kind)
     except Exception as e:  # noqa: BLE001  (a fact never stops a job)
         log(f"job {job.get('id')}: fact {kind} not written ({e!r})")
-        tracing.write_action("dev_job", "dev_job.fact", "error", type(e).__name__, trace_id, event=kind)
+        tracing.write_action("dev_job", "dev_job.fact", "error", "writer_error", trace_id, event=kind)
+    job["retry_facts"] = True
+    return False
+
+
+def review_fields(report, *, final=False):
+    # Use the report itself. A later failure, merge review or stop can change the job verdict.
+    status = "local" if report.get("unpublished") else "published"
+    return {"head": report["head"], "round": report["round"],
+            "verdict": loop_events.verdict_code(report.get("verdict")),
+            "findings": len(report.get("findings") or []),
+            "review_status": ("final_" if final else "") + status}
+
+
+def report_facts(job, *, repair=False):
+    """Only the live worker or a verified repair calls this. Root deduplicates stable IDs."""
+    pr = job.get("pr_number")
+    if not pr:
+        return True
+    ok = True
+    if repair:
+        ok = job_fact(job, "job_pr", pr=pr)
+        for step in job.get("step_reports", []):
+            ok &= job_fact(job, "dev_completed", pr=pr, head=step["head"], round=step["round"])
+    progress = job.get("progress_reviews", 0)
+    terminal = job.get("status") != "running"
+    for i, report in enumerate(job.get("review_reports", [])):
+        if (i < progress and repair) or (i >= progress and terminal):
+            final = i >= progress and job["status"] in ("done", "failed") and not job.get("continuation_id")
+            ok &= job_fact(job, "review_completed", pr=pr, **review_fields(report, final=final))
+    return ok

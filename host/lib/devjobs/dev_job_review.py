@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
-from devjobs import dev_job_git, loop_controller, review_policy
+from devjobs import dev_job_git, loop_controller, loop_recovery, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
@@ -114,6 +114,11 @@ class ReviewSteps:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
         pr = self.post_review(rnd, result, commit)
+        if pr and self.job["loop_state"]["stage"] == "published":
+            loop_recovery.take(self.job)
+        return self.accept_review(step, rnd, result, commit, pr)
+
+    def accept_review(self, step, rnd, result, commit, pr):
         if step:
             # Keep the review on the commit it read. A newer tip cannot spend this round or start a fix.
             live = ((pr or {}).get("head") or {}).get("sha")
@@ -128,9 +133,9 @@ class ReviewSteps:
         # Only accepted development results can supply evidence for a later fix.
         if pr and not turn_record.review_evidence(self.job, record=True, trace_id=self.job["trace_id"]):
             self.note("Could not verify this review for a future continuation.")
-        if incomplete:
+        if result["verdict"] == "needs attention":
             raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
-        if not full:
+        if rnd == "merge":
             self.check_cancel()
         return result
 
@@ -170,11 +175,11 @@ class ReviewSteps:
         review = {"round": rnd, "head": commit, "verdict": result["verdict"],
                   "findings": finding_texts(result["findings"])}
         # Verification or publication can fail after the reviewer has finished.
-        self.update(review_published=False, review_commit=commit,
-                    review_reports=[*reviews, dict(review, unpublished=True)])
+        self.job.update(review_published=False, review_commit=commit, open_findings=[],
+                        review_reports=[*reviews, dict(review, unpublished=True)])
+        loop_recovery.save(self, "publication_pending")
         self.pending_review = True
         if self.gh and self.pr_number:
-            self.update(open_findings=[])
             pr = self.verify_pr("publish")
             # A step stop includes publication of the current verdict. Only "now" interrupts it.
             apply_control(self.job, now_only=True)
@@ -188,14 +193,18 @@ class ReviewSteps:
                 where = "the merge review" if rnd == "merge" else f"review round {rnd}"
                 self.fail(f"Could not publish {where} to GitHub (PR #{self.pr_number}). {str(e)[:300]}",
                           reason="review_publication")
-            self.update(review_published=True, review_reports=[*reviews, review], published_round=rnd,
-                        github_repo=self.gh_repo(), open_findings=blocking_findings(result))
-            tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
+            self.job.update(review_published=True, review_reports=[*reviews, review], published_round=rnd,
+                            github_repo=self.gh_repo(), open_findings=blocking_findings(result))
         if rnd != "merge":
             self.followup_findings.clear()  # full reviews report all still-open follow-ups
         for finding in result["findings"]:
             if finding.get("severity") == "followup" and finding not in self.followup_findings:
                 self.followup_findings.append(finding)
+        if pr:
+            live = (pr.get("head") or {}).get("sha")
+            stale = self.loop.kind == "development" and live and live != commit
+            loop_recovery.save(self, "stale" if stale else "published", resume=not stale)
+            tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         return pr
 
     def matches_subscription(self, stage, pr):

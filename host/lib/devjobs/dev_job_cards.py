@@ -38,6 +38,8 @@ def remaining(job):
 # m1lke7 in remote-agent", "Waits: memory (…)") and its declared scope when it has one.
 
 JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
+UNVERIFIED = "needs attention · outcome not verified"
+UNVERIFIED_CHECK = "Check: the saved worktree, the PR and its reviews before a continuation"
 VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly",
                  "accepted": "accepted with follow-ups"}
 
@@ -85,6 +87,9 @@ def job_state(job, now, position=None):
         created = parse_time(job.get("created"))
         waited = compact_duration((now - created).total_seconds()) if created else None
         return f"{state} · waiting {waited}" if waited else state
+    if job.get("facts_unverified"):
+        # Root rejected the saved outcome: never show it, whatever the record claims.
+        return f"ran {ran} · {UNVERIFIED}" if ran else UNVERIFIED
     if status in ("failed", "cancelled") and not started:
         return f"{status} (never started)"
     if status == "done":
@@ -122,6 +127,8 @@ def job_times(job, now, zone):
 
 
 def job_emoji(job):
+    if job.get("facts_unverified"):
+        return "⚠️"
     if job.get("status") == "done" and job.get("verdict") not in (None, "approve", "clean", "accepted"):
         return "⚠️"  # done, but with findings left or needing the owner
     if job.get("status") == "running" and job.get("waiting"):
@@ -196,6 +203,8 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
             lines.append(f"  Rounds requested: {job['requested_rounds']} at the next step")
         elif not job.get("sync") and (job.get("max_rounds") or job.get("review_rounds")):
             lines.append(f"  Rounds left: {remaining(job)}")
+    if job.get("facts_unverified"):
+        lines.append(f"  {UNVERIFIED_CHECK}")
     if held:
         lines.append(f"  Lease: held by PR #{job['pr_number']}")
     if job.get("pr_url"):
@@ -223,6 +232,10 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     route = (("Profile pin", chat_selection.name(pin) if pin else "Default"),
              ("Selected profile", profile_label(job)))
     details = []
+    if claimed := job.get("unverified_outcome"):
+        # Evidence for the inspection only, kept out of the card's state line.
+        details.append("Unverified saved outcome: " + ", ".join(
+            f"{k} {one_line(str(v), 200)}" for k, v in claimed.items() if k in ("status", "verdict", "finished")))
     unread = job.get("unread_files") or []
     if unread:
         text += f"\nUnread files: {len(unread)}"

@@ -78,12 +78,13 @@ class RouteSteps:
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
         self.route_pending = bool(self.route_id or job.get("expected_head"))
+        self.resume_profile = None
 
     @host_config.turn_settings()
     def agent_turn(self, session, text, workdir, rules, readonly=False):
-        if self.route_pending and session is None:
+        if self.route_pending and (session is None or self.resume_profile):
             self.route_pending = False
-            return self.first_turn(text, workdir, rules, readonly)
+            return self.first_turn(session, text, workdir, rules, readonly)
         sandbox = self.turn_sandbox(readonly)
         return self.attempt(session, text, workdir, rules, readonly, sandbox)
 
@@ -140,7 +141,7 @@ class RouteSteps:
             self.note(f"shared memory section skipped: {e}")
             return rules
 
-    def first_turn(self, text, workdir, rules, readonly):
+    def first_turn(self, session, text, workdir, rules, readonly):
         """Walk the signed launch order through route_dispatch, advancing only on a verified pre-work refusal."""
         mode = self.job.get("route_mode", "down")
         trace_id, meta = self.job["trace_id"], {"job_id": self.job["id"]}
@@ -156,6 +157,11 @@ class RouteSteps:
                 else:
                     candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, profiles=profiles,
                                                       fresh=False)
+                if self.resume_profile:
+                    candidates = tuple(sel for sel in candidates if sel.candidate.id == self.resume_profile
+                                       and (sel.agent, sel.account) == (self.agent, self.account))
+                    if not candidates:
+                        self.fail("The selected job profile is no longer available.")
             except (Failed, job_routes.RouteError) as e:
                 job_routes.record(None, "refused", "rules_unreadable", trace_id, "dev_job", kind="dev",
                                   candidate=self.route_id, mode=mode, **meta)
@@ -182,7 +188,7 @@ class RouteSteps:
                     sandbox = self.turn_sandbox(readonly, sel.destination)
                     step.started(sandbox=sandbox)
                     return route_dispatch.Attempt(
-                        self.attempt(None, text, workdir, rules, readonly, sandbox),
+                        self.attempt(session, text, workdir, rules, readonly, sandbox),
                         "ok", "completed")
                 except SafeStartFailure as e:
                     return route_dispatch.Attempt(retry=e.reason, note=str(e))

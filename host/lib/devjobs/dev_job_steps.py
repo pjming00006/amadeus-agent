@@ -7,9 +7,11 @@ dev, fix or sync turn runs and nothing is pushed. A conflict with the fresh defa
 review, ends the job "needs attention", never "ready to merge".
 """
 
+from dataclasses import asdict
+
 from chat.notice_format import shorten
 from ra_common.text import one_line
-from devjobs import loop_controller, pr_subscriptions
+from devjobs import loop_content, loop_controller, loop_recovery, pr_subscriptions
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
@@ -28,6 +30,81 @@ class JobSteps:
                      and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
         apply_control(self.job, stop_only=bool(reviewing))
 
+    def run_steps(self, pr=None, result=None):
+        job = self.job
+        while True:
+            step = self.loop.step
+            if step.action == "review_only":
+                return self.begin_review_only(pr)
+            if step.action == "sync":
+                self.begin_continuation(pr)
+                return self.run_sync_job()
+            if step.action in ("continue", "resume"):
+                self.last_comment = self.begin_continuation(pr)
+                prior = self.open_review() if self.pr_number and step.action == "continue" else None
+                head = self._git(self.dev_dir, "rev-parse", "HEAD")
+                self.loop = self.loop.refresh(job).complete(step, head=head,
+                                                           verified_head=prior and prior["review_commit"])
+                if self.loop.action == "fix":
+                    self.update(previous_round=prior["published_round"])
+                    result = {"summary": "Open findings from the previous review.", "findings": prior["open_findings"]}
+                    self.result = result
+                if self.pr_number:
+                    loop_recovery.save(self, "continued", resume=True)
+                    loop_recovery.take(job)
+            elif step.action in ("dev", "fix"):
+                if step.action == "dev":
+                    self.run_dev()
+                else:
+                    self.report_pending_review(resume=True)
+                    self.run_review_fix(step.round, self.summary, result)
+                self.loop = self.loop.complete(step, head=self._git(self.dev_dir, "rev-parse", "HEAD")).refresh(job)
+                if self.pending_step:
+                    self.report_published_step(resume=True)
+                elif self.pr_number:
+                    loop_recovery.save(self, "developed", resume=True)
+                    loop_recovery.take(job)
+            elif step.action == "review":
+                if step.round == 1:
+                    self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
+                result = self.review_round(self.last_comment)
+            elif step.action == "final_check":
+                self.tell(f"review {step.round} approved", emoji="✅")
+                if not self.final_check():  # A final sync reports its own merge review.
+                    self.loop = self.loop.complete(step)
+            elif step.action == "finish":
+                self.phase = None
+                return self.loop.verdict, result
+            else:
+                self.fail("Unknown development step.")
+
+    def resume_steps(self):
+        """Continue a claimed boundary. A published review still needs its normal acceptance checks."""
+        job, result = self.job, self.result
+        stage = job["loop_state"]["stage"]
+        if stage == "settled":
+            return job["verdict"], result
+        if stage == "accepted":
+            if self.loop.kind == "review_only":
+                return self.finish_review_only(result)
+            if self.loop.action != "final_check":
+                self.finish_steps(after_review=True)
+        if stage == "published":
+            rnd = job["published_round"]
+            step = self.loop.step if self.loop.kind == "development" else None
+            self.phase = ("review", job.get("round", 0))
+            self.accept_review(step, rnd, result, job["review_commit"], self.recovered_pr)
+            if self.loop.kind == "review_only":
+                return self.finish_review_only(result)
+            if rnd == "merge":
+                if result["verdict"] != "approve":
+                    raise NeedsAttention("The reviewer found issues in the merge resolution.")
+                if self.refresh_conflicts():
+                    raise NeedsAttention("The base branch changed. Check the merge again.")
+                return "approve", result
+            self.finish_review(rnd, result)
+        return self.run_steps(result=result)
+
     def finish_steps(self, *, after_review=False):
         """Serialize the last control check with closing the run or handing it to a deferred job."""
         with job_claim_lock():
@@ -38,8 +115,10 @@ class JobSteps:
 
     def end_loop(self, outcome, *, reason=None, **updates):
         self.loop = self.loop.refresh(self.job).end(outcome, child=updates.get("continuation_id"))
+        self.job["loop_state"] = {"stage": "terminal", "state": asdict(self.loop),
+                                  "step": self.job.get("loop_state", {}).get("step")}
         finish_job(self.job, self.loop.status, "error" if outcome in ("failed", "needs_attention") else "ok",
-                   reason or (outcome if outcome != "done" else None), **updates)
+                   reason or (outcome if outcome != "done" else None), loop_run=True, **updates)
 
     def finish_needs_attention(self, error):
         job = self.job
@@ -62,21 +141,39 @@ class JobSteps:
             self.check_cancel()
         options = ("-u",) if upstream else ()
         ref = f"{head}:refs/heads/{branch}" if head else branch
+        reporting = (stage in ("fix", "continue", "defer") and self.job.get("pr_number") and self.pending_step)
+        if reporting:
+            self.job["pending_push"] = {"head": head or self._git(cwd, "rev-parse", "HEAD"),
+                                        "base": self.base, "step": self.pending_step}
+            loop_recovery.save(self, "push_pending")
         try:
             self._git(cwd, "push", "--quiet", *options, "origin", ref)
         except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
             job_action(self.job, "push", "error", "git_error", stage=stage)
+            if reporting:
+                # A transport error can follow remote acceptance. Stop before the independent PR edit.
+                if loop_recovery.attest(self.job, "verify"):
+                    loop_recovery.confirm_push(self.job, self.gh)
+                raise loop_recovery.UnverifiedStep(
+                    "Git did not confirm the push. Check the PR commits and description against the saved "
+                    "worktree before continuing.") from None
             raise
+        if reporting:
+            # Cancellation or a lost response to the independent PR edit must not hide the push.
+            self.report_published_step(head=self.job.pop("pending_push")["head"])
         job_action(self.job, "push", "ok", stage=stage)
         if not self.job.get("finishing"):
             self.check_cancel()
 
-    def record_pr(self, pr):
+    def record_pr(self, pr, *, initial=False):
         self.pr_number = pr["number"]
         fields = {"pr_url": pr["html_url"], "pr_number": self.pr_number, "github_repo": self.gh_repo()}
         if self.loop.action == "continue":
             fields["loop_id"] = loop_controller.lineage(self.job | fields, self._list_jobs())
-        self.update(**fields)
+        self.job.update(fields)
+        if initial:  # The initial step and its link are saved together.
+            return
+        loop_recovery.save(self, "linked")
         pr_subscriptions.job_linked(self.job)  # the job_pr fact: the log links the job to its PR
 
     def refresh_pr_body(self, gh, pr_number, reply):
@@ -141,7 +238,7 @@ class JobSteps:
             # A stop can leave a fix unchecked. Even a lease conflict can publish it for a deferred job.
             self.turn_check("fix", 0)
             commits = shorten(" · ".join(recovered.splitlines()), 700)
-            self.prepare_fix_progress(0, f"Recovered work from the previous job.\n{commits}")
+            self.prepare_step_progress(0, f"Recovered work from the previous job.\n{commits}")
         if recovered or by_branch:
             self.lease_check("push", resync=False)
         if not pr and gh and not job.get("sync"):
@@ -151,7 +248,6 @@ class JobSteps:
         if recovered:
             self.verify_pr("continue")
             self.push_branch(dev_dir, branch, "continue")
-            self.report_published_fix()
             self.note(f"pushed the commits local branch {branch} had that origin didn't")
         # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
         if pr:
@@ -221,8 +317,13 @@ class JobSteps:
         ask += (f"\n\nMerge check: {self.merge_check()}"
                 f"\n\nThe runner's repo check on the branch tip (no dev turn ran): {self.check_line}")
         result = self.review_turn(1, ask)
+        return self.finish_review_only(result)
+
+    def finish_review_only(self, result):
+        job = self.job
         verdict = result["verdict"]
-        self.record_review(1, result)
+        if not job.get("completed_rounds"):
+            self.record_review(1, result)
         self.phase = None
         conflicts = self.refresh_conflicts()  # fetches: a default branch that moved during the review counts
         if conflicts:
@@ -261,16 +362,20 @@ class JobSteps:
                 job_action(job, "open_pr", "error", "github_error")
                 raise
             job_action(job, "open_pr", "ok", pr=pr["number"])
-            self.record_pr(pr)
-            pr_subscriptions.job_progress(job, "dev_completed", dev_dir=dev_dir, summary=summary,
-                                          check=self.check_line, check_fix=self.check_fix_summary)
+            self.record_pr(pr, initial=True)
+            self.prepare_step_progress(None, summary)
         else:
             job_action(job, "open_pr", "refused", "no_github_identity")
             self.update(compare_url=self.compare_url())
 
     def record_review(self, rnd, result):
-        self.update(verdict=result["verdict"], completed_rounds=rnd,
-                    github_repo=self.gh_repo(), open_findings=blocking_findings(result))
+        self.job.update(verdict=result["verdict"], completed_rounds=rnd,
+                        github_repo=self.gh_repo(), open_findings=blocking_findings(result))
+        if self.job.get("review_published"):
+            loop_recovery.save(self, "accepted", resume=True)
+            loop_recovery.take(self.job)
+        else:
+            self.update()
         self.check_cancel()
 
     def review_round(self, last_comment):
@@ -301,17 +406,27 @@ class JobSteps:
         if self.check_line:  # after a dev or fix turn of this job
             ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
         result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
+        return self.finish_review(rnd, result)
+
+    def finish_review(self, rnd, result):
         if rnd == 1:
-            self.first_review_commit = job["review_commit"]
+            self.first_review_commit = self.job["review_commit"]
         self.record_review(self.loop.completed, result)
         # A replacement applies after this review. Serialize the decision to finish with the last control.
         if self.loop.action != "final_check":
             self.finish_steps(after_review=True)
         return result
 
-    def report_pending_review(self):
+    def report_pending_review(self, *, resume=False):
         if self.pending_review:
-            pr_subscriptions.job_progress(self.job, "review_completed")
+            reports = self.job["review_reports"]
+            pending = reports[self.job.get("progress_reviews", 0):]
+            self.job["progress_reviews"] = len(reports)
+            loop_recovery.save(self, "reviewed", resume=resume)
+            for report in pending:
+                pr_subscriptions.job_progress(self.job, "review_completed", report=report)
+            if resume:
+                loop_recovery.take(self.job)
             self.pending_review = False
 
     def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
@@ -369,16 +484,14 @@ class JobSteps:
         # Prefer the fix report before the updated PR description for the progress event.
         body = extract_pr_body(summary)
         fix = summary.rpartition(body)[0].strip() if body else summary.strip()
-        self.prepare_fix_progress(rnd, fix or body)
-        if self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
-            self.report_published_fix()
-        else:
-            self.pending_fix = None
+        self.prepare_step_progress(rnd, fix or body)
+        if not self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
+            self.pending_step = None
         self.summary = summary
 
-    def prepare_fix_progress(self, rnd, summary):
+    def prepare_step_progress(self, rnd, summary):
         # The lease check can divert either push through defer_for_pr.
-        self.pending_fix = {"fix_round": rnd, "summary": summary, "check": self.check_line,
+        self.pending_step = {"fix_round": rnd, "summary": summary, "check": self.check_line,
                             "check_fix": self.check_fix_summary}
 
     def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
@@ -387,12 +500,23 @@ class JobSteps:
         pushed = self._git(dev_dir, "rev-parse", "HEAD") != head
         if not pushed:
             self.note("dev agent made no new commits")
+            if self.job.get("pr_number") and self.pending_step:
+                self.job["pending_edit"] = dict(self.pending_step, head=head)
+                loop_recovery.save(self, "edit_pending")
         else:
             self.lease_check("push")
             self.push_branch(dev_dir, branch, "fix")
-        return self.refresh_pr_body(gh, pr_number, reply) or pushed
+        edited = self.refresh_pr_body(gh, pr_number, reply)
+        self.job.pop("pending_edit", None)
+        return edited or pushed
 
-    def report_published_fix(self):
-        if self.pending_fix:
-            pr_subscriptions.job_progress(self.job, "dev_completed", dev_dir=self.dev_dir, **self.pending_fix)
-            self.pending_fix = None
+    def report_published_step(self, *, resume=False, head=None):
+        if self.pending_step and self.pr_number:
+            report = loop_content.add_step(self.job, head or self.loop.head, **self.pending_step)
+            loop_recovery.save(self, "developed" if resume else "pushed", resume=resume)
+            if report["stage"] == "dev":
+                pr_subscriptions.job_linked(self.job)
+            pr_subscriptions.job_progress(self.job, "dev_completed", report=report)
+            if resume:
+                loop_recovery.take(self.job)
+        self.pending_step = None

@@ -28,7 +28,7 @@ sequenceDiagram
   You->>GH: merge, then /deploy
 ```
 
-**Internal loop.** The jobs worker runs one controller in memory for each claimed job
+**Internal loop.** The jobs worker runs one controller for each claimed job
 (`lib/devjobs/loop_controller.py`). The first job ID is the `loop_id`, even before a PR exists.
 The active job has its own ID, signed request, trace and review budget.
 
@@ -48,7 +48,50 @@ The active job has its own ID, signed request, trace and review budget.
 - The runner owns Git, validation, model calls, publication and sync. It keeps full reports in
   the job record and writes metadata to [Activity](activity-log.md#loop-events) for both Feeds.
   Progress never waits for a Subscription, a chat reply or a successful activity write.
-  A worker restart still uses the existing interrupted-job cleanup.
+
+**Worker restart.** The worker saves `loop_state` in the atomic job record. It includes the
+controller phase, step, round, head and remaining work. A local review is marked unpublished
+before the GitHub call. Only a successful response lets the worker save a published review.
+The controller still checks the reviewed step and commit before counting the round.
+
+- Only the jobs worker’s main process can use `ra-turn boundary job`. Root checks the job ID
+  and trace against the checked job and keeps a digest of the exact snapshot. Both live dispatch
+  and recovery consume the same permission once under the claim and root locks. Replacing a
+  job file, reading activity or copying a PR comment cannot grant another step.
+- At startup, each interrupted job keeps its lease and worker slot. The worker checks the
+  saved deadline, controls, checkout, repository, open PR, target, branch and head. Completed
+  lease waits extend the deadline. Time offline counts against it. GitHub
+  reads run in job threads. A confirmed development step can go to review, and a published
+  review can finish acceptance without posting again. An accepted round keeps its count.
+  The controller decides whether to fix, check the merge or finish. A settled result skips
+  the PR edit. A later review resumes the completed reviewer session on the same profile
+  and login. No new job signature or extra round is issued.
+- Before pushing a fix, the worker saves its report and intended commit. It records a successful
+  push before editing the PR description. After a Git error, timeout or restart, the worker
+  checks the exact PR, target, repository, branch and commit on GitHub. A confirmed push gets
+  its own activity fact even when the PR edit remains uncertain. For a description-only fix,
+  the worker can reconstruct the step if root recorded its report after the edit. It never
+  repeats the push or edit. Check the description before continuing.
+- A missing or spent permission, uncertain push or review post, changed head or unverifiable
+  budget ends the run with **needs attention**. The worker never restarts an in-flight model
+  session. Check the job with `agent-dev show ID`, inspect the PR’s commits and reviews and
+  save any changes in a retained worktree before removing it. If work remains, start an
+  explicit `agent-dev start --repo REPO --continue PR` with a fresh budget. Add
+  `--review-only` for a review without fixes.
+- Root keeps a separate digest for report repair. A terminal outcome needs its own evidence:
+  a settled review for approval, or the worker's report of the actual end for a failure. Running
+  steps never confirm a failure in advance. The worker saves the terminal record with `facts_pending` before root closes the run.
+  A restart on either side of the close can verify the result.
+- If root is unavailable at startup, the job stops with **needs attention**. The worker retries
+  verification of the saved reports without running another step. If the outcome cannot be
+  verified, the worker can still restore the facts for reports that match root’s running record.
+  It skips the finish in that case. The job then shows **needs attention** with the check to run,
+  and keeps the rejected outcome in `unverified_outcome`.
+- The worker retries missing [facts](activity-log.md#loop-events) for interrupted jobs and terminal
+  records marked `facts_pending`. It reuses activity IDs without scanning historical activity.
+  Repair is best effort while root still has matching evidence. If root rejects the reports,
+  the worker marks them `facts_unverified` and stops retrying. Check the worktree and GitHub
+  directly in that case.
 
 **Dev chat.** `/devchat here` sent in a group (owner only: the Lambda's allowlist, then the bridge's; recorded
 by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/chat/dev_chat.py`, `~/.local/state/remote-agent/
@@ -500,7 +543,7 @@ no auto-merge, no auto-sync, no GitHub check or status (no new GitHub write cred
   edited / refused) and `pr_validate.notify`, under the scan's trace id. No output, titles or test names. No
   activity record: it changes nothing the owner owns.
 
-**Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
+**Cleanup.** When a job ends, except when recovery keeps an uncertain checkout for inspection, the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
 commits that aren't on origin (a failed push), so no work is lost. The remote branch, and its PR, always stay.
 

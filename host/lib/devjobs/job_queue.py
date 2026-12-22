@@ -85,12 +85,13 @@ def ensure_job_trace(job):
         job["trace_id"] = tracing.new_trace_id()
 
 
-def finish_job(job, status, outcome, reason=None, *, locked=False, **updates):
+def finish_job(job, status, outcome, reason=None, *, locked=False, loop_run=False, **updates):
     from devjobs import dev_job_gates as gates
-    from devjobs import pr_subscriptions
+    from devjobs import loop_recovery, pr_subscriptions
     ensure_job_trace(job)
     dj = _dj()
-    job.update(status=status, finished=dj.now_iso(), **updates)
+    settled = loop_run and status == "done" and job.get("settled_at") and updates.get("verdict") == job.get("verdict")
+    job.update(status=status, finished=job["settled_at"] if settled else dj.now_iso(), **updates)
     pr_subscriptions.capture_head(job)
     key = gates.pr_key(job)
     changes_lease = key and gates.holds_files(job)
@@ -99,11 +100,21 @@ def finish_job(job, status, outcome, reason=None, *, locked=False, **updates):
         if changes_lease:
             job["lease_decided_at"] = time.time_ns()
             state = gates.load()
+        if loop_run:
+            job["facts_pending"] = True
+            if not settled:
+                # Failures, stops and handoffs can bypass the settled review boundary.
+                loop_recovery.attest(job, "prepare")
         dj.save_job(job)
+        # Root can retire the last permission only after the terminal reports are durable.
+        if loop_run:
+            closed = loop_recovery.attest(job, "close")
         job_action(job, "state", outcome, reason, status=status)
         if changes_lease and gates.pr_status(state, key) not in ("closed", "merged"):
             job_action(job, "lease", "ok", "hold", pr=key[1], globs=len(dj.leases.lease_of(job)))
-    if status in ("done", "failed"):
+    if loop_run:
+        loop_recovery.terminal_facts(job, closed=closed)
+    elif status in ("done", "failed"):
         note_activity(job, status)
     pr_subscriptions.job_ended(job)  # a subscribed PR's event (never raises)
 
@@ -279,7 +290,8 @@ def claim(job, locked=False):
             jobs = dj.list_jobs()
             held = gates.held_leases(jobs, gates.load())
             job["loop_id"] = loop_controller.lineage(job, jobs)
-            job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
+            job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held),
+                       loop_state={"stage": "starting"})
             key = "dev_job_timeout_minutes"
             job["timeout_minutes"] = host_config.operational_limit(key, REGISTRY[key].default)
             job["hold_minutes"] = dj.leases.auto_release_minutes()

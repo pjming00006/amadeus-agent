@@ -22,6 +22,7 @@ only what that turn may ask for (ra_common/signed.py).
                                  Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
   sudo ra-turn control job       authorize a stop or replace the remaining rounds from the owner's chat turn
   sudo ra-turn take job          the worker checks for a stop or takes a pending round change once
+  sudo ra-turn boundary job      the worker seals or consumes one step, or verifies report evidence
   sudo ra-turn review job        the worker records or verifies the latest published review digest for a PR
   sudo ra-turn sign sub          pr-sub subscribe / agent-dev start --subscribe: a new PR subscription (JSON on stdin)
                                  -> root's signed copy, kept in SECRETS_DIR/pr-subscriptions/<id>.json (the one that
@@ -489,11 +490,16 @@ def cmd_note_job(stdin):
                                 json.dumps(dict(kept, noted=True), ensure_ascii=False, sort_keys=True))
         elif event == "done" and jid not in checked_jobs():
             raise Refused("this job never ran")
-    body = (kept or {}).get("job") or {}
-    action, outcome = loop_events.JOB_EVENTS[event]
-    details = loop_events.job_details(body, meta, trace_id)
-    if not activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn"):
-        raise Failed("the activity log couldn't be written")  # the queued mark stays: the line is best effort
+        if event != "queued" and kept and kept.get("finished"):
+            print(json.dumps({"ok": True, "duplicate": True}))
+            return 0
+        body = (kept or {}).get("job") or {}
+        action, outcome = loop_events.JOB_EVENTS[event]
+        details = loop_events.job_details(body, meta, trace_id)
+        if not activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn"):
+            raise Failed("the activity log couldn't be written")  # the queued mark stays: the line is best effort
+        if event != "queued" and kept:
+            files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(dict(kept, finished=True)))
     print(json.dumps({"ok": True}))
     return 0
 
@@ -693,6 +699,61 @@ def cmd_control_job(stdin, now, *, take):
     return 0
 
 
+def cmd_boundary_job(stdin):
+    """Only the worker can attest live state. Taking a step burns it before any effects.
+    The reports digest survives consumption and can only verify activity repairs."""
+    trace.trace("turn.boundary_job")
+    require_job_worker()
+    req = read_stdin(stdin)
+    jid, stage = job_id_of(req), req.get("stage")
+    digest, reports = req.get("digest"), req.get("reports")
+    if stage not in ("arm", "record", "take", "verify", "prepare", "close", "repair") or jid == "other":
+        raise Refused("invalid job boundary")
+    if "settlement" in req and stage != "arm":
+        # Only a settled review arms an outcome in advance. A failure needs its own prepare.
+        raise Refused("invalid job boundary")
+    trace.trace(job=jid, stage=stage)
+    hashes = [reports, digest, *(req[k] for k in ("settlement", "interrupted") if k in req)]
+    if not all(isinstance(v, str) and signed.HEX64(v) for v in hashes):
+        raise Refused("invalid boundary digest")
+    with approval.Lock(CHECKED_LOCK):
+        kept, _ = kept_job_file(jid)
+        if (not kept or jid not in checked_jobs() or not req.get("trace_id")
+                or kept["job"].get("trace_id") != req["trace_id"]):
+            raise Refused("no matching checked job")
+        if stage == "verify" or (stage == "repair" and kept.get("loop_closed")):
+            if kept.get("reports") != reports:
+                raise Refused("job reports changed")
+            return 0
+        if kept.get("loop_closed"):
+            raise Refused("job already closed")
+        if stage == "prepare":
+            # Keep the running evidence until the worker saves the terminal record.
+            kept["settlement"] = reports
+            files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))
+            return 0
+        if stage == "repair" and kept.get("settlement") != reports and not (
+                req.get("interrupted") and kept.get("reports") == req["interrupted"]):
+            raise Refused("no matching terminal outcome")
+        # Retire even a mismatched snapshot. Restoring an older queue file cannot retry the step.
+        boundary = kept.pop("boundary", None)
+        if stage == "take" and (boundary != digest or kept.get("reports") != reports):
+            if boundary:
+                files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))
+            raise Refused("no matching unused job boundary")
+        if stage != "take":
+            kept.pop("settlement", None)
+        if stage == "arm":
+            kept["boundary"] = digest
+        elif stage in ("close", "repair"):
+            kept["loop_closed"] = True
+        if stage == "arm" and "settlement" in req:
+            kept["settlement"] = req["settlement"]
+        kept["reports"] = reports
+        files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(kept))
+    return 0
+
+
 def cmd_review_job(stdin):
     """Keep only the latest worker-attested digest per PR, including approvals."""
     trace.trace("turn.review_job")
@@ -792,7 +853,7 @@ def run(argv, stdin=None, now=None):
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or \
         (cmd == "sign" and args in (["task"], ["job"], ["sub"])) or \
-        (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review") and args == ["job"]) or \
+        (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review", "boundary") and args == ["job"]) or \
         (cmd in ("verify", "end", "pin", "note") and args == ["sub"]) or \
         (cmd == "note" and args in (["job"], ["fact"]))
     if not ok:
@@ -808,6 +869,8 @@ def run(argv, stdin=None, now=None):
         return cmd_check_job(stdin, now)
     if cmd in ("control", "take"):
         return cmd_control_job(stdin, now, take=cmd == "take")
+    if cmd == "boundary":
+        return cmd_boundary_job(stdin)
     if cmd == "review":
         return cmd_review_job(stdin)
     if cmd == "inspect":

@@ -94,11 +94,15 @@ def matches(sub, f, job, links, order):
     if kind in PR_FACTS:
         return (bool(core.bound_pr(sub)) and f["pr"] == core.bound_pr(sub) and not before_bind(sub, f, order)
                 and f["id"] not in (sub.get("baseline") or []))
-    if kind == "job_pr":
+    # Final reports belong to the finish delivery, even across separate polls or a delayed repair.
+    if kind == "job_pr" or f.get("review_status") in ("final_published", "final_local"):
         return False
     if before_bind(sub, f, order) and f.get("job") not in (sub["bind"].get("job"), (sub.get("pr") or {}).get("job")):
         return False  # the match came later: only the job that made it reports what it did before
     if job:
+        if (kind == "job_finish" and job.get("status") == "failed"
+                and core.job_failures().load_done().get(job["id"], {}).get("reporting")):
+            return False  # The bridge already took the investigation or sent the limit notice.
         return core.covers(sub, job, progress=kind in PROGRESS)
     # The job's record is gone: only its review can still be reported (as findings unavailable), by the PR it
     # names or its job_pr link.
