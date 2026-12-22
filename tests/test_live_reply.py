@@ -283,6 +283,11 @@ done
         self.assertIsNone(self.runs[-1][0].poll())
         return next(p for p in self.client.delivered if p.get("text") == text)
 
+    def advance_preview_clock(self):
+        # Separate message timestamps while keeping the preview worker's interval clock ticking.
+        previous = telegram_preview.time.monotonic
+        self.enterContext(patch.object(telegram_preview, "time", wraps=time, monotonic=lambda: previous() + 1))
+
     def test_owner_text_is_recorded_before_the_prompt_with_the_turn_trace(self):
         trace = "t_12345678"
         with patch.object(tb.turn_record, "record") as record:
@@ -312,6 +317,7 @@ done
         self.visible("Checking now.")
         preview = self.bridge.running["42"].preview
         progress_ms = preview.last[1]
+        self.advance_preview_clock()
         self.emit(dict(type="user", parent_tool_use_id=None, message=dict(role="user", content=[
                       dict(type="tool_result", tool_use_id="tool", content="hidden")])),
                   start_message("msg_2"), start_block(0, "thinking", thinking=""),
@@ -320,6 +326,7 @@ done
                   start_block(1), chunk("The answer ", 1))
         self.visible("The answer ")
         observed = preview.last[1]
+        self.advance_preview_clock()
         self.emit(chunk("is **ready**.", 1))
         self.visible("The answer is **ready**.")
         self.emit(*finish_message("msg_2", "The answer is **ready**.", 1), result("The answer is **ready**."),
@@ -327,6 +334,7 @@ done
         self.wait(lambda: not self.bridge.running)
         stats, = self.stats()
         self.assertEqual(stats["first_progress_ms"], progress_ms)
+        self.assertLess(stats["first_progress_ms"], observed)
         self.assertEqual(stats["first_answer_ms"], observed)
         finals = [p for m, p, _ in self.client.calls if m == "sendMessage"]
         final, = finals
@@ -668,13 +676,16 @@ done
         self.progress()
         preview = self.bridge.running["42"].preview
         progress_ms = preview.last[1]
+        self.advance_preview_clock()
         os.write(gate, b"a")
         self.wait(lambda: self.client.calls[-1][1].get("text") == "**Done.**")
         observed = preview.last[1]
+        self.advance_preview_clock()
         os.write(gate, b"x")
         self.wait(lambda: not self.bridge.running)
         stats, = self.stats()
         self.assertEqual(stats["first_progress_ms"], progress_ms)
+        self.assertLess(stats["first_progress_ms"], observed)
         self.assertEqual(stats["first_answer_ms"], observed)
 
     def test_group_edits_in_place(self):
