@@ -33,6 +33,7 @@ class ValidateStepTest(unittest.TestCase):
 
     def test_default_validate_prints_the_structured_summary_without_progress(self):
         summary = 'RA_TEST_SUMMARY {"v":1, "ran":42,"failed":[],"errors":[]}'
+        warning = "Warning: test_example.Cases.test_slow took 6.25 s (budget 5 s)"
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory)
             shutil.copy2(ROOT / "Makefile", checkout)
@@ -46,6 +47,7 @@ class ValidateStepTest(unittest.TestCase):
                 '  "-m py_compile") exit 0 ;;\n'
                 '  "-m scripts.test_runner")\n'
                 "    printf '%s\\n' 'test progress' 'Ran 42 tests in 0.1s' >&2\n"
+                f"    echo '{warning}' >&2\n"
                 f"    printf '%s\\n' '{summary}' ;;\n"
                 "  *) exit 99 ;;\n"
                 "esac\n"
@@ -63,5 +65,6 @@ class ValidateStepTest(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         lines = result.stdout.splitlines()
         self.assertEqual([line for line in lines if line.startswith("RA_TEST_SUMMARY ")], [summary])
+        self.assertIn(warning, lines)
         self.assertNotIn("test progress", result.stdout)
         self.assertNotIn("Ran 42 tests in", result.stdout)

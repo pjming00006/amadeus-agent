@@ -48,6 +48,10 @@ class ReviewPolicyTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn("R-API-1", POLICY.prompt(POLICY.select([path]), ""))
 
+    def test_slow_test_warning_is_a_followup(self):
+        facts = {"effect": "slow_test", "trigger": "normal", "rule": "R-TEST-1"}
+        self.assertEqual(POLICY.grade(facts, ""), "followup")
+
     def test_strict_brief_and_special_cases(self):
         facts = {"effect": "data", "trigger": "rare", "rule": "none", "trigger_reason": "A restart interrupts it."}
         self.assertEqual(POLICY.grade(facts, "Mention Review: strict rare cases in the docs."), "followup")

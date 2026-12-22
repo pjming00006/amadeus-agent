@@ -10,6 +10,7 @@ from ra_common.text import clip_units
 from tracing import tracing
 
 WORKING = "⏳ Working…"
+WORKING_DELAY_S = 0.5
 
 
 class Target:
@@ -265,7 +266,7 @@ class Preview:
 
     def run(self, retried=False):
         # A quiet model still needs a Stop control. A fast first note can start delivery early.
-        due, last, sent = time.monotonic() + 0.5, None, 0
+        due, last, sent = time.monotonic() + WORKING_DELAY_S, None, 0
         try:
             while True:
                 with self.condition:

@@ -32,7 +32,8 @@ HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
 
 
 def provider_call(provider, snippet, stdin="", env=None, *, expected_rc=0):
-    script = f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; {snippet}"
+    script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; "
+              f"{support.STDLIB_PYTHON}{snippet}")
     p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input=stdin, capture_output=True,
                        text=True, env=dict(os.environ, **(env or {})), timeout=30)
     if p.returncode != expected_rc:

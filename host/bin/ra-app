@@ -248,6 +248,7 @@ PROXY_USER = "nobody"  # the egress proxy's user: not root, not the app
 MAX_EGRESS = 30  # hostnames in a manifest's "egress"
 MAX_WATCH = 30  # paths in a manifest's "watch"
 EGRESS_SHOWN = 20  # distinct hosts kept per run for the output and the trace
+EGRESS_STOP_POLL_S = 0.1
 RESERVED_ENV_PREFIXES = ("LD_", "PYTHON", "SYSTEMD_", "RA_", "GIT_", "SSH_", "SUDO_", "BASH_FUNC_")
 SANDBOX_HIDDEN = ("-/srv/agent/home", "-/srv/agent/secrets", "-/etc/remote-agent", "-/srv/agent/traces",
                   "-/opt/remote-agent.old", "-/opt/remote-agent.bad", "-/root")
@@ -1745,7 +1746,7 @@ class Egress:
             for _ in range(50):
                 if os.waitpid(self.pid, os.WNOHANG)[0]:
                     break
-                time.sleep(0.1)
+                time.sleep(EGRESS_STOP_POLL_S)
             else:
                 try:
                     os.kill(self.pid, signal.SIGKILL)

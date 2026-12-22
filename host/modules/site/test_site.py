@@ -390,6 +390,9 @@ class SiteControlTest(SiteAppTest):
         self.assertFalse(self.runs or self.proposals())
 
     def prepare(self):
+        self.enterContext(mock.patch.object(ra, "EGRESS_STOP_POLL_S", 0.005))
+        # The temporary app state needs real writes and renames, but no disk flush on every log entry.
+        self.enterContext(mock.patch.object(os, "fsync", lambda fd: None))
         self.configure()
         self.assertIn("siteControl: user ra-app-sitecontrol", self.install())
         ra.write_private(ra.deploy_key(self.app), "fake key")
