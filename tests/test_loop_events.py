@@ -153,6 +153,210 @@ class NoteJobTest(RootBase):
         self.assertEqual(self.events(), [])
 
 
+class QueueExitTest(RootBase):
+    """A queued job leaves the Feed when it starts (root's `check job`) or the owner stops it (root's
+    `control job`), and neither shows as an item: the job files said only queued, done or failed."""
+
+    def signed_job(self, jid, conv):
+        job = {"id": jid, "repo": "r", "task": "Private task text", "title": "Private title", "agent": "claude",
+               "account": "main", "chat_id": OWNER, "origin": {"conv_id": conv}, "status": "queued",
+               "created": at(T0), "trace_id": tracing.new_trace_id()}
+        job["signed"] = signed.sign_job(support.SIGN_KEY, job, None, T0)
+        self.rt.keep_job(job, T0)  # as `ra-turn sign job` does
+        return job
+
+    def feed(self, st, seen):
+        """Hand the log's new lines to note() as chat_decisions does (one state across reads)."""
+        for ev in self.events():
+            eid = chat_decisions.event_id(ev)
+            if eid not in seen:
+                seen.add(eid)
+                ce.note(st, ev, chat_decisions.origin_for({"reqs": {}}, ev), [], chat_decisions.epoch(ev["ts"]),
+                        self.clock + 30)
+
+    def line(self, st, conv):
+        return ce.digest(st.get("elsewhere", []), OWNER, conv, T0 - 3600, "UTC", self.clock + 30)[0]
+
+    def check(self, job):
+        with mock.patch.object(self.rt.turn, "proc_cgroup", return_value=self.rt.JOBS_CGROUP), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(self.rt.cmd_check_job(io.BytesIO(json.dumps(job).encode()), self.clock), 0)
+        self.addCleanup(self.rt.trace.TRACE.clear)
+
+    def test_queued_then_running(self):
+        job = self.signed_job("run001", "aaaa0001")
+        st, seen = {}, set()
+        self.call(self.rt.cmd_note_job, id="run001", event="queued", trace_id=job["trace_id"])
+        self.feed(st, seen)
+        self.assertEqual(self.line(st, "early001"), "[Feed since 01:00: 02:00 job run001 queued here (another conversation)]")
+        self.clock = T0 + 60
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": job["trace_id"]}):
+            self.check(job)
+        start = self.events()[-1]
+        self.assertEqual((start["source"], start["action"], start["outcome"], start["actor"], start["request_id"],
+                          start["subject"]), ("job", "start", "started", "system", "run001", "r"))
+        self.assertEqual(start["details"], {"chat": OWNER, "conv": "aaaa0001", "repo": "r",
+                                            "trace_id": job["trace_id"]})
+        self.feed(st, seen)
+        self.assertEqual(self.line(st, "early001"), "", "a conversation that saw it queued")
+        self.assertEqual(self.line(st, "late0001"), "", "a conversation that first reads the Feed now")
+        self.assertEqual(self.digest("late0002"), "", "every line read at once")
+        drops = [e for e in support.agent_actions("elsewhere.drop") if e["trace_id"] == job["trace_id"]]
+        self.assertEqual([(e["outcome"], e["meta"]["items"]) for e in drops], [("ok", 1)] * 2, "this state, digest()'s")
+        self.clock = T0 + 120
+        self.call(self.rt.cmd_note_job, id="run001", event="done", pr=12, trace_id=job["trace_id"])
+        self.feed(st, seen)
+        self.assertEqual(self.line(st, "late0001"), "[Feed since 01:00: 02:02 job run001 done (PR #12) here "
+                                                    "(another conversation)]")
+        self.assertNotIn("Private", json.dumps(self.events()))
+
+    def test_queued_then_cancelled(self):
+        job = self.signed_job("stop01", "aaaa0001")
+        st, seen = {}, set()
+        self.call(self.rt.cmd_note_job, id="stop01", event="queued")
+        self.feed(st, seen)
+        self.assertIn("job stop01 queued", self.line(st, "early001"))
+        self.clock = T0 + 60
+        self.call(lambda req: self.rt.cmd_control_job(req, self.clock, take=False), id="stop01", rounds="stop",
+                  trace_id=job["trace_id"])
+        stop = self.events()[-1]
+        self.assertEqual((stop["action"], stop["actor"], stop["details"]["rounds"]), ("control", "owner", "stop"))
+        self.feed(st, seen)
+        self.assertEqual(self.line(st, "early001"), "")
+        self.assertEqual(self.line(st, "late0001"), "")
+        self.assertEqual(self.digest("late0002"), "")
+        self.assertIn("stop01", self.rt.checked_jobs(), "root retired the stamp: it never runs")
+
+    def test_a_round_change_keeps_it_queued(self):
+        job = self.signed_job("more01", "aaaa0001")
+        self.call(self.rt.cmd_note_job, id="more01", event="queued")
+        with mock.patch.object(self.rt, "owner_chat_turn", return_value=True):
+            self.call(lambda req: self.rt.cmd_control_job(req, self.clock, take=False), id="more01", rounds=3,
+                      trace_id=job["trace_id"])
+        self.assertEqual(self.events()[-1]["details"]["rounds"], 3)
+        self.assertIn("job more01 queued", self.digest("other"))
+
+
+class RootTraceTest(RootBase):
+    """`ra-turn note job` run as root runs it (main()): one turn.note_job action event, metadata only."""
+
+    def setUp(self):
+        super().setUp()
+        self.traces = self.tmp / "traces"
+        self.enterContext(mock.patch.object(self.rt.trace, "TRACE_DIR", str(self.traces)))
+        self.enterContext(mock.patch.object(self.rt.files, "is_root", return_value=True))
+        self.trace_id = tracing.new_trace_id()
+
+    def main(self, raw):
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": self.trace_id}), redirect_stdout(io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            code = self.rt.main(["note", "job"], io.BytesIO(raw.encode()))
+        return code, err.getvalue()
+
+    def traced(self):
+        text = "".join(f.read_text() for f in sorted(self.traces.glob("*.jsonl")))
+        return text, [json.loads(line) for line in text.splitlines()]
+
+    def test_success_and_refusals(self):
+        self.keep("trace1")
+        self.assertEqual(self.main(json.dumps({"id": "trace1", "event": "queued", "trace_id": self.trace_id}))[0], 0)
+        self.worker.return_value = 202  # not the worker
+        self.assertEqual(self.main(json.dumps({"id": "trace1", "event": "done"}))[0], 3)
+        raw = json.dumps({"id": "trace1", "event": "<b>drop table</b>", "round": "Private raw round"})
+        self.assertEqual(self.main(raw)[0], 3)
+        text, events = self.traced()
+        self.assertEqual([(e["tool"], e["action"], e["outcome"], e["trace_id"], e["meta"]) for e in events],
+                         [("ra-turn", "turn.note_job", "ok", self.trace_id, {"job": "trace1", "event": "queued"}),
+                          ("ra-turn", "turn.note_job", "refused", self.trace_id, {"job": "trace1", "event": "done"}),
+                          ("ra-turn", "turn.note_job", "refused", self.trace_id, {"job": "trace1", "event": "other"})])
+        self.assertTrue(all(e["writer"] == "root" and e["type"] == "action" for e in events))
+        for secret in ("Private", "drop table", "<b>"):
+            self.assertNotIn(secret, text)
+
+    def test_a_lost_line_is_an_error_and_keeps_the_mark(self):
+        self.keep("lost01")
+        with mock.patch.object(self.rt.activity, "write_local", side_effect=OSError("disk full")):
+            code, err = self.main(json.dumps({"id": "lost01", "event": "queued"}))
+        self.assertEqual(code, 1)
+        self.assertIn("activity log couldn't be written", err)
+        self.assertTrue(self.rt.kept_job_file("lost01")[0]["noted"], "a queued mark isn't undone")
+        self.assertEqual(self.traced()[1][-1]["outcome"], "error")
+        self.assertEqual(self.events(), [])
+
+
+class LostLineTest(unittest.TestCase):
+    """A write failure in root's activity writer reaches the best-effort callers through the real commands."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.rt = support.root_activity(self, self.tmp)
+        self.enterContext(mock.patch.object(self.rt.activity, "write_local", side_effect=OSError("disk full")))
+        self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", self.tmp / "jobs"))
+        self.enterContext(mock.patch("sys.stderr", io.StringIO()))  # ra-turn's warning
+
+    def test_note_job(self):
+        from devjobs import job_queue
+        job = {"id": "lost02", "repo": "r", "task": "t", "trace_id": tracing.new_trace_id(), "status": "queued"}
+        support.SIGNED_COPIES[job["id"]] = signed.kept_copy(job, T0)
+        self.addCleanup(support.SIGNED_COPIES.pop, job["id"], None)
+        self.assertFalse(job_queue.note_activity(job, "queued"))
+        (event,) = [e for e in support.agent_actions("dev_job.activity") if e["trace_id"] == job["trace_id"]]
+        self.assertEqual((event["outcome"], event["reason"], event["meta"]["event"]),
+                         ("error", "root_unavailable", "queued"))
+
+    def test_note_sub(self):
+        from devjobs import pr_subscriptions as subs
+        sid = "2c3d4e5f"
+        support.SIGNED_SUBS[sid] = {"id": sid, "repo": "r", "full_name": "o/r", "bind": {"pr": 7}, "note": "",
+                                    "origin": {"chat_id": OWNER, "conv_id": "c0ffee01"}, "grants": []}
+        self.addCleanup(support.SIGNED_SUBS.pop, sid, None)
+        ev = {"kind": "push", "trace_id": tracing.new_trace_id()}
+        subs.note({"id": sid, "pr": {"number": 7}}, ev, "delivered")
+        (event,) = [e for e in support.agent_actions("pr_sub.note") if e["trace_id"] == ev["trace_id"]]
+        self.assertEqual((event["outcome"], event["reason"]), ("error", "root_unavailable"))
+        self.assertTrue(support.SIGNED_SUBS[sid]["active"], "the active mark isn't undone")
+
+
+class VerifyJobTest(unittest.TestCase):
+    def test_only_the_retry_fields_go_to_root(self):
+        from tracing import turn_record
+        sent = []
+
+        def run(argv, input, **kw):
+            sent.append(input)
+            return mock.Mock(returncode=0, stdout=json.dumps({"id": "big001"}), stderr="")
+
+        job = {"id": "big001", "repo": "r", "task": "t", "status": "failed",
+               "review_reports": [{"round": n, "findings": ["x" * 4000] * 20} for n in range(1, 5)]}
+        self.assertGreater(len(json.dumps(job)), signed.MAX_REQUEST)
+        self.assertEqual(turn_record.verify_job(job, run=run)[0], {"id": "big001"})
+        body = json.loads(sent[0])
+        self.assertLess(len(sent[0]), signed.MAX_REQUEST)
+        self.assertEqual(set(body), {k for k in job if k in signed.RETRY_FIELDS})
+        self.assertNotIn("review_reports", body)
+
+
+class KeptJobTest(RootBase):
+    """One reader of root's kept job copies (ra-turn kept_job_file) for note job, control job and verify job."""
+
+    def test_missing_and_unreadable_copies(self):
+        self.keep("good01")
+        self.assertEqual(self.rt.kept_job_file("good01")[0]["job"]["id"], "good01")
+        self.assertEqual(self.rt.read_kept_job("good01")["id"], "good01")
+        self.rt.files.write_private(os.path.join(self.rt.KEPT_DIR, "bad001.json"), "not json")
+        self.rt.files.write_private(os.path.join(self.rt.KEPT_DIR, "bad002.json"), json.dumps({"job": "x"}))
+        for jid, why in (("gone01", "missing"), ("../x", "missing"), ("bad001", "unreadable"),
+                         ("bad002", "unreadable")):
+            with self.subTest(jid=jid):
+                self.assertEqual(self.rt.kept_job_file(jid), (None, why))
+                self.assertIsNone(self.rt.read_kept_job(jid))
+        for jid, message in (("gone01", "queued before root kept copies"), ("bad001", "its copy is unreadable")):
+            with self.subTest(jid=jid), self.assertRaisesRegex(Refused, message):
+                self.call(lambda req: self.rt.cmd_verify_job(req, T0), id=jid)
+        self.refused(self.rt.cmd_note_job, id="bad001", event="queued")
+
+
 class NoteSubTest(RootBase):
     def setUp(self):
         super().setUp()

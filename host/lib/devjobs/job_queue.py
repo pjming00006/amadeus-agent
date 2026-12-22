@@ -8,8 +8,9 @@ refused in a read-only turn: a failed job's investigation can't queue another). 
 (job["trace_id"], every later event of the job uses it) and the queuing turn's (job["origin_trace_id"], RA_TRACE_ID
 or the tap's own), both signed with the rest; root's turn.sign_job event carries the queuing trace.
 
-Activity (note_activity): a job's queued (after the save), done and failed (cancelled jobs aren't) go to the owner's
-activity log through root (`sudo ra-turn note job`, ra_common/loop_events.py), the one record the Feed reads. Best
+Activity (note_activity): a job's queued (after the save, under the claim lock), done and failed (cancelled jobs
+aren't) go to the owner's activity log through root (`sudo ra-turn note job`, ra_common/loop_events.py), the one
+record the Feed reads; root writes its start itself (`check job`) and the owner's stop (`control job`). Best
 effort: a missing line is logged and traced (dev_job.activity) and never stops the job.
 
 root_checked(job, tg, default_chat): dev_jobs.main() before it runs a queued job: root checks the stamp
@@ -317,13 +318,15 @@ def queue_job(job, trace_id=None, *, publish_continuation=None, locked=False):
     job["signed"] = stamp
     if publish_continuation is not None:
         publish_continuation()
-    try:
-        with nullcontext() if locked else job_claim_lock():
+    with nullcontext() if locked else job_claim_lock():
+        try:
             _dj().save_job(job)
-    except OSError:
-        job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
-        raise
-    note_activity(job, "queued")
+        except OSError:
+            job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
+            raise
+        # Before the lock goes: the worker claims (and root checks) under it, and root notes a queueing only
+        # before the job ran. Best effort.
+        note_activity(job, "queued")
 
 
 def root_checked(job, tg, default_chat, locked=False):

@@ -139,9 +139,7 @@ def verify_branch_job(kept, candidate, job, trace_id):
             or (job.get("branch") or (job.get("continues") or {}).get("branch")) != branch
             or type(number) is not int or not 0 < number < 10**9 or (job_pr(job) and job_pr(job) != number)):
         raise Refused("wrong_pr", "the worker match does not belong to this job and branch")
-    # Only the signed fields matter. Completed jobs may contain large assessments and logs.
-    signed, problem, _ = turn_record.verify_job({k: job[k] for k in ra_signed.RETRY_FIELDS if k in job},
-                                               trace_id=trace_id)
+    signed, problem, _ = turn_record.verify_job(job, trace_id=trace_id)  # sends only the signed fields
     if problem or not signed:
         raise Refused("unverified", "could not verify the worker job")
     cont = signed.get("continues") or {}

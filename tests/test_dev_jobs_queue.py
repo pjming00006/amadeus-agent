@@ -201,6 +201,27 @@ class QueueTraceTest(unittest.TestCase):
                               ("ok", {"job_id": new["id"], "event": status})])
             self.assertNotIn("Private job task", json.dumps(events + support.JOB_NOTES))
 
+    def test_the_queued_note_goes_to_root_before_the_worker_can_claim(self):
+        """Root notes a queueing only before the job ran, and the worker claims (and has root check) under the
+        claim lock: the note goes while queue_job still holds it."""
+        import fcntl
+        held = []
+
+        def note_job(job_id, event, run=None, trace_id=None, **meta):
+            with (dev_jobs.JOBS_DIR / ".claim.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held.append(True)
+            return {"ok": True}, None, False
+
+        new = dev_jobs.new_job("r", "Fix it", "", "claude", "main")
+        with mock.patch.object(support.turn_record, "note_job", note_job):
+            dev_jobs.queue_job(new)
+        self.assertEqual(held, [True])
+
     def test_cancelled_jobs_are_not_noted(self):
         new = dev_jobs.new_job("r", "Fix it", "", "claude", "main")
         dev_jobs.queue_job(new)

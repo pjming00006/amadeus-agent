@@ -104,7 +104,7 @@ wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 host/rootlib/ra_common/loop_events.py  dev job and Subscription lines in the activity log: the details root writes
-                                (ra-turn note job|sub, end sub), the Feed's reading of them, the --pr filter
+                                (ra-turn note job|sub, end sub, check job), the Feed's reading of them, the --pr filter
 host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review), set at creation.
                                 Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
@@ -503,7 +503,8 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             observed heads, review eligibility and final PR event with root.
                             `control job` checks chat authority, `take job` checks stops and round changes,
                             `review job` records and verifies published review digests; `note job` writes a dev
-                            job's queued / done / failed activity line (ra_common/loop_events.py)
+                            job's queued / done / failed activity line, `check job` its start line
+                            (ra_common/loop_events.py)
                             The bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start

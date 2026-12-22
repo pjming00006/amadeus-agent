@@ -43,6 +43,7 @@ _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent.parent / "rootlib"
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
 from ra_common import Failed  # noqa: E402
+from ra_common import signed as ra_signed  # noqa: E402
 from ra_common import turn  # noqa: E402
 
 RA_TURN = "/usr/local/bin/ra-turn"
@@ -277,8 +278,10 @@ def migrate_job(checkpoint, trace_id=None):
 
 def verify_job(job, run=None, trace_id=None):
     """Root's own copy of failed job `job` (what it signed) when the record's Retry fields still match it.
-    -> (dict, problem, refused)."""
-    return _json_answer(*_root(["verify", "job"], job, run, trace_id))
+    Only those fields go to root (signed.RETRY_FIELDS): a finished job's review reports and logs can be larger
+    than root takes. -> (dict, problem, refused)."""
+    fields = {k: job[k] for k in ra_signed.RETRY_FIELDS if k in job} if isinstance(job, dict) else job
+    return _json_answer(*_root(["verify", "job"], fields, run, trace_id))
 
 
 def strays(me=None, proc=None, cgroup_fs=None, uid=None, bridge_pid=None):

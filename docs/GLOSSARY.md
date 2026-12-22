@@ -33,8 +33,8 @@ for read-only `prsub` turns. Full review findings come from the job's own record
 
 ## Loop events
 
-The activity log's dev job and Subscription lines, written only by root: a job queued, done or failed, and a
-Subscription's start, events and end. They are the one layer under the Feed and `activity --repo NAME --pr N`.
+The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed
+(and the owner's stop), and a Subscription's start, events and end. They are the one layer under the Feed and `activity --repo NAME --pr N`.
 They hold codes, IDs and counts; the findings they point at stay in the job's record. See
 [Loop events](architecture/activity-log.md#loop-events).
 

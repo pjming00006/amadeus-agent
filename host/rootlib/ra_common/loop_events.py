@@ -3,7 +3,10 @@
 
 Root writes every event here, through `ra-turn` (the host files are root-only and append-only):
   job queue started          `ra-turn note job` queued: a job entered the queue (request id: the job id)
+  job start started          `ra-turn check job`: root let the worker run it (it left the queue)
   job finish done | failed   `ra-turn note job` done / failed: the worker finished it (cancelled jobs aren't noted)
+  job control started        `ra-turn control job` (actor owner): the owner's stop or round change; a stop takes
+                             a queued job out of the queue
   github pr_event ...        `ra-turn note sub`: a Subscription's event (request id: the Subscription id). Event
                              "subscribed" with step "notice": its card went out and delivery started
   github unsubscribe ...     `ra-turn end sub`: root ended it; "active": true when its card had gone out
@@ -20,7 +23,9 @@ Stdlib only.
 import re
 
 JOB_EVENTS = {"queued": ("queue", "started"), "done": ("finish", "done"), "failed": ("finish", "failed")}
-JOB_ACTIONS = ("queue", "finish")
+JOB_START = ("start", "started")
+JOB_ACTIONS = ("queue", "start", "finish")
+STOPS = ("stop", "now", "after-round")  # a job control that takes a queued job out of the queue
 VERDICTS = ("approve", "changes", "clean", "needs_attention", "accepted", "failed", "pr_wait", "unknown")
 CHAT = re.compile(r"-?[0-9]{1,20}").fullmatch
 CONV = re.compile(r"[0-9a-f]{1,16}").fullmatch
@@ -108,6 +113,12 @@ def is_job_event(ev):
     return ev.get("source") == "job" and ev.get("action") in JOB_ACTIONS and ev.get("actor") == "system"
 
 
+def is_job_stop(ev):
+    """The owner's stop of a job (root's `job control` line): a queued job never runs after it."""
+    return (ev.get("source") == "job" and ev.get("action") == "control" and ev.get("actor") == "owner"
+            and (ev.get("details") or {}).get("rounds") in STOPS)
+
+
 def is_sub_event(ev):
     """A Subscription's pr_event (the bridge's, actor system) or its ending (actor owner for a Revoke or a
     cancellation): only ra-turn writes these."""
@@ -140,10 +151,14 @@ JOB_WORDS = {"started": "queued", "done": "done", "failed": "failed"}
 def feed_item(ev):
     """The Feed's fields for one job or Subscription event, or None when it doesn't count (or isn't one):
     a job queued / done / failed; a Subscription's start, each delivered event and its end once its card was out.
+    A job's start or the owner's stop of it -> {"key", "drop": True}: its queued entry goes, and nothing shows
+    (the Feed only ever said queued, done or failed).
     -> {"src", "rid", "key", "word" (jobs), "pr", and for a Subscription "sub", "kind", "reason", "outcome",
     "round", "findings"}. A merge or close and the ending after it share a key (one entry); other Subscription
     items have none (each delivery is its own entry)."""
     d, rid = ev.get("details") or {}, str(ev.get("request_id") or "")
+    if rid and ((is_job_event(ev) and ev.get("action") == JOB_START[0]) or is_job_stop(ev)):
+        return {"src": "job", "rid": rid, "key": f"job:{rid}", "drop": True}  # it left the queue: no Feed entry
     if is_job_event(ev) and rid and ev.get("outcome") in JOB_WORDS:
         return {"src": "job", "rid": rid, "key": f"job:{rid}", "word": JOB_WORDS[ev["outcome"]],
                 "pr": pr_number(d.get("pr"))}

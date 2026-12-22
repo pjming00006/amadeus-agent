@@ -11,7 +11,8 @@ a source word, an id, an outcome, a PR number and where it happened. Group title
 What counts (RELEVANT, first match wins): task created / confirmed / moved / cancelled, follow-up set /
 cancelled, deploy result / rollback, email sent / discarded, Drive share done, calendar change approved, repo
 created, ra-app request approved; plus dev jobs queued / done / failed and a Subscription's start, delivered
-events and ending (ra_common/loop_events.py feed_item()).
+events and ending (ra_common/loop_events.py feed_item()). A job that leaves the queue (root let it run, or the
+owner stopped it) loses its queued entry, and nothing else shows until it's done or failed (drop()).
 Requests made in THIS conversation are left out (its decision lines, chat_decisions, already say it), and so is anything chat_decisions put in this
 conversation as a line (e.g. a deploy result in the owner's current conversation). Pure reads never count.
 
@@ -21,7 +22,8 @@ every new event to note() (its apply()). note() keeps a small digest in the deci
 key "elsewhere": [{"at" (event time), "noted" (when the bridge saw it), "key", "src", "rid", "word", "chat", "conv",
 "shown": [conv ids that got it as a decision line]}, plus "sub", "kind", "pr", ... for a Subscription]), at most
 KEEP_ITEMS, none older than LOOKBACK. A turn only reads that file (atomic writes, so no lock and no wait on a
-running S3 read). Dev jobs and Subscriptions reach the log through root (`ra-turn note job|sub`, `end sub`).
+running S3 read). Dev jobs and Subscriptions reach the log through root (`ra-turn note job|sub`, `end sub`,
+`check job`, `control job`).
 Origin of an activity event: the agent's own request carries it (ra_common.activity.origin(),
 the Lambda's tasks.request_origin: "conv", "chat"); the owner's tap carries only the request id, so it takes
 its request's origin (chat_decisions' "reqs"); a job or Subscription event carries the one root took from its signed
@@ -110,13 +112,33 @@ def add(state, item, trace_id):
     return True
 
 
+def drop(state, key, trace_id):
+    """Take a request's entry out of the Feed (a queued job that started or was stopped). -> dropped?"""
+    trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
+    try:
+        items = state.get("elsewhere") or []
+        kept = [i for i in items if not (isinstance(i, dict) and i.get("key") == key)]
+        if len(kept) == len(items):
+            return False
+        state["elsewhere"] = kept
+    except Exception as exc:  # noqa: BLE001 (a digest problem never costs a delivery)
+        tracing.write_action("bridge", "elsewhere.drop", "error", type(exc).__name__, trace_id)
+        return False
+    tracing.write_action("bridge", "elsewhere.drop", "ok", None, trace_id, items=len(items) - len(kept))
+    return True
+
+
 def note(st, ev, origin, shown, at, now):
     """Keep one activity event for other conversations' digests when it counts. st: the decision state;
     origin: {"conv", "chat"} or None; shown: conv ids that got it as a decision line; at: its epoch.
-    A job or Subscription event (loop_events) carries its own origin. A request's newer state replaces its older
+    A job or Subscription event (loop_events) carries its own origin; a job's start or the owner's stop of it only
+    takes its queued entry out. A request's newer state replaces its older
     item. -> kept? Never raises."""
     try:
         loop = loop_events.feed_item(ev)
+        if loop and loop.get("drop"):
+            drop(st, loop["key"], (ev.get("details") or {}).get("trace_id"))
+            loop = None
         word = None if loop else word_of(ev)
         if not (loop or word):
             return False

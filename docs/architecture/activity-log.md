@@ -41,7 +41,8 @@ flowchart LR
     out); request id the Subscription's id, details fixed codes, ids and counts only (`event`, `step`, `reason`,
     `job`, `pr`, `trace_id`, `round`, `verdict`, `findings`, and `chat`, `conv`, `repo` from root's copy; see
     [Loop events](#loop-events));
-  - `ra-turn` (root) for dev jobs: `job queue` (started) and `job finish` (done or failed), see
+  - `ra-turn` (root) for dev jobs: `job queue` (started), `job start` (started, from `check job`) and
+    `job finish` (done or failed), see
     [Loop events](#loop-events);
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
@@ -127,7 +128,9 @@ writes and the Feed's reading of them.
 
 | Event | Who asks root | What root checks |
 | --- | --- | --- |
-| `job queue` started (request id: the job id) | whoever queued it: `job_queue.queue_job` after the save (`agent-dev start`, Retry, Sync, a continuation, a granted review) | root signed the job, it never ran, and it isn't in the log yet (once per job) |
+| `job queue` started (request id: the job id) | whoever queued it: `job_queue.queue_job` after the save, under the claim lock (`agent-dev start`, Retry, Sync, a continuation, a granted review) | root signed the job, it never ran, and it isn't in the log yet (once per job) |
+| `job start` started | nobody: root writes it in `check job`, when it lets the worker run the job (best effort, never stops the run) | the job's stamp and run-once ledger, as `check job` always does |
+| `job control` started, `rounds` stop / now / after-round (actor owner) | the owner's stop (`control job`, existing event) | as before; for a queued job root retires its stamp, so it never runs |
 | `job finish` done / failed | the dev-job worker's main process (`finish_job`, `root_checked`); cancelled jobs aren't noted | done: the job ran (root's run-once ledger) |
 | `github pr_event` (event `subscribed`, step `notice`) | the chat bridge, once the FYI card is out | root marks its copy `active` (not signed: a root field); a delivered event does too, for a Subscription active before this record existed |
 | `github pr_event` (each step of an event) | the chat bridge (`sudo ra-turn note sub`) | as before; the new codes and counts are checked too |
@@ -140,13 +143,16 @@ writes and the Feed's reading of them.
   from root's copy too. No titles, tasks, notes, PR text or findings.
 - **The Feed** takes a job's queued / done / failed and a Subscription's start, delivered events and ending
   (only when its card had gone out) from these lines (`loop_events.feed_item()`), with the words it always used.
-  A merge or close and the ending after it share one entry. `chat_decisions` tells two Subscription events in one
-  second apart by their own trace id.
+  A merge or close and the ending after it share one entry. A job's `start` or the owner's stop only takes its
+  queued entry out (`chat_elsewhere.drop()`), for every conversation, also one that reads the Feed later; nothing
+  shows until it's done or failed. `chat_decisions` tells two Subscription events in one second apart by their own
+  trace id.
 - **Content.** `host/lib/devjobs/loop_content.py` reads the full findings a line points at: `report(job, round,
   head)` from the job's `review_reports`, which keeps every round (a later round never drops an earlier one), and
   `reviews(job)`, the latest full round and later merge reviews, for a job's result. There is no other copy:
   a `review_completed` event in the Subscription queue carries the job, round and reviewed head, not the findings.
-- **Best effort.** A line root can't write (sudo unavailable, a refusal) or content that's gone never stops a job,
+- **Best effort.** A line root can't write (sudo unavailable, a refusal, or root's own write failing: `note job`
+  and `note sub` then exit 1, keeping the queued or active mark they set) or content that's gone never stops a job,
   a delivery or a turn: it is logged and traced (`dev_job.activity`, `pr_sub.note`, `dev_job.content`).
 
 Use `activity --source mail` for owner mail decisions and `activity --source peer` for

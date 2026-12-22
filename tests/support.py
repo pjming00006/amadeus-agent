@@ -224,6 +224,8 @@ def root_activity(test, path):
                 command(request)
             except ra_common.Refused as e:
                 return None, str(e), True
+            except ra_common.Failed as e:  # main() exits 1: turn_record says root didn't answer
+                return None, str(e), False
             finally:
                 rt.trace.TRACE.clear()  # as ra-turn's main() does for each run
         return json.loads(out.getvalue()), None, False
@@ -250,7 +252,7 @@ def root_activity(test, path):
         if job_id in SIGNED_COPIES:
             rt.files.ensure_dir(rt.SECRETS_DIR)
             rt.files.ensure_dir(rt.KEPT_DIR)
-            kept = rt.kept_job_file(job_id) or SIGNED_COPIES[job_id]
+            kept = rt.kept_job_file(job_id)[0] or SIGNED_COPIES[job_id]
             rt.files.write_private(os.path.join(rt.KEPT_DIR, f"{job_id}.json"), json.dumps(dict(kept)))
         rt.files.ensure_dir(rt.SECRETS_DIR)
         rt.files.write_private(rt.CHECKED_FILE, json.dumps({k: int(time.time()) for k in SIGNED_JOBS}))

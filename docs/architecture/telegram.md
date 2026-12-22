@@ -339,7 +339,8 @@ groups. Both default to `on`. Platforms without an adapter get no Feed.
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /
   cancelled, deploy result and rollback, email sent / discarded, Drive share done, calendar change approved,
   repo created, ra-app request approved, dev jobs queued / done / failed, and [Subscription](pr-subscriptions.md)
-  starts, delivered events and endings. Each Subscription appears only outside its own conversation.
+  starts, delivered events and endings. Each Subscription appears only outside its own conversation. A queued
+  job's entry goes once it starts or the owner stops it, and nothing shows for either.
 - **Not repeated here:** a request made in this conversation (its decision lines say it) and anything
   `chat_decisions` put in this conversation as a line (e.g. a deploy result in the owner's current one).
 - Each item shows a source, ID, outcome, PR number when available and where it happened. Cached group titles

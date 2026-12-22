@@ -48,7 +48,8 @@ only what that turn may ask for (ra_common/signed.py).
                                  stdin): root's copy of the job when the fields a Retry takes are still what root
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
-                                 stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
+                                 stdin): its stamp is valid and its id never ran; exit 0, else refused (3). Writes
+                                 the job's `job start` activity line (loop_events: it left the queue)
   sudo ra-turn inspect job       same check for a queued dependency wait, without consuming the job's run-once ID
   sudo ra-turn continue job      sign a continuation of an already checked job (dev-job worker main process only)
   sudo ra-turn migrate job       verify a legacy checkpoint digest or remove the retired digests after migration
@@ -358,15 +359,27 @@ def cmd_end_sub(stdin, now):
     return 0
 
 
+def kept_job_file(jid):
+    """Root's kept copy file of job `jid` ({"iat", "job"} from signed.kept_copy(), and "noted" once its queueing is
+    in the log). -> (kept, None), or (None, "missing" | "unreadable")."""
+    if not (isinstance(jid, str) and signed.JOB_ID(jid)):
+        return None, "missing"
+    p = os.path.join(KEPT_DIR, f"{jid}.json")
+    if not os.path.lexists(p):
+        return None, "missing"
+    try:
+        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
+    except ValueError:
+        return None, "unreadable"
+    if not (isinstance(kept, dict) and isinstance(kept.get("job"), dict)):
+        return None, "unreadable"
+    return kept, None
+
+
 def read_kept_job(jid):
     """Root's kept copy of job `jid` (kept_copy()'s "job"), or None."""
-    p = os.path.join(KEPT_DIR, f"{jid}.json")
-    if not (isinstance(jid, str) and signed.JOB_ID(jid)) or not os.path.lexists(p):
-        return None
-    try:
-        return json.loads(files.read_private(p, KEPT_DIR, text=True)).get("job")
-    except (ValueError, AttributeError):
-        return None
+    kept, _ = kept_job_file(jid)
+    return kept["job"] if kept else None
 
 
 def cmd_pin_sub(stdin):
@@ -424,22 +437,12 @@ def cmd_note_sub(stdin):
     trace.trace(sub=sid, event=event, step=step)
     details = loop_events.sub_details(kept, {"event": event, "step": step, "reason": reason, "job": job, "pr": pr,
                                              "trace_id": trace_id}, meta)
-    activity.record("github", "pr_event", SUB_STEPS[step], sid, "system",
-                    f"{event} on {f'#{pr}' if pr else 'a subscribed PR'} in {kept.get('repo')}", details, tool="ra-turn")
+    if not activity.record("github", "pr_event", SUB_STEPS[step], sid, "system",
+                           f"{event} on {f'#{pr}' if pr else 'a subscribed PR'} in {kept.get('repo')}", details,
+                           tool="ra-turn"):
+        raise Failed("the activity log couldn't be written")  # the active mark stays: the line is best effort
     print(json.dumps({"ok": True}))
     return 0
-
-
-def kept_job_file(jid):
-    """Root's kept copy file of job `jid` ({"iat", "job", "noted"}), or None."""
-    p = os.path.join(KEPT_DIR, f"{jid}.json")
-    if not os.path.lexists(p):
-        return None
-    try:
-        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
-    except ValueError:
-        return None
-    return kept if isinstance(kept, dict) and isinstance(kept.get("job"), dict) else None
 
 
 def cmd_note_job(stdin):
@@ -458,7 +461,7 @@ def cmd_note_job(stdin):
         require_job_worker()
     files.ensure_dir(SECRETS_DIR)
     with approval.Lock(CHECKED_LOCK):
-        kept = kept_job_file(jid)
+        kept, _ = kept_job_file(jid)
         if event == "queued":
             if not kept:
                 raise Refused("root has no signed copy of this job")
@@ -471,12 +474,15 @@ def cmd_note_job(stdin):
     body = (kept or {}).get("job") or {}
     action, outcome = loop_events.JOB_EVENTS[event]
     details = loop_events.job_details(body, meta, trace_id)
-    repo = details.get("repo")
-    pr = details.get("pr") or details.get("continues")
-    activity.record("job", action, outcome, jid, "system",
-                    f"{repo}{f' #{pr}' if pr else ''}" if repo else "", details, tool="ra-turn")
+    if not activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn"):
+        raise Failed("the activity log couldn't be written")  # the queued mark stays: the line is best effort
     print(json.dumps({"ok": True}))
     return 0
+
+
+def job_subject(details):
+    repo, pr = details.get("repo"), details.get("pr") or details.get("continues")
+    return f"{repo}{f' #{pr}' if pr else ''}" if repo else ""
 
 
 def cmd_verify_job(stdin, now):
@@ -487,14 +493,12 @@ def cmd_verify_job(stdin, now):
     job = read_stdin(stdin)
     jid = job_id_of(job)
     trace.trace(job=jid)
-    p = os.path.join(KEPT_DIR, f"{jid}.json")
-    if jid == "other" or not os.path.lexists(p):
+    kept, why = kept_job_file(jid)
+    if why == "missing":
         raise Refused(f"root has no signed copy of this job (queued before root kept copies, or more than "
                       f"{KEPT_MAX_AGE // 86400} days ago)")
-    try:
-        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
-    except ValueError:
-        raise Refused("root has no signed copy of this job (its copy is unreadable)") from None
+    if why:
+        raise Refused("root has no signed copy of this job (its copy is unreadable)")
     print(json.dumps(signed.check_retry(kept, job), ensure_ascii=False))
     return 0
 
@@ -529,6 +533,10 @@ def cmd_check_job(stdin, now, *, inspect_only=False):
             return 0
         keep_job(job, job["signed"]["iat"])  # restore an expired Retry copy from the verified record
         files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
+    # It leaves the queue: the Feed drops its queued entry (loop_events). Best effort, never stops the run.
+    details = loop_events.job_details(read_kept_job(jid), {}, trace.current_trace_id())  # root's own copy
+    action, outcome = loop_events.JOB_START
+    activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn")
     print(f"ok: job {jid} may run")
     return 0
 

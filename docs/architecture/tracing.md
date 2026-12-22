@@ -247,7 +247,8 @@ runner, PR sync/validate, the pre-push guard):
   ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
   `finding_chars` at start, the count and total length of the supplied finding texts.
   `elsewhere.add` (tool `bridge`) tracks each Feed entry the bridge notes from the activity log, including dev
-  jobs and Subscriptions (`sub` for a Subscription's). `dev_job.activity` (on the job trace, meta `event`:
+  jobs and Subscriptions (`sub` for a Subscription's); `elsewhere.drop` each queued job entry taken out when the
+  job starts or the owner stops it (meta `items`, on the line's trace id). `dev_job.activity` (on the job trace, meta `event`:
   queued / done / failed) and `pr_sub.note` (refused or error only: `sub`, `event`, `stage`) record whether root
   wrote a job's or a Subscription event's activity line; `dev_job.content` (outcome `error`, reason `no_job` /
   `no_round` or the exception's class, meta `job_id`) a review report the event turn couldn't read.
