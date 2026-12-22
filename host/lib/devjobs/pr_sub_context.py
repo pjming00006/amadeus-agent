@@ -74,7 +74,9 @@ def words(event, *, board=False):
             outcome = "approved"  # the round label already says review
         if type(count) is int and count > 0:
             findings = f"{count} finding{'s' if count != 1 else ''}"
-            outcome = findings if result == "changes" else f"{findings}, {outcome}"
+            outcome = findings if outcome == "findings left" else f"{findings}, {outcome}"
+        if event.get("reviewed_head") and result in ("approve", "changes"):
+            outcome += f" at {dev_job_cards.short_head(event['reviewed_head'])}"
         return f"{label}: {outcome}" if rnd or count else outcome
     if board and kind == "push":
         return "new commits, not reviewed"

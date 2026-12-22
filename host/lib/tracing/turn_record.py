@@ -222,8 +222,9 @@ def pin_sub(sub_id, pr, branch, run=None, trace_id=None, observation=None):
 def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
     """The chat bridge has root write one activity line for a subscription's event (fixed codes, ids and counts
     only: reason, job, pr, round, verdict, findings). -> (dict, problem, refused)."""
+    fields = ("reason", "job", "pr", "round", "verdict", "findings", "head", "reviewed_head", "phase")
     req = {"id": sub_id, "event": event, "step": step, "trace_id": trace_id,
-           **{k: meta.get(k) for k in ("reason", "job", "pr", "round", "verdict", "findings")}}
+           **{k: v for k, v in meta.items() if k in fields and v is not None}}
     return _json_answer(*_root(["note", "sub"], req, run, trace_id))
 
 

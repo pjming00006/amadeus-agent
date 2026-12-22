@@ -26,7 +26,6 @@ class LoopStatusTest(unittest.TestCase):
         path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = support.root_activity(self, path / "root")
         self.addCleanup(self.root.trace.TRACE.clear)
-        self.kind = self.patch(self.root.turn, "kind_of", None)
         self.patch(self.root.turn, "detached", False)
         self.patch(self.root.turn, "bridge_main_pid", 202)
         self.patch(self.root, "in_bridge_turn", True)
@@ -201,16 +200,113 @@ class LoopStatusTest(unittest.TestCase):
         self.assertEqual(len(dj.list_jobs()), 2)
 
     def test_root_refuses_unattended_changes_even_with_owner_environment(self):
-        for kind in ("task", "prsub", "jobfail", "quiet"):
-            self.kind.return_value = kind
-            with self.assertRaises(SystemExit):
+        kinds = ("task", "followup", "prsub", "jobfail", "decision", "checkin")
+        for kind in kinds:
+            with self.subTest(kind=kind), support.live_turn(kind), self.assertRaises(SystemExit):
                 self.cli_call("stop", "first1", "now")
-            with self.assertRaises(SystemExit):
-                self.cli_call("continue", "first1", "--rounds", "1")
-            req = dict(self.first, status="queued", id="unsafe", owner_continue="first1", continues={"pr": 7})
-            self.assertTrue(turn_record.sign("job", req)[2])
         self.assertFalse(dj.cancelled("first1"))
-        self.assertFalse(self.root.read_kept_job("unsafe"))
+        self.finish()
+        for args in (("start", "--repo", "r", "--task", "A fresh task."),
+                     ("continue", "first1", "--rounds", "1"),
+                     ("start", "--repo", "r", "--continue", "7", "--rounds", "1"),
+                     ("start", "--repo", "r", "--continue", "7", "--task", "A new task.")):
+            support.ROOT_RUNS.clear()
+            self.assertIn("Queued job", self.cli_call(*args))
+            req, = [req for verb, req in support.ROOT_RUNS if verb == ("sign", "job")]
+            self.assertIsNotNone(turn_record.sign("job", req)[0])
+            dj.job_path(req["id"]).unlink()
+            Path(self.root.KEPT_DIR, req["id"] + ".json").unlink()
+            for kind in kinds:
+                with self.subTest(args=args, kind=kind), support.live_turn(kind):
+                    self.assertEqual(turn_record.current(quiet=True), kind)
+                    with self.assertRaises(SystemExit):
+                        self.cli_call(*args)
+                    self.assertEqual(support.agent_actions(f"dev_job.{args[0]}")[-1]["outcome"], "refused")
+                    self.assertTrue(turn_record.sign("job", req)[2])
+                    self.assertIsNone(self.root.read_kept_job(req["id"]))
+            self.assertEqual(dj.list_jobs(), [self.first])
+
+    def test_legacy_pr_admission_and_expired_copy(self):
+        args = ("start", "--repo", "r", "--continue", "7", "--rounds", "2")
+        self.finish(status="running")
+        with self.assertRaisesRegex(SystemExit, "still active"):
+            self.cli_call(*args)
+        self.finish()
+        dj.save_job(dict(self.first, id="other1", loop_id="other1"))
+        with self.assertRaisesRegex(SystemExit, "multiple loops"):
+            self.cli_call(*args, "--task", "New task")
+        dj.job_path("other1").unlink()
+        self.finish(task="private edited task")
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.cli_call(*args)
+        self.finish(task="private task")
+        Path(self.root.KEPT_DIR, "first1.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "specify a new task"):
+            self.cli_call(*args)
+        self.cli_call(*args, "--task", "New task")
+        child = dj.list_jobs()[-1]
+        self.assertEqual((child["task"], child["target_repo"]), ("New task", "example/r"))
+        with self.assertRaisesRegex(SystemExit, "still active"):
+            self.cli_call(*args, "--task", "Duplicate")
+        self.assertEqual(len(dj.list_jobs()), 2)
+
+    def test_legacy_pr_uses_signed_source_and_rechecks_after_selection(self):
+        self.finish()
+        args = ("start", "--repo", "r", "--continue", "#7", "--no-keep-hold", "--title", "New title")
+        self.cli_call(*args)
+        child = dj.list_jobs()[-1]
+        self.assertEqual((child["owner_continue"], child["task"], child["title"]), ("first1", "private task", "New title"))
+        self.assertNotIn("keep_hold", child)
+        dj.job_path(child["id"]).unlink()
+
+        def race(*_):
+            dj.save_job(child)
+            return "git@github.com:example/r.git"
+
+        self.remote.side_effect = race
+        with self.assertRaisesRegex(SystemExit, "target changed"):
+            self.cli_call(*args)
+        self.assertEqual(len(dj.list_jobs()), 2)
+
+    def test_mismatched_push_url_blocks_admission_and_publication(self):
+        self.finish()
+        good = "git@github.com:example/r.git"
+        wrong = "git@github.com:other/r.git"
+        for pushes in (wrong, good + "\n" + wrong, ""):
+            self.remote.side_effect = [good, pushes]
+            with self.assertRaisesRegex(SystemExit, "clone changed"):
+                self.cli_call("continue", "first1", "--rounds", "1")
+            self.assertEqual(self.remote.call_args.args[1:], ("remote", "get-url", "--push", "--all", "origin"))
+        self.remote.side_effect = [good, good]
+        self.cli_call("continue", "first1", "--rounds", "1")
+        runner = dj.Runner(dj.list_jobs()[-1], None, None)
+        self.addCleanup(runner.logf.close)
+        self.remote.side_effect = [good, good + "\n" + wrong]
+        with mock.patch.object(runner, "check_cancel"), mock.patch.object(dj.dev_job_git, "vault_git_disabled",
+                return_value=False), mock.patch.object(dj.dev_job_git.leases, "repo_name", return_value=None), \
+                mock.patch.object(dj.dev_job_git.subprocess, "run") as run, self.assertRaisesRegex(dj.JobError, "clone changed"):
+            runner.push_branch(dj.WORKSPACE / "r", self.first["branch"], "continue")
+        run.assert_not_called()
+        self.assertEqual(support.agent_actions("dev_job.push")[-1]["outcome"], "error")
+
+    def test_active_review_distinguishes_the_worker_and_observed_heads(self):
+        self.finish()
+        self.cli_call("continue", "first1", "--rounds", "1")
+        child = dj.list_jobs()[-1]
+        dj.claim(child)
+        child.update(pr_number=7, loop_state={"stage": "started", "step": {"action": "review"},
+                                              "state": {"head": HEAD}})
+        dj.save_job(child)
+        loop_facts.STATE.write_text(json.dumps({"v": 1, "prs": {"r#7": {"head": NEW, "at": 2000000000}}}))
+        status = self.cli_call("status", "first1")
+        for words in ("Stage: review", "Worker head: aaaaaaa", "Observed PR head: bbbbbbb",
+                      "review approved at aaaaaaa (different from observed PR head)"):
+            self.assertIn(words, status)
+        child["loop_state"]["state"]["head"] = "c" * 40
+        dj.save_job(child)
+        status = self.cli_call("status", child["id"])
+        self.assertIn("Worker head: ccccccc", status)
+        self.assertIn("approved at aaaaaaa (older head)", status)
 
     def test_invalid_input_and_changed_task_are_refused_without_trace_content(self):
         self.finish(task="private edited task")

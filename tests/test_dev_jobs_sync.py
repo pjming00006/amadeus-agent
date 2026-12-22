@@ -597,8 +597,13 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.assertEqual((self.runner.loop.active_job, self.roles()), (child["id"], ["review"]))
 
     def test_continue_on_a_conflicting_branch_syncs_first(self):
+        def during_review(cwd):
+            saved = dev_jobs.load_job("abcdef")["loop_state"]
+            self.assertEqual(saved["state"]["head"], self.sh(cwd, "rev-parse", "HEAD"))
+            self.assertEqual(saved["step"]["action"], "review")
+
         self.move_main()
-        self.steps = [[merge_main(), "merged"], REVIEW_APPROVE]
+        self.steps = [[merge_main(), "merged"], [during_review, REVIEW_APPROVE]]
         job = self.run_job(continues={"pr": 49})
         self.assertEqual(self.roles(), ["dev", "review"])
         self.assertIn("Sync turn", self.calls[0][0])

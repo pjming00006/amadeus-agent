@@ -18,7 +18,7 @@ only what that turn may ask for (ra_common/signed.py).
   sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
                                  wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
                                  followup/move in a follow-up's run
-  sudo ra-turn sign job          a new dev job's record (JSON on stdin) -> its "signed" stamp; refused in a jobfail turn.
+  sudo ra-turn sign job          a new job's record -> its stamp. Owner chat, bridge taps or a granted PR review only.
                                  Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
   sudo ra-turn control job       authorize a stop or replace the remaining rounds from the owner's chat turn
   sudo ra-turn take job          the worker checks for a stop or takes a pending round change once
@@ -299,9 +299,8 @@ def sign_review(req, kind, now):
 
 
 def cmd_sign(what, stdin, now):
-    # This process's own ancestry: the turn that ran sudo (Failed: records unreadable). A PR subscription counts a
-    # deploy decision turn too (turn.QUIET_KINDS): it is set only from the owner's own chat turn.
-    kind = turn.kind_of(quiet=what == "sub")
+    # Job and Subscription requests distinguish deploy decisions from interactive owner turns.
+    kind = turn.kind_of(quiet=what in ("sub", "job"))
     trace.trace(f"turn.sign_{what}", kind=kind or "none")
     if turn.detached():
         raise Refused("this process is detached from its chat turn, so root signs nothing for it")
@@ -321,13 +320,16 @@ def cmd_sign(what, stdin, now):
     else:
         trace.trace(job=job_id_of(req))
         # Only the bridge itself queues Retry and Sync taps. The grant below still checks
-        # every field of an automatic review. A manual continuation needs a live owner turn.
-        if (req.get("continues") and kind != grants.SUB_KIND and turn.sudo_caller() != turn.bridge_main_pid()
-                and not owner_chat_turn()):
-            raise Refused("only the owner's chat turn can continue a job")
+        # every field of an automatic review. All other starts need a live owner turn.
+        bridge_tap = (kind is None and (req.get("retry_of") or req.get("sync"))
+                      and turn.sudo_caller() == turn.bridge_main_pid())
+        if kind != grants.SUB_KIND and not bridge_tap and (kind is not None or not in_bridge_turn()):
+            signed.refuse_for(kind, "job", "queuing a dev job")
+            raise Refused("only the owner's chat turn can start or continue a job")
         out = sign_review(req, kind, now) if kind == grants.SUB_KIND else signed.sign_job(load_key(), req, kind, now)
         files.ensure_dir(SECRETS_DIR)
         with approval.Lock(CHECKED_LOCK):
+            prune_kept_jobs(now)
             if "owner_continue" in req:
                 source = read_kept_job(req["owner_continue"])
                 if not owner_chat_turn() or not source or source.get("review_only") or source.get("sync"):
@@ -338,12 +340,13 @@ def cmd_sign(what, stdin, now):
                 if (not source.get("trace_id") or source["trace_id"] != req.get("source_trace_id")
                         or not isinstance(target, dict) or not isinstance(req.get("target_repo"), str)
                         or not signed.matches_job_repo(source, req["target_repo"])
-                        or any(source.get(k) != req.get(k) for k in ("repo", "task", "title", "keep_hold"))
+                        or any(source.get(k) != req.get(k) for k in ("repo", "task"))
+                        or any(source.get(k) != req.get(k) and not req.get(f"override_{k}")
+                               for k in ("title", "keep_hold"))
                         or not loop_events.pr_number(target.get("pr"))
                         or (prior.get("pr") and prior["pr"] != target["pr"])
                         or (branch and branch != target.get("branch"))):
                     raise Refused("the job changed. Check agent-dev status again")
-            prune_kept_jobs(now)
             keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
     return 0
@@ -452,10 +455,13 @@ def cmd_note_sub(stdin):
     sid = req.get("id") if isinstance(req.get("id"), str) and signed.SUB_ID(req["id"]) else None
     event, step = (v if isinstance(v, str) else None for v in (req.get("event"), req.get("step")))
     reason, job, pr, trace_id = req.get("reason"), req.get("job"), req.get("pr"), req.get("trace_id")
-    meta, bad = loop_events.checked_meta({k: req.get(k) for k in ("round", "verdict", "findings")})
+    fields = ("round", "verdict", "findings", *loop_events.FINISH_FIELDS)
+    meta, bad = loop_events.checked_meta({k: req.get(k) for k in fields})
     if not (sid and event in SUB_EVENTS and step in SUB_STEPS and (reason is None or SUB_REASON(str(reason)))
             and (job is None or signed.JOB_ID(str(job))) and (pr is None or loop_events.pr_number(pr))
             and (event != "subscribed" or step == "notice") and not bad
+            and (not any(k in meta for k in loop_events.FINISH_FIELDS)
+                 or (event in ("job", "review_completed") and step == "delivered" and reason is None))
             and (trace_id is None or (isinstance(trace_id, str) and re.fullmatch(r"t_[0-9a-f]{8,32}", trace_id)))):
         raise Refused("not a subscription event note")
     with approval.Lock(SUB_LOCK):

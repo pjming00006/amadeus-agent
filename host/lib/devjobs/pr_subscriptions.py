@@ -60,9 +60,14 @@ def note(sub, ev, step, reason=None, **meta):
     """One activity line for an event (root writes it: `ra-turn note sub`, the chat bridge only). The Feed reads
     the delivered ones, the start (event "subscribed") and the ending from the log. Best effort: logged and traced."""
     verdict = loop_events.verdict_code(ev.get("outcome")) if ev.get("kind") in ("job", "review_completed") else None
+    finish = {}
+    if step == "delivered" and ev["kind"] in ("job", "review_completed"):
+        finish = {k: ev[k] for k in loop_events.FINISH_FIELDS if ev.get(k)}
+        if ev["kind"] == "review_completed" and ev.get("head"):
+            finish["reviewed_head"] = ev["head"]
     _, problem, refused = turn_record.note_sub(
         sub["id"], ev["kind"], step, trace_id=ev.get("trace_id"), reason=reason, job=meta.get("job") or ev.get("job"),
-        pr=meta.get("pr") or bound_pr(sub), round=ev.get("round"), verdict=verdict, findings=ev.get("findings"))
+        pr=meta.get("pr") or bound_pr(sub), round=ev.get("round"), verdict=verdict, findings=ev.get("findings"), **finish)
     if problem:
         log(f"PR subscription {sub['id']}: no activity line ({problem})")
         trace("note", "refused" if refused else "error", "root_refused" if refused else "root_unavailable",

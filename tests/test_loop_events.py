@@ -472,9 +472,16 @@ class NoteSubTest(RootBase):
         with mock.patch.object(signed, "allowed_repo", return_value=True):
             self.assertTrue(signed.check_sub(support.SIGN_KEY, self.rt.read_sub(sid))["active"])
 
+    def test_delivery_preserves_the_phase_when_heads_are_missing(self):
+        self.note("job", "delivered", job="abc123", round=2, verdict="changes", findings=1, phase="exhausted")
+        self.assertIn("1 finding, round limit reached", self.digest("other"))
+
     def test_bad_input_is_refused(self):
         for meta in ({"event": "subscribed", "step": "delivered"}, {"event": "job", "step": "delivered", "round": -1},
                      {"event": "job", "step": "delivered", "verdict": "fine"},
+                     {"event": "job", "step": "delivered", "phase": "private text"},
+                     {"event": "job", "step": "delivered", "reviewed_head": "private text"},
+                     {"event": "push", "step": "delivered", "head": HEAD_A},
                      {"event": "job", "step": "delivered", "findings": "2"}, {"event": "nope", "step": "matched"}):
             with self.subTest(meta=meta):
                 self.refused(self.rt.cmd_note_sub, id=self.sid, **meta)
@@ -598,9 +605,7 @@ class RealWrapperTest(unittest.TestCase):
         self.assertEqual(loop_facts.write("pr_push", job["trace_id"], repo="r", pr=7, head=HEAD_A)[:2], "f_")
         self.assertEqual(support.ROOT_RUNS, [
             (("note", "job"), {"id": "wrap01", "event": "queued", "trace_id": job["trace_id"]}),
-            (("note", "sub"), {"id": sid, "event": "push", "step": "delivered", "trace_id": ev["trace_id"],
-                               "reason": None, "job": None, "pr": 7, "round": None, "verdict": None,
-                               "findings": None}),
+            (("note", "sub"), {"id": sid, "event": "push", "step": "delivered", "trace_id": ev["trace_id"], "pr": 7}),
             (("note", "fact"), {"kind": "pr_push", "trace_id": job["trace_id"], "repo": "r", "pr": 7,
                                 "head": HEAD_A})])
         self.assertEqual([(e["source"], e["action"]) for e in activity.read_local(

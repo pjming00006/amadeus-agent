@@ -362,6 +362,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
 
     def _git(self, cwd, *args, check=True):
+        if args[0] == "push" and self.job.get("target_repo"):
+            return git(cwd, *args, check=check, push_repo=self.job["target_repo"])
         return git(cwd, *args, check=check)
 
     def _list_jobs(self):  # for LeaseSteps (lib/devjobs/dev_job_leases.py)
@@ -511,10 +513,12 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             gh_repo = dev_job_git.subscription_repo(repo_dir)
             if gh_repo.lower() != job["expected_repo"].lower():
                 self.fail("The clone no longer matches the subscribed repository.", reason="pr_head_changed")
-        elif job.get("target_repo"):
-            gh_repo = dev_job_git.target_repo(repo_dir, job["target_repo"])
         else:
-            gh_repo = github_repo(repo_dir)
+            gh_repo = job.get("target_repo") or github_repo(repo_dir)
+        if job.get("target_repo"):
+            if gh_repo.lower() != job["target_repo"].lower():
+                self.fail("The subscribed repository changed.", reason="pr_head_changed")
+            dev_job_git.target_repo(repo_dir, job["target_repo"])
         self.repo_dir = repo_dir
         git(repo_dir, "fetch", "--quiet", "origin")
         base = default_branch(repo_dir)

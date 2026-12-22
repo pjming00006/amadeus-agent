@@ -79,12 +79,13 @@ def sub_event_code(value):
 
 
 FINISH_PHASES = ("ended", "exhausted", "stopped", "unpublished")
+FINISH_FIELDS = ("head", "reviewed_head", "phase")
 
 
 def finish_fields(req):
-    """Only the worker supplies these fields, with a terminal job event."""
+    """The worker's finish snapshot, also carried by a Subscription delivery."""
     out = {}
-    for key in ("head", "reviewed_head", "phase"):
+    for key in FINISH_FIELDS:
         value = req.get(key)
         if value is None:
             continue
@@ -281,9 +282,11 @@ def job_details(kept_job, meta, trace_id):
 
 
 def sub_details(kept_sub, base, meta):
-    """A Subscription event's details: base (event, step, reason, job, pr, trace_id), then its origin and clone,
-    then the result's round, verdict and findings. At most 12 (activity_event.DETAILS_MAX)."""
+    """A delivery has no failure reason. Pack its validated snapshot into the 12th detail.
+    Use '-' for missing fields because Activity removes empty list elements."""
     details = {**base, **sub_origin(kept_sub), "repo": repo_of(kept_sub), **meta}
+    if any(k in details for k in FINISH_FIELDS):
+        details["finish"] = [details.pop(k, "-") for k in FINISH_FIELDS]
     return {k: v for k, v in details.items() if v is not None}
 
 
@@ -352,6 +355,9 @@ def feed_item(ev):
         item = {"kind": "end", "reason": d.get("reason")}
     elif ev.get("outcome") == "sent" or (d.get("event") == "subscribed" and d.get("step") == "notice"):
         item = {"kind": d.get("event")}
+        snapshot = d.get("finish")
+        if isinstance(snapshot, list) and len(snapshot) == len(FINISH_FIELDS):
+            item.update(finish_fields({k: v for k, v in zip(FINISH_FIELDS, snapshot) if v != "-"}) or {})
         verdict = d.get("verdict")
         item.update(reason=d.get("reason"), outcome=verdict.replace("_", " ") if isinstance(verdict, str) else None,
                     round=round_value(d.get("round")), findings=count(d.get("findings")))

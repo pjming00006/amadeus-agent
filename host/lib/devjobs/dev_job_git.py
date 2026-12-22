@@ -16,13 +16,15 @@ class JobError(Exception):
         self.reason = reason
 
 
-def git(cwd, *args, check=True, raw=False):
+def git(cwd, *args, check=True, raw=False, push_repo=None):
     """Run git in cwd, locking shared .git writes. raw=True preserves stdout as bytes."""
     if leases.needs_git_lock(args):
         try:
             with leases.git_lock(leases.repo_name(str(cwd))):
                 if args[0] in ("fetch", "push") and vault_git_disabled(cwd, push=args[0] == "push"):
                     raise JobError("The personal knowledge vault is disabled on this install")
+                if args[0] == "push" and push_repo:
+                    target_repo(cwd, push_repo)
                 p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=not raw, timeout=300)
         except TimeoutError as e:
             raise JobError(f"git {args[0]}: {e}") from None
@@ -42,11 +44,14 @@ def github_repo_from_url(url):
 
 
 def target_repo(repo_dir, expected):
-    """Bind a continuation to the same origin, even for a clone without webhooks."""
+    """Check the saved repository or bind a first run on this PR to the clone's origin."""
     from ra_common import instance_switches
     try:
         url = git(repo_dir, "remote", "get-url", "origin")
-        if instance_switches.matches_github_repo(url, expected):
+        if expected is None:
+            expected = github_repo_from_url(url)
+        pushes = git(repo_dir, "remote", "get-url", "--push", "--all", "origin").splitlines()
+        if pushes and all(instance_switches.matches_github_repo(dest, expected) for dest in (url, *pushes)):
             return expected
     except (OSError, JobError, subprocess.TimeoutExpired, ValueError):
         pass

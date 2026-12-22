@@ -52,7 +52,8 @@ The active job has its own ID, signed request, trace and review budget.
 **Status from any owner chat.** Run `agent-dev status ab12cd` with a loop or linked job ID,
 or `agent-dev status --repo example --pr 42` for a development PR. The lookup uses job records,
 the saved controller step, queue waits and the host's last PR observation. It works before a PR
-exists and after the original conversation ends. It makes no GitHub call. A different head needs
+exists and after the original conversation ends. It makes no GitHub call. If the running checkout
+and the last PR observation disagree, status shows both commits. A different head needs
 its own review. Only an observed merge confirms a merge.
 
 - A queued continuation can already name its PR. The lookup uses the controller's lineage rules
@@ -62,10 +63,11 @@ its own review. Only an observed merge confirms a merge.
   for example `agent-dev continue ef34gh --rounds 2 --profile main`. The new job uses the normal
   dev route unless the owner pins a profile. It inherits the task and hold choice. The requesting
   chat becomes the new job's origin. Dev chat routing and existing Subscriptions still apply.
-- The CLI rechecks the target under the claim lock. Root requires the owner's interactive turn
+- Both continuation commands recheck the development PR under the claim lock. Root requires the owner's interactive turn
   and checks the inherited fields against its signed copy. If that copy has expired, check the PR
   and supply the owner's task with `start --repo NAME --continue N --task TEXT`. The worker checks
-  the signed repository and PR before checkout. Neither Feed issues controls.
+  the signed repository and PR before checkout and all push destinations again under the Git lock.
+  Neither Feed issues controls.
 
 **Worker restart.** The worker saves `loop_state` in the atomic job record. It includes the
 controller phase, step, round, head and remaining work. A local review is marked unpublished
@@ -685,7 +687,8 @@ record:
     (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
     task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
   - `sudo ra-turn sign job` (`dev_jobs.queue_job`, including owner continuations and the bridge's Retry and Sync taps):
-    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v2`). Before the runner
+    Root signs the whole new job record (`ra-dev-job/v2`) only for an interactive owner chat,
+    the bridge itself or the narrow `pr.review` grant. Scheduled tasks cannot start jobs. Before the runner
     starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
     valid stamp, unchanged record (except `status`), and an ID root hasn't checked before. New stamps remain
     valid through long queue waits. Legacy v1 stamps still expire after 14 days. Root keeps checked IDs in

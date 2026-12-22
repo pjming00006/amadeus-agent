@@ -44,12 +44,14 @@ class Target:
         gate = gates.pr_status(gates.load(), (repo, self.pr))
         return seen, gate if gate in ("merged", "closed") else seen.get("state") or gate
 
-    def continuation(self, jobs):
+    def continuation(self, jobs, *, new_task=False):
         if self.active:
             raise ValueError("a job is still active. Wait for its result or stop it first.")
         if not self.pr or loop_controller.mode(self.job) != "development":
             raise ValueError("choose a development job with a PR. Check agent-dev list.")
-        if not self.remote or not self.job.get("task") or not self.job.get("trace_id"):
+        if not self.remote:
+            raise ValueError("missing repository identity. Check the clone and PR before continuing.")
+        if not new_task and (not self.job.get("task") or not self.job.get("trace_id")):
             raise ValueError("missing job identity or task. Check the PR and use start with an explicit task.")
         if self.observation()[1] in ("merged", "closed"):
             raise ValueError("the PR is closed. Check its state before starting more work.")
@@ -112,20 +114,42 @@ def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
     return Target(loop, job, history, number, next(iter(remotes.values()), None))
 
 
-def queue_continuation(target, job):
+def pr_target(jobs, repo, pr, *, new_task):
+    """An owner can also name a PR with no development history and supply a new task."""
+    if not loop_events.pr_number(pr) or not signed.REPO_NAME(repo):
+        raise ValueError("use the exact clone name and a positive PR number.")
+    matches = [j for j in jobs if j.get("repo") == repo and job_pr(j) == pr]
+    if not any(loop_controller.mode(j) == "development" for j in matches):
+        if any(j["status"] in ACTIVE for j in matches):
+            raise ValueError(CONFLICT)
+        return None
+    target = resolve(jobs, repo=repo, pr=pr)
+    target.continuation(jobs, new_task=new_task)
+    return target
+
+
+def queue_continuation(target, job, *, new_task=False):
     from devjobs import dev_jobs as dj, job_queue
     try:
-        remote = dj.dev_job_git.target_repo(dj.WORKSPACE / job["repo"], target.remote)
+        remote = dj.dev_job_git.target_repo(dj.WORKSPACE / job["repo"], target.remote if target else None)
     except dj.JobError as exc:
         raise ValueError(str(exc)) from None
-    job.update(owner_continue=target.job["id"], source_trace_id=target.job["trace_id"], target_repo=remote)
+    if not signed.matches_job_repo(job, remote):
+        raise ValueError(STALE)
+    job["target_repo"] = remote
+    if target and not new_task:
+        job.update(owner_continue=target.job["id"], source_trace_id=target.job["trace_id"])
     with job_queue.job_claim_lock():
         jobs = dj.list_jobs()
+        if target is None:
+            if pr_target(jobs, job["repo"], job["continues"]["pr"], new_task=new_task):
+                raise ValueError(STALE)
+            return dj.queue_job(job, locked=True)
         current = resolve(jobs, target.job["id"], write=True)
-        current.continuation(jobs)
+        current.continuation(jobs, new_task=new_task)
         if (current.loop != target.loop or current.pr != target.pr or current.remote != target.remote
                 or any(current.job.get(k) != target.job.get(k)
-                       for k in ("repo", "trace_id", "task", "title", "branch", "keep_hold", "status"))):
+                       for k in ("repo", "trace_id", "task", "title", "branch", "continues", "keep_hold", "status"))):
             raise ValueError(STALE)
         dj.queue_job(job, locked=True)
 
@@ -141,6 +165,8 @@ def status(target, jobs):
     last = next((j for j in history if cards.job_head(j)), job)
     head = cards.job_head(last)
     finished = cards.parse_time(last.get("finished"))
+    # A running checkout and the bridge's last observation can each be ahead of the other.
+    observed = seen.get("head") if target.active and last is target.job and head else None
     if seen.get("head") and (not head or (finished and seen.get("at", 0) >= finished.timestamp())):
         head = seen["head"]
     review = None
@@ -177,5 +203,11 @@ def status(target, jobs):
             words += " (unpublished)"
         if head and reviewed and reviewed != head:
             words += " (older head)"
-    lines.append(f"Last known head: {cards.short_head(head)} · Last review: {words}")
+        elif observed and reviewed and reviewed != observed:
+            words += " (different from observed PR head)"
+    if observed and observed != head:
+        lines.append(f"Worker head: {cards.short_head(head)} · Observed PR head: {cards.short_head(observed)}")
+        lines.append(f"Last review: {words}")
+    else:
+        lines.append(f"Last known head: {cards.short_head(head)} · Last review: {words}")
     return "\n".join(lines)

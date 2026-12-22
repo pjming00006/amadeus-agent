@@ -401,7 +401,7 @@ class SandboxedRefusalTest(unittest.TestCase):
     """Explain sandboxed record and signing failures without changing the refusal."""
 
     def unknown(self, tool, sandboxed):
-        return mock.patch.multiple(tool.turn_record, current=lambda pid=None: "unknown",
+        return mock.patch.multiple(tool.turn_record, current=lambda pid=None, quiet=False: "unknown",
                                    sandboxed=lambda: sandboxed)
 
     def test_agent_tasks(self):

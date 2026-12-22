@@ -145,7 +145,8 @@ details root writes and how readers take them.
   unknown), `findings` (a count). A queued job's PR (`pr` once it has one, `continues` for a continuation) comes
   from root's copy too. On finish the worker can include the last known `head`, `reviewed_head`
   and `phase` (ended, exhausted, stopped or unpublished). Root checks commit IDs and phase codes.
-  No titles, tasks, notes, PR text or findings.
+  A Subscription delivery stores these three values in order in one `finish` list, with `-` for
+  missing values, to fit the 12-field limit. No titles, tasks, notes, PR text or findings.
 - **The Feed** takes a job's queued / done / failed and a Subscription's start, delivered events and ending
   (once its card went out) from these lines (`loop_events.feed_item()`). Job summaries use the
   outcome and reviewed commit at event time. The PR Subscription Feed uses the same outcome
