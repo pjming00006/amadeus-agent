@@ -20,6 +20,7 @@ import os
 import pathlib
 import shutil
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -164,6 +165,36 @@ class PassiveTest(Base):
         with mock.patch.object(cd.chat_elsewhere, "note", wraps=cd.chat_elsewhere.note) as note:
             self.tick(later=0.7)
         self.assertEqual({c.args[5] for c in note.call_args_list}, {self.now + 0.7})
+
+    def test_a_turn_reading_the_feed_during_the_log_read_still_gets_the_item(self):
+        """Fix 1 (round 2): the Feed's "noted" is stamped after read_events() returns. A turn whose for_turn() runs
+        after tick() starts but before save() (here: while the log is read) sets its watermark then; the item is
+        not in decisions.json yet, so its noted time must be later than that watermark or it never shows."""
+        self.propose()
+        self.record("email", "send", "sent", "d1e2f3a4b5c6", "system")
+        stored = mock.patch.object(cd.chat_elsewhere, "stored", support.ELSEWHERE_STORED)
+        stored.start()
+        self.addCleanup(stored.stop)
+        turn = types.SimpleNamespace(conv_id="cur00001", lock=threading.Lock(), aborted=False)
+
+        def feed(now=None):
+            return cd.chat_elsewhere.for_turn(self.bridge.state, OWNER, turn, "hello", "UTC", lambda s: None, now=now)
+
+        real_read, during = cd.read_events, []
+
+        def read(*args, **kwargs):
+            events = real_read(*args, **kwargs)
+            during.append(feed())  # the race: after tick() began, before the bridge notes and saves
+            return events
+
+        self.bridge.__dict__.pop("decisions_read", None)
+        with mock.patch.object(cd, "read_events", side_effect=read):
+            cd.tick(self.bridge, force_remote=True)  # the live path: no fixed clock
+        self.assertEqual(during, ["hello"], "the item is not in decisions.json yet")
+        watermark = self.bridge.state[OWNER]["elsewhere"]["cur00001"]
+        noted = [i["noted"] for i in cd.chat_elsewhere.stored(cd.DONE)]
+        self.assertTrue(noted and all(n > watermark for n in noted), (noted, watermark))
+        self.assertIn("Feed since", feed(), "the next turn shows it")
 
     def test_proposed_events_get_the_origin(self):
         self.propose()
