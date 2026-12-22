@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
-from devjobs import dev_job_git, review_policy
+from devjobs import dev_job_git, loop_controller, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
@@ -108,11 +108,22 @@ class ReviewSteps:
         if not found:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
-        self.post_review(rnd, result, commit)
+        pr = self.post_review(rnd, result, commit)
         if not full:
             self.check_cancel()
         if incomplete:
             raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
+        if full and not self.job.get("review_only"):
+            # Keep the review on the commit it read. A newer tip cannot spend this round or start a fix.
+            live = ((pr or {}).get("head") or {}).get("sha")
+            if live and live != commit:
+                self.verify_pr("final" if result["verdict"] == "approve" else "fix", pr)
+            step = loop_controller.Step(self.job["id"], "review", rnd, commit)
+            try:
+                self.loop = self.loop.complete(step, head=self._git(self.dev_dir, "rev-parse", "HEAD"),
+                                               verdict=result["verdict"])
+            except ValueError as error:
+                self.fail(str(error), reason="pr_head_changed")
         return result
 
     def ask_reviewer(self, ask, rules, label):
@@ -142,7 +153,8 @@ class ReviewSteps:
         return result, found, missing
 
     def post_review(self, rnd, result, commit):
-        """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
+        """Keep the review for salvage and return the PR observed at publication, if any."""
+        pr = None
         self.result = result
         # Keep every round in full: the activity log points at them (loop_content.report), so a delivery after
         # the next round still finds its own. A job's result reports the latest round and later merge reviews.
@@ -155,7 +167,7 @@ class ReviewSteps:
         self.pending_review = True
         if self.gh and self.pr_number:
             self.update(open_findings=[])
-            self.verify_pr("publish")
+            pr = self.verify_pr("publish")
             # A step stop includes publication of the current verdict. Only "now" interrupts it.
             apply_control(self.job, now_only=True)
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
@@ -178,7 +190,7 @@ class ReviewSteps:
         for finding in result["findings"]:
             if finding.get("severity") == "followup" and finding not in self.followup_findings:
                 self.followup_findings.append(finding)
-        return result
+        return pr
 
     def matches_subscription(self, stage, pr):
         """Check the signed grant against GitHub and both worktrees, including after the reviewer returns."""

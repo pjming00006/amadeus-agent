@@ -67,7 +67,6 @@ class JobHarness(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()
-        self.heads = iter(["h1", "h2", "h3", "h4"])
         self.calls = []  # (session arg, stdin text, env)
         self.replies = [
             ("dev-1", PR_BODY.format(what="first try")),
@@ -84,7 +83,9 @@ class JobHarness(unittest.TestCase):
         if args[:1] == ("rev-list",):
             return "c1"
         if args == ("rev-parse", "HEAD"):
-            return "review-head" if cwd.name == "review" else next(self.heads)
+            # The reviewer checks out the dev tip. Only a new edit changes it.
+            edits = sum(not env["RA_READONLY"] for _, _, env in self.calls)
+            return "review-head" if edits == 1 else f"head-{edits}"
         if args[:2] == ("log", "--oneline"):
             return "c1 Add the thing"
         if args[:2] == ("diff", "--stat"):

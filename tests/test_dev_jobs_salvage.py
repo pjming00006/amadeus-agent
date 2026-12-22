@@ -212,6 +212,7 @@ class ControlTest(GitJobTest):
         self.assertEqual((job["status"], job["completed_rounds"]), ("done", 1))
         self.assertTrue(job["review_published"])
         self.assertEqual(dev_jobs.dev_job_gates.held_leases([job], {}), [job])
+        self.assertEqual(self.runner.loop.phase, "stopped")
         self.assertIn("stopped after round 1", dev_jobs.describe(job))
         self.assertIn("Stopped after round 1 as requested.", self.tg.texts()[-1])
         self.assertIn(job["pr_url"], self.tg.texts()[-1])
@@ -341,6 +342,7 @@ class ControlTest(GitJobTest):
         job = self.run_job(max_rounds=1)
         self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [False, True, True, False, True])
         self.assertEqual((job["status"], job.get("completed_rounds")), ("done", 2))
+        self.assertEqual(self.runner.loop.phase, "exhausted")
         self.assert_actions(job, "rounds", ("ok", "requested", {"rounds": 1}), ("ok", "applied", {"rounds": 1}))
 
     def test_shorten_during_dev_keeps_the_next_review_and_the_same_scope(self):
@@ -567,6 +569,22 @@ class ContinueTest(GitJobTest):
         self.assertEqual(job["status"], "cancelled")
         self.assert_actions(job, "open_continued_pr", ("error", "github_error", {}))
 
+    def test_owner_continuation_keeps_lineage_but_gets_its_own_budget(self):
+        self.steps = [REVIEW_CHANGES]
+        first = self.run_job(continues={"pr": 49}, max_rounds=1)
+        self.assertEqual((first["loop_id"], self.runner.loop.phase), ("abcdef", "exhausted"))
+        self.calls.clear()
+        self.steps = [REVIEW_CHANGES]
+        independent = self.run_job(id="review", continues={"pr": 49}, review_only=True)
+        self.assertEqual(independent["loop_id"], "review")
+        self.calls.clear()
+        FakeGitHub.by_head = {self.BRANCH: self.pr}
+        self.steps = [[self.commit("fix"), PR_BODY.format(what="fix")], REVIEW_APPROVE]
+        job = self.run_job(id="second", continues={"branch": self.BRANCH}, max_rounds=3)
+        self.assertEqual((job["loop_id"], job["review_rounds"], job["completed_rounds"]), ("abcdef", 3, 1))
+        self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [False, True])
+        self.assertEqual(self.runner.loop.active_job, "second")
+
     def test_one_round_fixes_matching_review_with_owner_guidance_then_reviews(self):
         self.steps = [REVIEW_CHANGES]
         first = self.run_job(continues={"pr": 49}, review_only=True)
@@ -612,6 +630,7 @@ class ContinueTest(GitJobTest):
         job = self.run_job(id="second", continues={"pr": 49}, max_rounds=1)
         self.assertEqual((job["status"], job.get("verdict")), ("done", "approve"))
         self.assertTrue(self.calls[0][1]["RA_READONLY"])
+        self.assertEqual((job["loop_id"], len(self.calls)), ("abcdef", 1))
 
     def test_continue_a_pr_reuses_it_and_starts_with_a_review(self):
         self.steps = [REVIEW_APPROVE]
@@ -794,6 +813,16 @@ class ContinueTest(GitJobTest):
         trace.assert_any_call("dev_job", "dev_job.publish_review", "error", "github_error",
                               trace_id=job["trace_id"], job_id=job["id"], round="2", pr=7)
 
+    def test_changes_for_a_stale_checkout_neither_spend_a_round_nor_start_a_fix(self):
+        def change_checkout(_cwd):
+            self.commit("new local commit")(self.runner.dev_dir)
+        self.steps = [[change_checkout, REVIEW_CHANGES]]
+        job = self.run_job(continues={"pr": 49})
+        self.assertEqual((job["status"], self.runner.loop.phase), ("failed", "failed"))
+        self.assertEqual((job.get("completed_rounds", 0), len(self.calls)), (0, 1))
+        self.assertEqual(job["review_reports"][0]["verdict"], "changes")
+        self.assertTrue(job["review_published"])
+
     def test_remote_push_during_review_keeps_the_verdict_on_the_reviewed_commit(self):
         reviewed = self.sh(self.origin, "rev-parse", self.BRANCH)
 
@@ -808,6 +837,7 @@ class ContinueTest(GitJobTest):
             job = self.run_job(continues={"branch": self.BRANCH})
         self.assertNotEqual(self.sh(self.origin, "rev-parse", self.BRANCH), reviewed)
         self.assertEqual((job["status"], job["review_commit"]), ("failed", reviewed))
+        self.assertEqual((job.get("completed_rounds", 0), len(self.calls)), (0, 1))
         self.assertTrue(job["review_published"])
         (_, number, review, commit_id), = [c for c in self.gh.calls if c[0] == "comment"]
         self.assertEqual((number, commit_id), (job["pr_number"], reviewed))

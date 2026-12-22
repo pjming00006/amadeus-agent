@@ -411,7 +411,8 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             checkout, one at a time, nice 10, cached per head+main SHA, waits on low memory during a job)
                             -> ONE silent status message per repo, edited in place; a newly failing PR notifies once)
 host/lib/devjobs/__init__.py         background dev-job package
-host/lib/devjobs/dev_jobs.py        runs the dev and review loop for each job
+host/lib/devjobs/dev_jobs.py        executes the steps of each dev and review job
+host/lib/devjobs/loop_controller.py selects the next step and tracks the first and active job IDs
 host/lib/devjobs/dev_job_gates.py   tracks PR-based scheduling gates and owner releases
 host/lib/devjobs/dev_job_git.py     runs Git operations under repo locks and checks the vault policy before remote access
 host/lib/devjobs/dev_job_leases.py  manages file-scope leases for parallel jobs

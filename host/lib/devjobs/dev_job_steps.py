@@ -9,8 +9,8 @@ review, ends the job "needs attention", never "ready to merge".
 
 from chat.notice_format import shorten
 from ra_common.text import one_line
-from devjobs import pr_subscriptions
-from devjobs.dev_job_cards import followups_line, remaining, review_rounds
+from devjobs import loop_controller, pr_subscriptions
+from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.dev_job_sync import NeedsAttention, files_line
@@ -32,17 +32,21 @@ class JobSteps:
         """Serialize the last control check with closing the run or handing it to a deferred job."""
         with job_claim_lock():
             apply_control(self.job, locked=True)
-            if after_review and not self.job.get("stop_after_round") and remaining(self.job):
-                return False
-            self.update(finishing=True)
-            return True
+            self.loop = self.loop.refresh(self.job)
+            if not after_review or self.loop.action == "finish":
+                self.update(finishing=True)
+
+    def end_loop(self, outcome, *, reason=None, **updates):
+        self.loop = self.loop.refresh(self.job).end(outcome, child=updates.get("continuation_id"))
+        finish_job(self.job, self.loop.status, "error" if outcome in ("failed", "needs_attention") else "ok",
+                   reason or (outcome if outcome != "done" else None), **updates)
 
     def finish_needs_attention(self, error):
         job = self.job
         followups = self.publish_followups()
         coverage = {"unread_files": error.unread_files} if error.unread_files else {}
-        finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(error),
-                   conflicts=error.files, followups=followups, **coverage)
+        self.end_loop("needs_attention", verdict="needs attention", attention=str(error),
+                      conflicts=error.files, followups=followups, **coverage)
         paths = error.unread_files or error.files
         label = "Unread files" if error.unread_files else "Conflicts"
         next_step = ("Run the review again." if error.unread_files else
@@ -69,7 +73,10 @@ class JobSteps:
 
     def record_pr(self, pr):
         self.pr_number = pr["number"]
-        self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
+        fields = {"pr_url": pr["html_url"], "pr_number": self.pr_number, "github_repo": self.gh_repo()}
+        if self.loop.action == "continue":
+            fields["loop_id"] = loop_controller.lineage(self.job | fields, self._list_jobs())
+        self.update(**fields)
         pr_subscriptions.job_linked(self.job)  # the job_pr fact: the log links the job to its PR
 
     def refresh_pr_body(self, gh, pr_number, reply):
@@ -155,15 +162,7 @@ class JobSteps:
         else:
             summary = ""
         self.summary = summary
-        if pr and not job.get("sync") and not job.get("continuation_of"):
-            previous = self.open_review()
-            if previous:
-                prior_round, findings = previous
-                self.update(previous_round=prior_round)
-                self.run_review_fix(0, summary, {"summary": "Open findings from the previous review.",
-                                                 "findings": findings})
-                summary = self.summary
-        return self.begin_review(summary, last_comment)
+        return last_comment
 
     def open_review(self):
         """Reuse only the latest authenticated review on the exact live checkout."""
@@ -182,7 +181,7 @@ class JobSteps:
             return None
         head = self.verify_pr("continue").get("head") or {}
         if head.get("sha") == prior["review_commit"] and head.get("ref") == self.branch:
-            return prior["published_round"], findings
+            return prior
         return None
 
     def begin_review_only(self, pr):
@@ -254,65 +253,47 @@ class JobSteps:
         else:
             job_action(job, "open_pr", "refused", "no_github_identity")
             self.update(compare_url=self.compare_url())
-        return self.begin_review(summary, None)
-
-    def begin_review(self, summary, last_comment):
-        if self.job.get("sync"):
-            return self.run_sync_job()
-        self.tell("in review", ("Link", self.job.get("pr_url") or self.job.get("compare_url")))
-        return self.review_rounds(summary, last_comment)
 
     def record_review(self, rnd, result):
         self.update(verdict=result["verdict"], completed_rounds=rnd,
                     github_repo=self.gh_repo(), open_findings=blocking_findings(result))
         self.check_cancel()
 
-    def review_rounds(self, summary, last_comment=None):
-        job, branch = self.job, self.branch
+    def review_round(self, last_comment):
+        job, branch, summary = self.job, self.branch, self.summary
         cont = job.get("continues")
-        rnd = 0
-        while True:
-            self.check_cancel()
-            rounds = review_rounds(job)
-            rnd += 1
-            self.update(round=rnd)
-            # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
-            sync = self.ensure_synced(rnd)
-            self.review_checkout()
-            if rnd == 1 and cont:
-                ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, rounds)
-            elif rnd == 1:
-                ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {rounds}.\n\n"
-                       f"PR description by the dev agent:\n{summary}")
-            else:
-                previous = job["review_commit"]
-                ask = (f"Review round {rnd} of {rounds}. Check the previous fixes and code changed "
-                       f"since commit `{previous}` in the diff pieces.")
-                if self.first_review_commit and self.first_review_commit != previous:
-                    ask += f" Round 1 reviewed commit `{self.first_review_commit}`."
-                ask += f" Dev agent says:\n{summary}"
-            ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
-            if self.check_line:  # after a dev or fix turn of this job
-                ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
-            result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
-            if rnd == 1:
-                self.first_review_commit = job["review_commit"]
-            verdict = result["verdict"]
-            self.record_review(rnd, result)
-            if verdict == "approve":
-                self.tell(f"review {rnd} approved", emoji="✅")
-                self.final_check()
-                break
-            # Decide under the claim lock even with budget left. A stop during this review
-            # ends here, whereas a replacement count buys rounds after this one.
-            if self.finish_steps(after_review=True):
-                break
-            # A review followed by more work needs its own turn. The last review travels with the result.
-            self.report_pending_review()
-            self.run_review_fix(rnd, summary, result)
-            summary = self.summary
-        self.phase = None
-        return verdict, result
+        self.check_cancel()
+        rounds = review_rounds(job)
+        rnd = self.loop.step.round
+        self.update(round=rnd)
+        # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
+        sync = self.ensure_synced(rnd)
+        if sync:
+            self.loop = self.loop.synced(self._git(self.dev_dir, "rev-parse", "HEAD"))
+        self.review_checkout()
+        if rnd == 1 and cont:
+            ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, rounds)
+        elif rnd == 1:
+            ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {rounds}.\n\n"
+                   f"PR description by the dev agent:\n{summary}")
+        else:
+            previous = job["review_commit"]
+            ask = (f"Review round {rnd} of {rounds}. Check the previous fixes and code changed "
+                   f"since commit `{previous}` in the diff pieces.")
+            if self.first_review_commit and self.first_review_commit != previous:
+                ask += f" Round 1 reviewed commit `{self.first_review_commit}`."
+            ask += f" Dev agent says:\n{summary}"
+        ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
+        if self.check_line:  # after a dev or fix turn of this job
+            ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
+        result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
+        if rnd == 1:
+            self.first_review_commit = job["review_commit"]
+        self.record_review(self.loop.completed, result)
+        # A replacement applies after this review. Serialize the decision to finish with the last control.
+        if self.loop.action != "final_check":
+            self.finish_steps(after_review=True)
+        return result
 
     def report_pending_review(self):
         if self.pending_review:
@@ -362,6 +343,8 @@ class JobSteps:
         self.tell(f"review {rnd} has findings" if rnd else "fixing open findings",
                   ("Findings", len(blocking_findings(result))), emoji="🔁")
         head = self._git(dev_dir, "rev-parse", "HEAD")
+        if head != self.loop.reviewed_head:
+            self.fail("The branch changed after review. Run a review of the latest commit.", reason="pr_head_changed")
         ask = self.fix_prompt(rnd, dev_dir, self.base_ref, self.branch, summary, result)
         self.phase = ("fix", rnd)
         fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)

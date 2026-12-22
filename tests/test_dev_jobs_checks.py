@@ -37,7 +37,7 @@ from support import ROOT
 support.stub_boto3()
 from devjobs import dev_job_diff, dev_job_pr  # noqa: E402
 from devjobs import dev_job_sync  # noqa: E402
-from devjobs import dev_jobs, job_queue  # noqa: E402
+from devjobs import dev_jobs, job_queue, pr_subscriptions  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, jsonl, provider_call  # noqa: E402
 from test_dev_jobs_salvage import LIMITED, TIMEOUT, GitJobTest, read_piece, review_pieces  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
@@ -325,6 +325,26 @@ class RepoCheckAfterDevTurnTest(JobTest):
 
     def dev(self, *more):
         return [edit_f("branch version\n", "the change"), *more, PR_BODY.format(what="x")]
+
+    def test_no_subscriber_or_activity_writes_needed_for_fix_and_approval(self):
+        support.reset_facts()
+        self.addCleanup(support.reset_facts)
+        self.enterContext(mock.patch.object(pr_subscriptions, "STATE", self.tmp / "subscriptions.json"))
+        self.assertFalse(pr_subscriptions.snapshot())
+        self.steps = [self.dev(), REVIEW_CHANGES, [self.commit("fix"), PR_BODY.format(what="fixed")],
+                      REVIEW_APPROVE]
+        with mock.patch.object(job_queue.turn_record, "note_fact", return_value=(None, "offline", False)) as fact, \
+                mock.patch.object(job_queue.turn_record, "note_job", side_effect=OSError) as activity:
+            job = self.run_job()
+        self.assertEqual((job["status"], job["loop_id"], job["verdict"]), ("done", "abcdef", "approve"))
+        self.assertEqual(self.roles(), ["dev", "review", "dev", "review"])
+        self.assertEqual([e["meta"]["stage"] for e in trace_actions("dev_job.check")], ["dev", "fix"])
+        self.assertEqual([r["stage"] for r in job["step_reports"]], ["dev", "fix"])
+        self.assertEqual([r["verdict"] for r in job["review_reports"]], ["changes", "approve"])
+        self.assertIn("off-by-one", job["review_reports"][0]["findings"][0])
+        self.assertEqual({c.args[0] for c in fact.call_args_list}, {"job_pr", "dev_completed", "review_completed"})
+        activity.assert_called_once()
+        self.assertEqual(self.runner.loop.phase, "approved")
 
     def test_after_round_in_dev_finishes_checks_and_independent_review(self):
         def stop(cwd):

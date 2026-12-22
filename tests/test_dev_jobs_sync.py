@@ -181,7 +181,9 @@ class SyncInJobTest(MainMoves, GitJobTest):
                                lambda agent, account, session, extra, root: fake([], env=extra)):
             dev_jobs.run_job(child, notice_sender(self.tg), None)
         self.assertEqual(self.roles(), ["dev", "review"])
-        self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")
+        finished = dev_jobs.load_job(child["id"])
+        self.assertEqual((finished["verdict"], finished["loop_id"]), ("approve", "abcdef"))
+        self.assertEqual((self.runner.loop.active_job, self.runner.loop.completed), (child["id"], 1))
 
     def test_running_holder_ends_unresolved_and_its_close_blocks_the_continuation(self):
         child = self.defer_to_holder(running=True)

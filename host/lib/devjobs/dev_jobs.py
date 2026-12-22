@@ -67,7 +67,7 @@ from chat.chat_reply import parse_reply
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
 import host_config  # same directory
 from tracing import tracing
-from devjobs import dev_job_cards, dev_job_gates, dev_job_git
+from devjobs import dev_job_cards, dev_job_gates, dev_job_git, loop_controller
 from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, immediate_stop, job_action,  # noqa: F401
@@ -342,6 +342,7 @@ def load_rules(path, **values):
 class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
+        self.loop = loop_controller.start(job)
         self.timeout_minutes = job.get("timeout_minutes", user_settings.REGISTRY["dev_job_timeout_minutes"].default)
         self.deadline = time.monotonic() + self.timeout_minutes * 60
         self.logf = (JOBS_DIR / f"{job['id']}.log").open("a")
@@ -550,9 +551,47 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         pr = self.prepare(cont)
         self.tell("started", ("Repo", job["repo"]), ("Branch", self.branch),
                   ("Continues", continues_label(cont) if cont else None))
-        dev_dir, base_ref = self.dev_dir, self.base_ref
-        if cont or job.get("review_only"):  # review only without a PR fails in begin_review_only, before any turn
-            return self.begin_review_only(pr) if job.get("review_only") else self.begin_continuation(pr)
+        last_comment = result = None
+        self.loop = self.loop.refresh(job)
+        while True:
+            step = self.loop.step
+            if step.action == "review_only":
+                return self.begin_review_only(pr)
+            if step.action == "sync":
+                self.begin_continuation(pr)
+                return self.run_sync_job()
+            if step.action in ("continue", "resume"):
+                last_comment = self.begin_continuation(pr)
+                prior = self.open_review() if self.pr_number and step.action == "continue" else None
+                head = self._git(self.dev_dir, "rev-parse", "HEAD")
+                self.loop = self.loop.refresh(job).complete(step, head=head,
+                                                           verified_head=prior and prior["review_commit"])
+                if self.loop.action == "fix":
+                    self.update(previous_round=prior["published_round"])
+                    result = {"summary": "Open findings from the previous review.", "findings": prior["open_findings"]}
+            elif step.action in ("dev", "fix"):
+                if step.action == "dev":
+                    self.run_dev()
+                else:
+                    self.report_pending_review()
+                    self.run_review_fix(step.round, self.summary, result)
+                self.loop = self.loop.complete(step, head=self._git(self.dev_dir, "rev-parse", "HEAD")).refresh(job)
+            elif step.action == "review":
+                if step.round == 1:
+                    self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
+                result = self.review_round(last_comment)
+            elif step.action == "final_check":
+                self.tell(f"review {step.round} approved", emoji="✅")
+                self.final_check()
+                self.loop = self.loop.complete(step, head=job["review_commit"])
+            elif step.action == "finish":
+                self.phase = None
+                return self.loop.verdict, result
+            else:
+                raise JobError("Unknown development step.")
+
+    def run_dev(self):
+        job, dev_dir, base_ref = self.job, self.dev_dir, self.base_ref
         self.phase = ("dev", 0)
         dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, self.dev_rules)
         self.update(dev_session=dev_session, dev_sessions=[dev_session])
@@ -562,7 +601,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
             raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
         self.turn_check("dev", 0)
-        return self.publish_initial(summary)
+        self.publish_initial(summary)
 
     def review_checkout(self):
         """A fresh checkout of the branch tip for the reviewer, so it can't see or keep dev leftovers."""
@@ -600,13 +639,9 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         if job.get("pr_number"):
             target["pr"] = job["pr_number"]
         self.finish_steps()
-        remaining = None
-        if not job.get("review_only") and not job.get("sync"):
-            remaining = dev_job_cards.remaining(job)
-            if job.get("stop_after_round"):
-                remaining = 0 if self.phase and self.phase[0] == "review" else min(remaining, 1)
-            if remaining == 0:
-                raise NeedsAttention("No rounds left to review after the file conflict.")
+        remaining = self.loop.handoff_rounds(self.phase and self.phase[0] == "review")
+        if remaining == 0:
+            raise NeedsAttention("No rounds left to review after the file conflict.")
         child = new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
                         max_rounds=remaining,
@@ -676,7 +711,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
         runner.finish_needs_attention(e)
     except Cancelled:
         runner.report_pending_review()
-        finish_job(job, "cancelled", "ok", "cancelled")
+        runner.end_loop("cancelled")
         findings = job.get("open_findings") or []
         runner.tell("cancelled", ("Branch", job.get("branch")), ("Link", job.get("pr_url") or job.get("compare_url")),
                     ("Findings", len(findings) or None), detail="\n".join(finding_texts(findings)),
@@ -692,7 +727,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             "pr_head_changed", "pr_base_mismatch", "unsupported_effort",
         ) else "job_failed"
         followups = runner.publish_followups()
-        finish_job(job, "failed", "error", reason, error=str(e)[:2000], followups=followups)
+        runner.end_loop("failed", reason=reason, error=str(e)[:2000], followups=followups)
         followups_detail = dev_job_cards.followups_line(job)
         job_failures.report(job, runner.note)  # the bridge's investigation turn
         if salvaged:
@@ -716,13 +751,13 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             if not legacy_holder:
                 remove_checkouts(job, runner.note)
             pr_number = holder["pr_number"]
-            finish_job(job, "done", "ok", "pr_wait", verdict=f"waiting for #{pr_number}",
-                       continuation_id=continuation_id, lease=retained_lease)
+            runner.end_loop("waiting", reason="pr_wait", verdict=f"waiting for #{pr_number}",
+                            continuation_id=continuation_id, lease=retained_lease)
             runner.tell(f"waiting for #{pr_number}", ("Continuation", continuation_id),
                         ("Link", holder.get("pr_url")), f"Cancel with /stopjob {continuation_id}.",
                         emoji="⏳", terminal=True)
             return
-        finish_job(job, "done", "ok", verdict=verdict, followups=followups)
+        runner.end_loop("done", verdict=verdict, followups=followups)
         followups_detail = dev_job_cards.followups_line(job)
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
                        if not job.get("pr_number") else "The review was not published to GitHub.")
