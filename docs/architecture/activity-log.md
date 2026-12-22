@@ -110,19 +110,16 @@ task it moves, or `move_chat refused` (reason `not confirmed`) per task on the o
   boundary allows `s3:PutObject` only to the bot role (`aws:PrincipalArn`), so a Telegram deploy can't give the
   host write access, and the deployer can't put a bucket policy on it. The deployer role may put objects (its
   deploy results) and manage the bucket's settings, never delete events.
-- **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [--repo NAME --pr N] [-n N]` merges both halves, newest first, one
+- **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [-n N]` merges both halves, newest first, one
   line each in the owner's [current time zone](user-settings.md): `12/02 09:05 PST · email send · approved · owner ·
   <id> · to x@example.org: Hi`. A tap carries only the request id; its subject is filled from the request's
   earlier event. Host files that aren't root-owned and closed to writers are skipped with a warning. It reads with
   the instance role, so it needs no sudo.
 
-  `--repo NAME --pr N` keeps one PR's job and Subscription events (`loop_events.for_pr`), so any session can
-  see where a PR is.
-
 ### Loop events
 
 Dev jobs and [Subscriptions](pr-subscriptions.md) have one record: these activity events. The
-[Feed](telegram.md#feed) and `activity --repo NAME --pr N` read only them; full review findings stay in the job's own
+[Feed](telegram.md#feed) reads only them; full review findings stay in the job's own
 record and are read through one content reader. `host/rootlib/ra_common/loop_events.py` defines both the details root
 writes and the Feed's reading of them.
 

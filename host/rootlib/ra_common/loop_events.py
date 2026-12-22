@@ -1,12 +1,12 @@
-"""Dev jobs and Subscriptions in the owner's activity log: the one record the Feed and `activity --pr` read
+"""Dev jobs and Subscriptions in the owner's activity log: the one record the Feed reads
 (docs/architecture/activity-log.md "Loop events").
 
 Root writes every event here, through `ra-turn` (the host files are root-only and append-only):
   job queue started          `ra-turn note job` queued: a job entered the queue (request id: the job id)
   job start started          `ra-turn check job`: root let the worker run it (it left the queue)
   job finish done | failed   `ra-turn note job` done / failed: the worker finished it (cancelled jobs aren't noted)
-  job control started        `ra-turn control job` (actor owner): the owner's stop or round change, with the
-                             job's repo and pr / continues from root's copy; a stop takes a queued job out of the queue
+  job control started        `ra-turn control job` (actor owner): the owner's stop or round change; a stop takes
+                             a queued job out of the queue
   github pr_event ...        `ra-turn note sub`: a Subscription's event (request id: the Subscription id). Event
                              "subscribed" with step "notice": its card went out and delivery started
   github unsubscribe ...     `ra-turn end sub`: root ended it; "active": true when its card had gone out
@@ -15,7 +15,7 @@ Subscription), never from the request. The rest are fixed codes, ids and counts 
 pr, continues (the PR a continuation picks up), round (a number or "merge"), verdict (VERDICTS), findings (a count).
 
 The readers take these events as they are: feed_item() maps one to the Feed's item fields
-(host/lib/chat/chat_elsewhere.py), for_pr() keeps the events about one PR (`activity --repo NAME --pr N`).
+(host/lib/chat/chat_elsewhere.py).
 Full review findings stay in the job's own record (host/lib/devjobs/loop_content.py); the log only points at them.
 Stdlib only.
 """
@@ -26,6 +26,8 @@ JOB_EVENTS = {"queued": ("queue", "started"), "done": ("finish", "done"), "faile
 JOB_START = ("start", "started")
 JOB_ACTIONS = ("queue", "start", "finish")
 STOPS = ("stop", "now", "after-round")  # a job control that takes a queued job out of the queue
+SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended", "dev_completed", "review_completed",
+              "subscribed")  # a Subscription event's codes (`ra-turn note sub` takes only these)
 VERDICTS = ("approve", "changes", "clean", "needs_attention", "accepted", "failed", "pr_wait", "unknown")
 CHAT = re.compile(r"-?[0-9]{1,20}").fullmatch
 CONV = re.compile(r"[0-9a-f]{1,16}").fullmatch
@@ -54,6 +56,11 @@ def round_value(value):
 
 def count(value):
     return value if type(value) is int and 0 <= value < 10**6 else None
+
+
+def sub_event_code(value):
+    """A Subscription event's kind as one of SUB_EVENTS, else "other" (for traces: never the raw value)."""
+    return value if isinstance(value, str) and value in SUB_EVENTS else "other"
 
 
 def checked_meta(req):
@@ -179,15 +186,3 @@ def feed_item(ev):
     terminal = item.get("reason") if item["kind"] == "end" else item["kind"]
     key = f"{rid}:{terminal}" if terminal in ("merged", "closed") else None
     return dict(item, src="subscription", sub=rid, rid=rid, key=key, pr=pr_number(d.get("pr")))
-
-
-def for_pr(events, repo, number):
-    """The job and Subscription events about PR `number` of clone `repo` (its name under ~/workspace), in order:
-    an event whose pr (or the PR a job continues) is that number, the owner's stops of those jobs included. Any session can see where a PR is."""
-    out = []
-    for ev in events:
-        d = ev.get("details") or {}
-        if (is_job_event(ev) or is_job_stop(ev) or is_sub_event(ev)) and str(d.get("repo") or "") == repo and number in (
-                pr_number(d.get("pr")), pr_number(d.get("continues"))):
-            out.append(ev)
-    return out

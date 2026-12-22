@@ -155,7 +155,7 @@ KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
 END_REASONS = ("revoked", "cancelled", "merged", "closed", "session_gone", "no_pr", "card_failed", "unverified")
-SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended", "dev_completed", "review_completed", "subscribed")
+SUB_EVENTS = loop_events.SUB_EVENTS
 # note sub: step -> activity outcome. matched: a turn will look at it; the rest: what became of it.
 SUB_STEPS = {"matched": "started", "suppressed": "noop", "delivered": "sent", "silent": "noop", "failed": "failed",
              "skipped": "noop", "notice": "done"}
@@ -607,9 +607,8 @@ def cmd_control_job(stdin, now, *, take):
                 files.write_private(path, json.dumps({"trace_id": job["trace_id"], "pending": True, "rounds": rounds}))
     trace.trace(rounds=rounds)
     if not take:
-        where = {k: v for k, v in loop_events.job_details(job, {}, None).items() if k in ("repo", "pr", "continues")}
-        activity.record("job", "control", "started", jid, "owner", job_subject(where),
-                        {"rounds": rounds, "trace_id": trace.current_trace_id(), **where}, tool="ra-turn")
+        activity.record("job", "control", "started", jid, "owner", "",
+                        {"rounds": rounds, "trace_id": trace.current_trace_id()}, tool="ra-turn")
     print(json.dumps({"rounds": rounds}))
     return 0
 

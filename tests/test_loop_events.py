@@ -5,7 +5,6 @@ PR Subscription Feed:
 - Feed parity: job and Subscription lines read from the log say what the job files and the Subscription digest
   said before (same words, same "where", same conversations left out)
 - the content reader (lib/devjobs/loop_content.py): full findings by job, round and reviewed head
-- `activity --repo NAME --pr N`: where one PR is
 """
 
 import io
@@ -497,71 +496,6 @@ class ContentTest(unittest.TestCase):
                          [("error", "no_round"), ("error", "no_job"), ("error", "OSError")])
 
 
-class PrFilterTest(RootBase):
-    def test_activity_by_pr(self):
-        self.keep("job001", continues={"pr": 7, "branch": "agent/x"})
-        self.keep("job002")
-        self.keep("job003", repo="other")
-        for jid in ("job001", "job002", "job003"):
-            self.call(self.rt.cmd_note_job, id=jid, event="queued")
-        self.ran("job002", "job003")
-        self.call(self.rt.cmd_note_job, id="job002", event="done", pr=7)
-        self.call(self.rt.cmd_note_job, id="job003", event="done", pr=7)
-        self.rt.write_sub({"id": "0a1b2c3d", "repo": "r", "full_name": "o/r", "bind": {"pr": 7}, "note": "",
-                           "origin": {"chat_id": OWNER, "conv_id": "c0ffee01"}, "grants": []})
-        self.call(self.rt.cmd_note_sub, id="0a1b2c3d", event="push", step="matched", pr=7)
-        self.call(self.rt.cmd_note_sub, id="0a1b2c3d", event="push", step="matched", pr=8)
-        found = loop_events.for_pr(self.events(), "r", 7)
-        self.assertEqual([(e["request_id"], e["action"]) for e in found],
-                         [("job001", "queue"), ("job002", "finish"), ("0a1b2c3d", "pr_event")])
-
-        cli, logged = support.load_tool("activity"), self.events()
-        with mock.patch.object(cli.activity, "read_local", lambda since, problems=None, now=None: logged), \
-                redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli.main(["--repo", "r", "--pr", "7"], cfg={}), 0)
-        lines = out.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[0].endswith("event push, step matched, pr 7, chat 42, conv c0ffee01, repo r"), lines[0])
-        for argv in (["--pr", "7"], ["--repo", "r"], ["--repo", "../r", "--pr", "7"], ["--repo", "r", "--pr", "0"]):
-            with self.subTest(argv=argv), mock.patch("sys.stderr", io.StringIO()):
-                self.assertEqual(cli.main(argv, cfg={}), 2)
-
-
-class PrStopTest(RootBase):
-    """`activity --repo NAME --pr N` ends a stopped job's history at the owner's stop, queued or running."""
-
-    def stop(self, job, rounds):
-        self.call(lambda req: self.rt.cmd_control_job(req, self.clock, take=False), id=job["id"], rounds=rounds,
-                  trace_id=job["trace_id"])
-
-    def test_stops_in_the_pr_history(self):
-        cont = {"pr": 7, "branch": "agent/x"}
-        queued = self.signed_job("stopq1", "aaaa0001", continues=cont)
-        running = self.signed_job("stopr1", "aaaa0001", continues=cont)
-        other = self.signed_job("stopo1", "aaaa0001", repo="other", continues=cont)
-        for job in (queued, running, other):
-            self.call(self.rt.cmd_note_job, id=job["id"], event="queued")
-        self.stop(queued, "stop")
-        self.stop(other, "stop")
-        self.check(running)
-        self.stop(running, "stop")
-        found = loop_events.for_pr(self.events(), "r", 7)
-        self.assertEqual([(e["request_id"], e["action"], e["details"].get("rounds")) for e in found],
-                         [("stopq1", "queue", None), ("stopr1", "queue", None), ("stopq1", "control", "stop"),
-                          ("stopr1", "start", None), ("stopr1", "control", "stop")])
-        self.assertEqual({k: found[2]["details"][k] for k in ("repo", "continues")}, {"repo": "r", "continues": 7})
-        self.assertEqual(found[2]["subject"], "r #7")
-        cli, logged = support.load_tool("activity"), self.events()
-        with mock.patch.object(cli.activity, "read_local", lambda since, problems=None, now=None: logged), \
-                redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli.main(["--repo", "r", "--pr", "7"], cfg={}), 0)
-        lines = out.getvalue().splitlines()
-        self.assertEqual(len(lines), 5)
-        self.assertTrue(any("job control" in line and "stopr1" in line for line in lines), lines)
-        self.assertFalse(any("stopo1" in line for line in lines), "the same PR number in another clone")
-        self.assertNotIn("Private", json.dumps(self.events()))
-
-
 class SubscriptionNoteFailureTest(unittest.TestCase):
     def test_a_missing_line_is_logged_and_traced(self):
         from devjobs import pr_subscriptions as subs
@@ -574,6 +508,19 @@ class SubscriptionNoteFailureTest(unittest.TestCase):
                                                           round="merge", findings=1, pr=7, job="abc123"))
         (event,) = [e for e in support.agent_actions("pr_sub.note") if e["trace_id"] == ev["trace_id"]]
         self.assertEqual((event["outcome"], event["reason"]), ("error", "root_unavailable"))
+
+    def test_a_malformed_queued_kind_never_reaches_the_trace(self):
+        """The queue is the agent's to write: only a known event code goes into the bridge's trace."""
+        from devjobs import pr_subscriptions as subs
+        for kind in ("Private raw kind", {"Private": "object"}, ["Private list"], "push"):
+            ev = {"kind": kind, "trace_id": tracing.new_trace_id()}
+            with self.subTest(kind=kind), mock.patch.object(
+                    subs.turn_record, "note_sub", return_value=(None, "not a subscription event note", True)):
+                subs.note({"id": "0a1b2c3d", "pr": {"number": 7}}, ev, "delivered")
+            (event,) = [e for e in support.agent_actions("pr_sub.note") if e["trace_id"] == ev["trace_id"]]
+            self.assertEqual((event["outcome"], event["reason"], event["meta"]["event"]),
+                             ("refused", "root_refused", "push" if kind == "push" else "other"))
+            self.assertNotIn("Private", json.dumps(event))
 
 
 if __name__ == "__main__":

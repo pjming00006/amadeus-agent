@@ -6,8 +6,6 @@
   activity --source deploy         one feature: email drive app calendar repo task followup deploy power
                                    sendas chat job homeline mail peer
   activity -n 200                  more lines (at most 1000)
-  activity --repo NAME --pr N      where one PR is: its dev jobs (queued, done, failed) and Subscription events
-                                   (NAME: the clone under ~/workspace, as agent-dev and pr-sub take it)
 
 One line per event: local time · source action · outcome · actor (owner / agent / system) · request id ·
 subject · details. Times are the owner's zone (the chat config's "timezone").
@@ -31,7 +29,7 @@ _HOST = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_HOST / "lib"))
 sys.path.insert(1, str(_HOST / "rootlib"))
 import host_config  # noqa: E402
-from ra_common import activity, activity_event, loop_events  # noqa: E402
+from ra_common import activity, activity_event  # noqa: E402
 
 
 def parser():
@@ -42,8 +40,6 @@ def parser():
     p.add_argument("--source", choices=activity_event.SOURCES, help="only this feature")
     p.add_argument("-n", type=int, default=activity.DEFAULT_COUNT, metavar="N",
                    help=f"at most N lines (default {activity.DEFAULT_COUNT})")
-    p.add_argument("--repo", metavar="NAME", help="with --pr: the clone's name under ~/workspace")
-    p.add_argument("--pr", type=int, metavar="N", help="only one PR's dev jobs and Subscription events (needs --repo)")
     return p
 
 
@@ -71,19 +67,13 @@ def main(argv=None, cfg=None, now=None):
     try:
         n = activity.count(args.n)
         since = activity.parse_since(args.since, now, tz_name)
-        if (args.pr is None) != (args.repo is None) or (args.pr is not None and not (
-                loop_events.pr_number(args.pr) and loop_events.REPO(args.repo))):
-            raise ValueError("--repo NAME and --pr N go together (a clone's name and a PR number)")
     except ValueError as e:
         print(f"activity: {e}", file=sys.stderr)
         return 2
     now = now or datetime.datetime.now(datetime.timezone.utc)
     local = activity.read_local(since, problems=problems, now=now)
     remote = remote_events(cfg, since, problems) if cfg else []
-    events = activity.merge(local, remote)
-    if args.pr is not None:
-        events = loop_events.for_pr(events, args.repo, args.pr)
-    print(activity.report(events, n, tz_name, args.source, problems))
+    print(activity.report(activity.merge(local, remote), n, tz_name, args.source, problems))
     return 0
 
 

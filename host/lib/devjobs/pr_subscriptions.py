@@ -65,7 +65,7 @@ def note(sub, ev, step, reason=None, **meta):
     if problem:
         log(f"PR subscription {sub['id']}: no activity line ({problem})")
         trace("note", "refused" if refused else "error", "root_refused" if refused else "root_unavailable",
-              ev.get("trace_id"), sub=sub["id"], event=ev["kind"], stage=step)
+              ev.get("trace_id"), sub=sub["id"], event=loop_events.sub_event_code(ev.get("kind")), stage=step)
 
 
 def stderr_log(msg):

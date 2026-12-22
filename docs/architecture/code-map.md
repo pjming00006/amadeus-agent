@@ -104,7 +104,7 @@ wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 host/rootlib/ra_common/loop_events.py  dev job and Subscription lines in the activity log: the details root writes
-                                (ra-turn note job|sub, end sub, check job), the Feed's reading of them, the --pr filter
+                                (ra-turn note job|sub, end sub, check job) and the Feed's reading of them
 host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review), set at creation.
                                 Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
@@ -359,8 +359,7 @@ host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-
 host/bin/activity           on the host, no sudo: the owner's activity log, read-only (every approval, tap and
                             Telegram command, deploy results): this host's root-written half + the Lambda's
                             S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log",
-                            "Writers": the one helper per writer, all through activity_event.make);
-                            --repo NAME --pr N: one PR's dev jobs and Subscription events
+                            "Writers": the one helper per writer, all through activity_event.make)
 host/bin/loops              on the host, no sudo: list / add / update / close Open loops items (JSON); who may
                             write from root's turn record; metadata-only loops.* actions
 host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a Subscription (JSON on stdout only);

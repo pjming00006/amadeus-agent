@@ -31,7 +31,6 @@ from the [activity log](activity-log.md#loop-events) only: root's `github pr_eve
 the card goes out) and its `unsubscribe` line, marked `active` once the card had gone out. A merge or close and its
 ending share one entry. The originating conversation is skipped. The Subscription state keeps no Feed list of its
 own. Only fixed words, IDs and counts cross over. The PR title, body, findings, owner's note and replies stay out.
-Any session can see where a PR is with `activity --repo NAME --pr N`.
 
 The host also maintains one [Open loops](open-loops.md) item by ID for each active Subscription. It starts
 with the repo and chat, even if the PR hasn't opened yet. On activation or backfill, the host checks the

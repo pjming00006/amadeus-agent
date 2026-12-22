@@ -34,7 +34,7 @@ for read-only `prsub` turns. Full review findings come from the job's own record
 ## Loop events
 
 The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed
-(and the owner's stop), and a Subscription's start, events and end. They are the one layer under the Feed and `activity --repo NAME --pr N`.
+(and the owner's stop), and a Subscription's start, events and end. They are the one layer under the Feed.
 They hold codes, IDs and counts; the findings they point at stay in the job's record. See
 [Loop events](architecture/activity-log.md#loop-events).
 
@@ -43,7 +43,6 @@ They hold codes, IDs and counts; the findings they point at stay in the job's re
 - What happened recently in other chats? → **Feed**, included in enabled owner chats when there are updates.
 - What's unfinished, waiting or off limits? → **Open loops** in owner turns. Run `loops list` for all items.
 - How is this PR doing? → **PR Subscription Feed**, delivered only to the subscribing conversation.
-- Where is a PR now, from any conversation? → `activity --repo NAME --pr N` (its **Loop events**).
 - What was said earlier? → Search [`recall`](architecture/chat-channels.md#searching-transcripts-recall) for 90 days of owner messages and delivered replies, without tool output.
 - What did the owner approve or what actually happened? → Check [`activity`](architecture/activity-log.md), a source for the Feed.
 - Which decisions and preferences should last? → Keep them in [agent memory](setup/memory.md).
