@@ -582,8 +582,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 result = self.review_round(last_comment)
             elif step.action == "final_check":
                 self.tell(f"review {step.round} approved", emoji="✅")
-                self.final_check()
-                self.loop = self.loop.complete(step, head=job["review_commit"])
+                if not self.final_check():  # A final sync reports its own merge review.
+                    self.loop = self.loop.complete(step)
             elif step.action == "finish":
                 self.phase = None
                 return self.loop.verdict, result

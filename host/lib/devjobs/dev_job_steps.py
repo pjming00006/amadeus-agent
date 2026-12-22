@@ -128,9 +128,9 @@ class JobSteps:
         recovered = self._git(dev_dir, "log", "--oneline", "--no-decorate", f"refs/remotes/origin/{branch}..HEAD")
         if recovered and job.get("sync"):
             self.fail("The branch has unpublished commits. Continue the PR to review them.")
-        if pr is None:
-            if not recovered:
-                self.lease_check("push", resync=False)
+        by_branch = pr is None
+        if by_branch:
+            # Bind an existing PR and its loop before a lease can hand the job off.
             pr = self.lookup_continued_pr()
         if pr:
             self.record_pr(pr)
@@ -142,6 +142,7 @@ class JobSteps:
             self.turn_check("fix", 0)
             commits = shorten(" · ".join(recovered.splitlines()), 700)
             self.prepare_fix_progress(0, f"Recovered work from the previous job.\n{commits}")
+        if recovered or by_branch:
             self.lease_check("push", resync=False)
         if not pr and gh and not job.get("sync"):
             pr, created = self.open_continued_pr()

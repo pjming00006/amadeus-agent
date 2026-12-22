@@ -33,8 +33,24 @@ class LoopTest(unittest.TestCase):
                     self.assertEqual((state.head, state.reviewed_head, state.step.round), ("b", "a", 2))
                     state = state.complete(state.step, head="b", verdict="approve")
                 if state.action == "final_check":
-                    state = state.complete(state.step, head=state.head)
+                    state = state.complete(state.step)
                 self.assertEqual((state.action, state.end("done").phase), ("finish", phase))
+
+    def test_final_sync_replaces_the_verdict_without_spending_another_round(self):
+        state = loop.start(self.job)
+        state = state.complete(state.step, head="a")
+        state = state.complete(state.step, head="a", verdict="approve")
+        merged = state.synced("b")
+        self.assertEqual((merged.action, merged.step.round, merged.reviewed_head), ("merge_review", 1, "a"))
+        with self.assertRaises(ValueError):
+            merged.complete(state.step)
+        for verdict in ("approve", "changes"):
+            with self.subTest(verdict=verdict):
+                result = merged.complete(merged.step, head="b", verdict=verdict)
+                self.assertEqual((result.action, result.completed, result.head, result.reviewed_head, result.verdict),
+                                 ("finish", 1, "b", "b", verdict))
+                with self.assertRaises(ValueError):
+                    result.complete(merged.step, head="b", verdict=verdict)
 
     def test_continuation_entry_and_isolated_modes(self):
         for extra, first, verified, action in (

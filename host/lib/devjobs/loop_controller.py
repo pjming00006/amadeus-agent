@@ -94,6 +94,8 @@ class State:
             return "review"
         if self.phase == "open_findings":
             return "fix"
+        if self.phase == "final_sync":
+            return "merge_review"
         if self.phase == "review":
             if self.verdict == "approve":
                 return "final_check"
@@ -106,8 +108,9 @@ class State:
         return Step(self.active_job, self.action, self.completed + (self.action == "review"), self.head)
 
     def synced(self, head):
-        """A successful pre-review sync replaces the dispatched checkout."""
-        return replace(self, head=head)
+        """A final sync needs a merge-only review. Earlier syncs stay in the full round."""
+        phase = "final_sync" if self.action == "final_check" else self.phase
+        return replace(self, phase=phase, head=head)
 
     def complete(self, step, *, head=None, verified_head=None, verdict=None):
         """Consume exactly the dispatched step. A fix may change only the PR body, keeping the SHA."""
@@ -119,12 +122,18 @@ class State:
             if step.action == "continue" and verified_head and verified_head == head:
                 return replace(self, phase="open_findings", head=head, reviewed_head=head, verdict="changes")
             return replace(self, phase="continued", head=head)
-        if step.action == "review":
-            if not head or head != self.head or verdict not in ("approve", "changes"):
+        if step.action in ("review", "merge_review"):
+            if not head or head != self.head:
                 raise ValueError("Unexpected review result.")
-            return replace(self, phase="review", completed=step.round, reviewed_head=head, verdict=verdict)
+            if step.action == "review" and verdict == "needs attention":
+                # Missing receipts prevent approval and leave this round incomplete.
+                return replace(self, phase="needs_attention", reviewed_head=head, verdict=verdict)
+            if verdict not in ("approve", "changes"):
+                raise ValueError("Unexpected review result.")
+            phase = "checked" if step.action == "merge_review" else "review"
+            return replace(self, phase=phase, completed=step.round, reviewed_head=head, verdict=verdict)
         if step.action == "final_check":
-            return replace(self, phase="checked", head=head, reviewed_head=head)
+            return replace(self, phase="checked")
         raise ValueError("Unexpected job step.")
 
     def end(self, outcome, *, child=None):

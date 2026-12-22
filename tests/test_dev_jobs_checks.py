@@ -616,6 +616,9 @@ class VerdictTest(JobTest):
     def test_missing_carried_piece_prevents_approval_in_next_round(self):
         job = self.run_with_unread_changes(read_carried=False)
         self.assertEqual((job["verdict"], job["unread_files"]), ("needs attention", ["f.txt"]))
+        loop = self.runner.loop
+        self.assertEqual((loop.phase, loop.reviewed_head, loop.verdict, loop.completed),
+                         ("needs_attention", job["review_commit"], "needs attention", 1))
         self.assertIn("Diff pieces read: 1 of 2", self.gh.comments()[-1])
 
     def test_fixtures_locks_and_binaries_are_listed_with_size_and_need_no_receipt(self):

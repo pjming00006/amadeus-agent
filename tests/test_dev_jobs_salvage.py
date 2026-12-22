@@ -815,13 +815,22 @@ class ContinueTest(GitJobTest):
 
     def test_changes_for_a_stale_checkout_neither_spend_a_round_nor_start_a_fix(self):
         def change_checkout(_cwd):
-            self.commit("new local commit")(self.runner.dev_dir)
+            self.sh(self.runner.dev_dir, "switch", "--detach", "HEAD^")
+
+        self.enterContext(mock.patch.dict(support.JOB_REVIEWS, clear=True))
         self.steps = [[change_checkout, REVIEW_CHANGES]]
         job = self.run_job(continues={"pr": 49})
         self.assertEqual((job["status"], self.runner.loop.phase), ("failed", "failed"))
         self.assertEqual((job.get("completed_rounds", 0), len(self.calls)), (0, 1))
         self.assertEqual(job["review_reports"][0]["verdict"], "changes")
         self.assertTrue(job["review_published"])
+        self.assertEqual(job["review_commit"], self.sh(self.origin, "rev-parse", self.BRANCH))
+        self.assertFalse(support.JOB_REVIEWS)
+        self.calls.clear()
+        self.steps = [REVIEW_APPROVE]
+        resumed = self.run_job(id="second", continues={"pr": 49})
+        self.assertEqual((resumed["status"], resumed.get("verdict")), ("done", "approve"))
+        self.assertEqual([bool(env["RA_READONLY"]) for _, env in self.calls], [True])
 
     def test_remote_push_during_review_keeps_the_verdict_on_the_reviewed_commit(self):
         reviewed = self.sh(self.origin, "rev-parse", self.BRANCH)

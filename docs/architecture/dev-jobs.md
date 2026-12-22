@@ -37,11 +37,13 @@ The active job has its own ID, signed request, trace and review budget.
   gets only the remaining rounds. Root checks its signature and consumes its own job ID once.
 - An owner continuation gets a fresh budget. Once the worker resolves the PR, it uses the existing
   development loop for that repo and PR if it can identify one. A branch name alone cannot link
-  an owner continuation. An ambiguous match starts a separate loop. Standalone reviews and Sync
+  an owner continuation. The worker looks up the branch's PR before a lease can defer the job.
+  An ambiguous match starts a separate loop. Standalone reviews and Sync
   keep separate IDs. Their published findings can still supply a fix after verification.
 - The loop ID grants no permission. Only the running step reports its outcome to the controller.
   The controller matches the active job, action, round and commit before counting a review.
-  It chooses the next step using the verdict, remaining rounds and verified controls. The worker
+  A final merge review updates the reviewed commit and verdict without using another round.
+  The controller chooses the next step using the verdict, remaining rounds and verified controls. The worker
   checks controls under the claim lock before closing the job or handing it off.
 - The runner owns Git, validation, model calls, publication and sync. It keeps full reports in
   the job record and writes metadata to [Activity](activity-log.md#loop-events) for both Feeds.
@@ -296,6 +298,8 @@ looks again for an open PR before reporting the error with a compare link and a 
 credentials, continue by branch name to review with a compare link.
 
 After publishing a full or merge review, the worker records a digest with `ra-turn review job`.
+For development jobs, the controller must accept the result first. A stale review stays on the
+commit it covered and in the job report, but cannot start a fix in a later continuation.
 Root keeps only the latest digest per PR. It covers the job, repository, PR, branch, commit, review
 round and blocking findings. A continuation verifies it and checks both the checkout and live PR head.
 Matching findings go to a fresh fix turn before the first review. If evidence changed or the review
