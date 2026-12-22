@@ -310,6 +310,8 @@ done
                   stream("content_block_stop", index=1), stream("message_delta", delta=dict(stop_reason="tool_use")),
                   stream("message_stop"))
         self.visible("Checking now.")
+        preview = self.bridge.running["42"].preview
+        progress_ms = preview.last[1]
         self.emit(dict(type="user", parent_tool_use_id=None, message=dict(role="user", content=[
                       dict(type="tool_result", tool_use_id="tool", content="hidden")])),
                   start_message("msg_2"), start_block(0, "thinking", thinking=""),
@@ -317,7 +319,6 @@ done
                   completed("msg_2", type="thinking", thinking="hidden"), stream("content_block_stop", index=0),
                   start_block(1), chunk("The answer ", 1))
         self.visible("The answer ")
-        preview = self.bridge.running["42"].preview
         observed = preview.last[1]
         self.emit(chunk("is **ready**.", 1))
         self.visible("The answer is **ready**.")
@@ -325,7 +326,7 @@ done
                   start_message("late"), start_block(0), chunk("hidden"), end=True)
         self.wait(lambda: not self.bridge.running)
         stats, = self.stats()
-        self.assertLess(stats["first_progress_ms"], observed)
+        self.assertEqual(stats["first_progress_ms"], progress_ms)
         self.assertEqual(stats["first_answer_ms"], observed)
         finals = [p for m, p, _ in self.client.calls if m == "sendMessage"]
         final, = finals
@@ -665,13 +666,15 @@ done
     def test_progress_then_completed_final_uses_observed_answer_time(self):
         _, gate = self.begin(42)
         self.progress()
+        preview = self.bridge.running["42"].preview
+        progress_ms = preview.last[1]
         os.write(gate, b"a")
         self.wait(lambda: self.client.calls[-1][1].get("text") == "**Done.**")
-        observed = self.bridge.running["42"].preview.last[1]
+        observed = preview.last[1]
         os.write(gate, b"x")
         self.wait(lambda: not self.bridge.running)
         stats, = self.stats()
-        self.assertLess(stats["first_progress_ms"], observed)
+        self.assertEqual(stats["first_progress_ms"], progress_ms)
         self.assertEqual(stats["first_answer_ms"], observed)
 
     def test_group_edits_in_place(self):
