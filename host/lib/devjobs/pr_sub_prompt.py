@@ -21,6 +21,7 @@ EVENT_WORDS = {"push": "new commits", "ready": "ready for review", "merged": "me
                "closed": "closed without merging"}
 JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed"}
 MISSING = "The review's findings are not available on this host."  # a job record that's gone (loop_content)
+MISSING_STEP = "The step's summary is not available on this host."
 
 
 def event_words(ev):
@@ -111,9 +112,12 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
     if ev["kind"] in core.PROGRESS_EVENTS:
         job_line = f"Job: {ev['job']} (progress update)\n"
         if ev["kind"] == "dev_completed":
-            body = f"Changes:\n{ev['summary']}\n\nRunner check: {ev['check']}"
-            if ev.get("check_fix"):
-                body += f"\nCheck fix: {ev['check_fix']}"
+            # The step's summary and check stay in the job's record. The fact points at them (job, round, head).
+            step = loop_content.step(ev["job"], ev.get("round"), ev.get("head"), trace_id=ev.get("trace_id"),
+                                     job=job)
+            body = f"Changes:\n{step['summary']}\n\nRunner check: {step['check']}" if step else MISSING_STEP
+            if step and step.get("check_fix"):
+                body += f"\nCheck fix: {step['check_fix']}"
         else:
             # The full findings stay in the job's record. The event points at them (job, round, reviewed head).
             report = loop_content.report(ev["job"], ev.get("round"), ev.get("head"), trace_id=ev.get("trace_id"),

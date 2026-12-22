@@ -70,6 +70,7 @@ class JobSteps:
     def record_pr(self, pr):
         self.pr_number = pr["number"]
         self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
+        pr_subscriptions.job_linked(self.job)  # the job_pr fact: the log links the job to its PR
 
     def refresh_pr_body(self, gh, pr_number, reply):
         """PATCH the PR description with the PR body at the end of a dev fix reply. Never fails the job."""

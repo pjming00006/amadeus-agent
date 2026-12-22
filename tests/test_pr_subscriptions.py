@@ -32,7 +32,8 @@ support.stub_boto3()
 from board import store as board_store  # noqa: E402
 from chat import bridge_buttons, chat_decisions, chat_elsewhere, chat_reply, turn_core  # noqa: E402
 from devjobs import dev_jobs, job_failures, job_queue  # noqa: E402
-from devjobs import loop_content, pr_sub_prompt  # noqa: E402
+from devjobs import loop_content, loop_facts, pr_sub_prompt  # noqa: E402
+from devjobs import pr_sub_feed as feed  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
 from ra_common import Refused, activity, grants, signed, turn  # noqa: E402
@@ -92,6 +93,8 @@ class Base(BridgeBase):
         self.addCleanup(subs.STATE.unlink, missing_ok=True)  # pr_sync.scan_all reads it in other tests
         support.ROOT_NOTES.clear()
         support.SIGNED_SUBS.clear()
+        support.reset_facts()
+        self.addCleanup(support.reset_facts)
         self.gh = FakeGitHub(pr())
         self.enterContext(mock.patch.object(subs, "github", lambda repo: self.gh))
         self.owner_turn()
@@ -123,10 +126,35 @@ class Base(BridgeBase):
     def record(self, sid):
         return subs.snapshot()[sid]
 
+    def end_job(self, job):
+        """What job_queue.finish_job does after the save: root's `job finish` line (done / failed: root signed and
+        ran the job), then job_ended."""
+        if job.get("status") in ("done", "failed"):
+            if job["id"] not in support.SIGNED_COPIES:
+                support.keep_signed(job)
+                self.addCleanup(support.SIGNED_COPIES.pop, job["id"], None)
+            if job["id"] not in support.SIGNED_JOBS:
+                support.SIGNED_JOBS[job["id"]] = int(time.time())
+                self.addCleanup(support.SIGNED_JOBS.pop, job["id"], None)
+            job_queue.note_activity(job, job["status"])
+        subs.job_ended(job)
+
+    def events(self, sid):
+        """The events sid hasn't delivered yet: its delivery, then what the activity log holds for it."""
+        return feed.pending(sid)
+
     def tamper(self, sid, **fields):
         """The agent changes its own state file (the bridge must go by root's copy)."""
         with subs.locked() as st:
             st["subs"][sid].update(fields)
+
+    def forge(self, sid, **fields):
+        """The agent writes a pending delivery into its own state file: the event comes only from root's facts."""
+        fid = fields.pop("fact", None) or "f_" + os.urandom(8).hex()
+        delivery = dict({"fact": fid, "facts": [fid], "state": "pending", "tries": 0, "trace_id": tracing.new_trace_id(),
+                         "at": int(time.time()), "ts": loop_facts.now_ts()}, **fields)
+        self.tamper(sid, delivery=delivery)
+        return delivery
 
     def push(self, head):
         self.gh.prs[7]["head"]["sha"] = head
@@ -146,7 +174,7 @@ class Base(BridgeBase):
         else:
             sid = self.active(bind=binding, grant=["pr.review"])
         self.gh.prs[7] = dict(pr(branch=job["branch"], head=HEAD_B), title="Unverified PR title")
-        subs.job_ended(job)
+        self.end_job(job)
         self.assertEqual(subs.bound_pr(self.record(sid)), 7)
         self.assertNotIn("pin", support.SIGNED_SUBS[sid])
         return sid
@@ -271,9 +299,9 @@ class SharedContextTest(Base):
         self.assertIn("new commits, not reviewed", item["text"])
         self.assertNotIn("new commits", self.feed()[0], "a queued event has not been delivered")
         self.deliver("A new push")
-        job = failed_job(JOB, pr_number=7, repo="r", status="done", verdict="changes",
+        job = failed_job(JOB, pr_number=7, repo="r", status="done", verdict="changes", origin={"conv_id": CONV},
                          review_reports=[{"round": 2, "verdict": "changes", "findings": ["secret 1", "secret 2"]}])
-        subs.job_ended(job)
+        self.end_job(job)
         self.deliver("Review completed")
         (item,) = board.read()
         self.assertEqual(item["id"], item_id)
@@ -285,7 +313,7 @@ class SharedContextTest(Base):
         line, meta = self.feed()
         for words in ("subscribed", "new commits", "review round 2: 2 findings", "merged, subscription ended"):
             self.assertIn(f"PR #7 {words} in private chat", line)
-        self.assertEqual(meta, {"items": 4, "subscriptions": 4, "more": 0, "chat_kind": "non-private",
+        self.assertEqual(meta, {"items": 5, "subscriptions": 4, "more": 0, "chat_kind": "non-private",
                                 "chars": len(line.splitlines()[0])})
         self.assertEqual(self.feed(CONV, OWNER)[0], "hi")
         self.assertIn("here (another conversation)", self.feed(chat=OWNER)[0])
@@ -309,7 +337,7 @@ class SharedContextTest(Base):
                                     ("def456", "needs attention", "needs attention")):
             job = failed_job(jid, pr_number=7, status="done", verdict=verdict, sync=True, round=1,
                              attention="private conflict details", finished_head=HEAD_A)
-            subs.job_ended(job)
+            self.end_job(job)
             self.deliver("Sync result")
             for text in (board_store.Board().read()[0]["text"], self.feed()[0]):
                 self.assertIn(f"PR #7 {words}", text)
@@ -320,9 +348,9 @@ class SharedContextTest(Base):
         sid = self.active()
         job = failed_job(JOB, pr_number=7, status="done", verdict="changes", review_commit=HEAD_A,
                          review_reports=[{"round": 2, "verdict": "changes", "findings": ["private finding"]}])
-        subs.job_ended(job)
+        self.end_job(job)
         self.deliver("Review completed")
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
         for jid, pr_number, head, finished in (("old123", 7, HEAD_A, "2000-01-01T00:00:00Z"),
                                               ("new123", 7, HEAD_B, "2099-01-01T00:00:00Z"),
                                               ("oth123", 8, HEAD_A, "2099-01-02T00:00:00Z")):
@@ -336,7 +364,7 @@ class SharedContextTest(Base):
         self.assertEqual(item["id"], self.record(sid)["loop_id"])
         self.assertIn("review round 2: 1 finding", item["text"])
         self.assertNotIn("private finding", item["text"])
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
 
     def test_failed_fix_belongs_to_finished_head_and_does_not_repeat_previous_review(self):
         job = failed_job(JOB, pr_number=7, status="running", verdict="changes", round=1,
@@ -363,7 +391,7 @@ class SharedContextTest(Base):
         sid = self.subscribe()["id"]
         self.gh.prs[7]["draft"] = False
         self.rescan()
-        self.assertEqual(self.record(sid)["events"][-1]["kind"], "ready")
+        self.assertEqual(self.events(sid)[-1]["kind"], "ready")
         turns.tick(self.bridge, self.now)
         item, = board_store.Board().read()
         self.assertIn("PR #7 ready for review", item["text"])
@@ -668,6 +696,7 @@ class BindingTest(Base):
         branch = "agent/x"
         for ambiguous, unique in product((False, True), repeat=2):
             with self.subTest(ambiguous=ambiguous, unique=unique):
+                support.reset_facts()  # each case is its own PR history
                 self.gh = FakeGitHub(pr(7, branch=branch), pr(8, branch=branch)) if ambiguous else FakeGitHub()
                 sid = self.subscribe({"branch": branch}, grant=["pr.review"])["id"]
                 self.assertNotIn("initial", support.SIGNED_SUBS[sid])
@@ -676,7 +705,7 @@ class BindingTest(Base):
                 self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
                 turns.tick(self.bridge, self.now)
                 record, kept = self.record(sid), support.SIGNED_SUBS[sid]
-                self.assertEqual((record["status"], record["events"]), ("active", []))
+                self.assertEqual((record["status"], self.events(sid)), ("active", []))
                 if not unique:
                     self.assertIsNone(record["pr"])
                     self.assertNotIn("pin", kept)
@@ -691,13 +720,14 @@ class BindingTest(Base):
                     self.gh.prs[9] = pr(9, branch=branch, head=HEAD_C)
                 self.rescan()
                 reason = "merged" if ambiguous else "closed"
-                self.assertEqual([e["kind"] for e in self.record(sid)["events"]], [reason])
+                self.assertEqual([e["kind"] for e in self.events(sid)], [reason])
                 self.deliver()
                 self.assertIn("PR: #7", self.calls[-1]["text"])
                 self.assertEqual(self.record(sid)["ended"]["reason"], reason)
 
     def test_scan_at_terminal_save_attributes_job_push_before_and_after_pin(self):
         for pinned, jid in ((False, "abc123"), (True, "def456")):
+            support.reset_facts()  # each case is its own PR history
             job = failed_job(jid, status="running", base_sha=HEAD_A, pr_number=7 if pinned else None)
             self.gh = FakeGitHub(pr(branch=job["branch"]))
             sid = self.active(bind={"job": jid}, grant=["pr.review"])
@@ -709,12 +739,12 @@ class BindingTest(Base):
                     mock.patch.object(subs, "branch_head", return_value=HEAD_B), \
                     mock.patch.object(subs, "commit_count", return_value=2) as count:
                 self.finish_during_scan(job, verdict="approve", pr_number=7)
-                count.assert_called_once_with("r", HEAD_A, HEAD_B)
-            (result,) = self.record(sid)["events"]
+                (result,) = self.events(sid)  # the Subscription counts the job's push when it reads the result
+                self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+                self.deliver()
+            self.assertEqual({c.args for c in count.call_args_list}, {("r", HEAD_A, HEAD_B)})
             self.assertEqual(result["kind"], "job")
-            self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
             self.assertEqual(support.SIGNED_SUBS[sid]["observed"]["head"], HEAD_B)
-            self.deliver()
             self.assertEqual(self.calls[-1]["text"].count(f"job {jid}: 2 commits, aaaaaaa -> bbbbbbb"), 1)
             subs.cancel(sid)
 
@@ -730,8 +760,7 @@ class BindingTest(Base):
         self.tamper(sid, seen={"head": HEAD_A, "draft": True, "state": "open"}, shas=[HEAD_A])
         self.rescan()
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
-        self.deliver()
-        self.assertNotIn(f"job {JOB}: commits", self.calls[-1]["text"])
+        self.assertEqual(self.events(sid), [], "the job's push is no new event, whatever the record says")
         self.push(HEAD_C)
         self.assertEqual(support.SIGNED_SUBS[sid]["eligible"]["head"], HEAD_C)
 
@@ -786,6 +815,7 @@ class BindingTest(Base):
 
     def test_activation_pins_a_branch_before_immediate_close_or_merge_and_reuse(self):
         for merged in (False, True):
+            support.reset_facts()  # each case is its own PR history
             self.gh = FakeGitHub(pr(branch="agent/x"))
             sid = self.subscribe({"branch": "agent/x"})["id"]
             self.gh.prs[7].update(state="closed", merged=merged)
@@ -842,8 +872,8 @@ class BindingTest(Base):
                     self.rescan()
                 dev_jobs.finish_job(job, "done", "ok", verdict="approve")
                 self.rescan()
-                count.assert_called_once_with("r", HEAD_A, HEAD_B)
-            self.deliver()
+                self.deliver()
+            self.assertEqual({c.args for c in count.call_args_list}, {("r", HEAD_A, HEAD_B)})
             text = self.calls[-1]["text"]
             self.assertEqual(text.count(f"job {jid}: 3 commits, aaaaaaa -> bbbbbbb"), 1)
             self.assertIn(f"https://github.com/o/r/compare/{HEAD_A}...{HEAD_B}", text)
@@ -859,7 +889,7 @@ class BindingTest(Base):
         with mock.patch.object(subs, "branch_head", return_value=HEAD_B), \
                 mock.patch.object(subs, "commit_count", return_value=3):
             dev_jobs.finish_job(dict(job, pr_number=7), "done", "ok", verdict="approve")
-        self.deliver()
+            self.deliver()
         self.assertEqual(self.calls[-1]["text"].count(f"job {JOB}: 3 commits, aaaaaaa -> bbbbbbb"), 1)
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
         self.assertEqual(support.SIGNED_SUBS[sid]["observed"]["head"], HEAD_B)
@@ -875,6 +905,7 @@ class BindingTest(Base):
     def test_worker_match_survives_immediate_close_or_merge_before_first_rescan_or_delivery(self):
         for i, (scan_first, reuse, merged, before_card) in enumerate(product((False, True), repeat=4)):
             with self.subTest(scan_first=scan_first, reuse=reuse, merged=merged, before_card=before_card):
+                support.reset_facts()  # each case is its own PR history
                 sid, job = self.worker_match(f"abc1{i:02d}", branch_only=merged, before_card=before_card)
                 self.gh.prs[7].update(state="closed", merged=merged)
                 if reuse:
@@ -886,7 +917,7 @@ class BindingTest(Base):
                     self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
                 if scan_first:
                     self.rescan()
-                self.assertEqual(self.record(sid)["events"][0]["kind"], "job")
+                self.assertEqual(self.events(sid)[0]["kind"], "job")
                 start = len(self.calls)
                 self.deliver()
                 self.assertEqual(len(self.calls), start + 1)
@@ -894,7 +925,7 @@ class BindingTest(Base):
                 self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
                 self.rescan()
                 reason = "merged" if merged else "closed"
-                self.assertEqual([e["kind"] for e in self.record(sid)["events"]], [reason])
+                self.assertEqual([e["kind"] for e in self.events(sid)], [reason])
                 self.deliver()
                 self.assertIn(f"Event: {reason}", self.calls[-1]["text"])
                 for call in self.calls[start:]:
@@ -903,7 +934,7 @@ class BindingTest(Base):
                     self.assertNotIn("REQUEST_PR_REVIEW", call["text"])
                 self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
                 self.assertEqual(support.SIGNED_SUBS[sid]["ended"]["reason"], reason)
-                self.assertEqual(self.record(sid)["events"], [])
+                self.assertEqual(self.events(sid), [])
 
     def test_worker_match_needs_a_matching_job_and_the_exact_same_repo_pr(self):
         mismatches = ("missing", "unsigned", "continuation", "job_pr", "job_branch", "job_repo", "local_pr",
@@ -941,7 +972,9 @@ class BindingTest(Base):
                     candidate["number"] = 8
                 self.rescan()
                 self.assertNotIn("pin", support.SIGNED_SUBS[sid])
-                self.deliver()
+                turns.tick(self.bridge, self.now)
+                if self.bridge.pending:  # a missing job record: its result isn't even read
+                    self.deliver()
                 self.assertNotIn("pin", support.SIGNED_SUBS[sid])
                 self.assertFalse(self.calls)
                 subs.cancel(sid)
@@ -955,7 +988,7 @@ class BindingTest(Base):
         def finish_while_searching(branch):
             self.gh.prs[7] = pr(branch=branch)
             with mock.patch.object(self.gh, "open_prs_with_head", search):
-                subs.job_ended(job)
+                self.end_job(job)
             self.gh.prs[7].update(state="closed")
             self.gh.prs[8] = pr(8, branch=branch, head=HEAD_C)
             return search(branch)
@@ -963,7 +996,7 @@ class BindingTest(Base):
         with mock.patch.object(self.gh, "open_prs_with_head", finish_while_searching):
             self.rescan()
         self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
-        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["job", "closed"])
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["job", "closed"])
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
 
     def test_job_binds_to_the_pr_its_job_opens(self):
@@ -976,7 +1009,7 @@ class BindingTest(Base):
         dev_jobs.save_job(job)
         self.rescan()
         rec = self.record(sid)
-        self.assertEqual((rec["pr"]["number"], rec["seen"]["head"], rec["events"]), (7, HEAD_A, []))
+        self.assertEqual((rec["pr"]["number"], rec["seen"]["head"], self.events(sid)), (7, HEAD_A, []))
 
     def test_a_job_that_ends_without_a_pr_ends_it(self):
         failed_job("abc123", status="running")
@@ -986,10 +1019,12 @@ class BindingTest(Base):
         job.update(status="cancelled")
         dev_jobs.save_job(job)
         self.rescan()
-        (ev,) = self.record(sid)["events"]
+        self.assertEqual(self.events(sid), [], "no fact: a cancelled job has no result")
         turns.tick(self.bridge, self.now)
         self.assertEqual(self.record(sid)["ended"]["reason"], "no_pr")
-        self.assert_activity(ev["trace_id"], ["matched", "skipped"])
+        (skipped,) = [e["details"] for e in self.activities() if e["details"].get("step") == "skipped"]
+        self.assertEqual((skipped["event"], skipped["reason"]), ("ended", "no_pr"))
+        self.assert_activity(skipped["trace_id"], ["matched", "skipped"])
 
     def test_scan_between_terminal_save_and_finish_hook_keeps_a_single_failed_result(self):
         job = failed_job(JOB, status="running")
@@ -998,8 +1033,8 @@ class BindingTest(Base):
         job["status"] = "failed"
         dev_jobs.save_job(job)
         self.rescan()
-        subs.job_ended(job)
-        (event,) = self.record(sid)["events"]
+        self.end_job(job)
+        (event,) = self.events(sid)
         self.assertEqual((event["result"], event["last"]), ("failed", True))
         self.deliver("The job failed.")
         self.assert_activity(event["trace_id"], ["matched", "delivered"])
@@ -1025,7 +1060,7 @@ class BindingTest(Base):
         with mock.patch.object(turn_record, "check_job", return_value=(None, "refused", True)):
             self.assertFalse(job_queue.root_checked(job, self.tg, OWNER))
         self.assertEqual(self.tg.sent, [])
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertEqual((ev["result"], ev["last"]), ("failed", True))
         self.deliver("The job failed.")
         self.assertEqual(self.record(sid)["ended"]["reason"], "no_pr")
@@ -1041,7 +1076,7 @@ class BindingTest(Base):
         self.assertIn("review round 1: approved", board_store.Board().read()[0]["text"])
         self.push(HEAD_B)
         self.assertIn("new commits, not reviewed", board_store.Board().read()[0]["text"])
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertEqual((ev["kind"], ev["old"], ev["head"]), ("push", HEAD_A, HEAD_B))
         self.assertEqual(support.SIGNED_SUBS[sid]["pin"], {"pr": 7, "branch": "agent/fix-the-loop-abc123"})
 
@@ -1073,12 +1108,12 @@ class BindingTest(Base):
     def test_an_unbound_branch_subscription_takes_a_job_result_only_once_its_pr_is_found(self):
         self.gh = FakeGitHub(pr(7, branch="agent/x"), pr(8, branch="agent/x"))  # two with that head: ambiguous
         sid = self.subscribe({"branch": "agent/x"})["id"]
-        subs.job_ended(failed_job("abc123", status="done", verdict="approve", branch="agent/x"))
-        self.assertEqual((self.record(sid)["pr"], self.record(sid)["events"]), (None, []))
+        self.end_job(failed_job("abc123", status="done", verdict="approve", branch="agent/x"))
+        self.assertEqual((self.record(sid)["pr"], self.events(sid)), (None, []))
         del self.gh.prs[8]
-        subs.job_ended(failed_job("abc124", status="done", verdict="approve", branch="agent/x"))
+        self.end_job(failed_job("abc124", status="done", verdict="approve", branch="agent/x"))
         rec = self.record(sid)
-        self.assertEqual((rec["pr"]["number"], [e["job"] for e in rec["events"]]), (7, ["abc124"]))
+        self.assertEqual((rec["pr"]["number"], [e["job"] for e in self.events(sid)]), (7, ["abc124"]))
 
     def test_branch_binds_only_to_exactly_that_head(self):
         self.gh = FakeGitHub(pr(7, branch="agent/x-2"))
@@ -1319,12 +1354,13 @@ class PrEventTest(Base):
         self.assertNotIn("observed", support.SIGNED_SUBS[sid])
         self.assertEqual(self.record(sid)["status"], "new")
         turns.tick(self.bridge, self.now)
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
 
     def test_opened_ready_reaches_the_session_once_with_or_without_review(self):
         for grant, activation in product((False, True), repeat=2):
             with self.subTest(grant=grant, activation=activation):
+                support.reset_facts()  # each case is its own PR history
                 self.gh = FakeGitHub()
                 sid = self.subscribe({"branch": "agent/x"}, grant=["pr.review"] if grant else [])["id"]
                 self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
@@ -1335,10 +1371,10 @@ class PrEventTest(Base):
                     turns.tick(self.bridge, self.now)
                 else:
                     self.rescan()
-                (ev,) = self.record(sid)["events"]
+                (ev,) = self.events(sid)
                 self.assertEqual((ev["kind"], ev["changes"], ev["head"]), ("ready", ["ready"], HEAD_A))
                 self.rescan()
-                self.assertEqual(self.record(sid)["events"], [ev])
+                self.assertEqual(self.events(sid), [ev])
                 kept = support.SIGNED_SUBS[sid]
                 self.assertEqual(signed.eligible(kept, HEAD_A, ev["trace_id"], "ready"), grant)
                 with mock.patch.object(turns, "request_review", return_value=JOB) as review:
@@ -1348,22 +1384,23 @@ class PrEventTest(Base):
                 self.assertEqual("REQUEST_PR_REVIEW" in self.calls[-1]["text"], grant)
                 self.assertEqual(len(self.notes(sid, step="delivered", trace_id=ev["trace_id"])), 1)
                 self.rescan()
-                self.assertEqual(self.record(sid)["events"], [])
+                self.assertEqual(self.events(sid), [])
                 subs.cancel(sid)
 
     def test_existing_ready_pr_is_a_baseline_even_if_first_found_later(self):
         for delay in (None, -1, 0):
             with self.subTest(seconds=delay):
+                support.reset_facts()  # each case is its own PR history
                 self.gh = FakeGitHub(pr(branch="agent/x")) if delay is None else FakeGitHub()
                 sid = self.active(bind={"branch": "agent/x"}, grant=["pr.review"])
                 if delay is not None:
                     self.tamper(sid, created=0)
                     self.gh.prs[7] = opened(sid, delay, branch="agent/x")
                 self.rescan()
-                self.assertEqual(self.record(sid)["events"], [])
+                self.assertEqual(self.events(sid), [])
                 self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
                 self.push(HEAD_B)
-                (ev,) = self.record(sid)["events"]
+                (ev,) = self.events(sid)
                 self.assertEqual(ev["kind"], "push")
                 self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_B, ev["trace_id"], "push"))
                 subs.cancel(sid)
@@ -1377,20 +1414,21 @@ class PrEventTest(Base):
         self.gh.prs[7] = opened(sid, branch="agent/x", draft=True)
         self.rescan()
         self.assertIn("PR #7 draft", board.read()[0]["text"])
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
         self.gh.prs[7]["draft"] = False
         self.rescan()
         item, = board.read()
         self.assertEqual(item["id"], item_id)
         self.assertIn("PR #7 ready for review", item["text"])
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertEqual(ev["kind"], "ready")
         self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
 
     def test_ready_after_a_job_finished_without_a_pr_on_the_same_head(self):
         for order, jid in (("after_finish", "abc123"), ("worker_first", "def456"), ("scan_first", "abc789")):
             with self.subTest(order=order):
+                support.reset_facts()  # each case is its own PR history
                 self.gh = FakeGitHub()
                 branch = f"agent/existing-{jid}"
                 sid = self.active(bind={"branch": branch}, grant=["pr.review"])
@@ -1412,11 +1450,11 @@ class PrEventTest(Base):
                     job_queue.finish_job(job, "failed", "error")
                 self.assertEqual(dev_jobs.load_job(jid)["finished_head"], HEAD_A)
                 if order == "after_finish":
-                    self.assertEqual(self.record(sid)["events"], [])
+                    self.assertEqual(self.events(sid), [])
                     self.gh.prs[7] = ready
                 self.rescan()
                 self.rescan()
-                (ev,) = self.record(sid)["events"]
+                (ev,) = self.events(sid)
                 self.assertEqual((ev["kind"], ev["head"]), ("ready", HEAD_A))
                 self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
                 with mock.patch.object(turns, "request_review", return_value=JOB) as review:
@@ -1434,13 +1472,13 @@ class PrEventTest(Base):
             dev_jobs.save_job(dict(job, pr_number=7, status=status))
             self.rescan()
             self.rescan()
-            events = self.record(sid)["events"]
+            events = self.events(sid)
             if status == "running":
                 self.assertEqual(events, [])
                 self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
                 dev_jobs.finish_job(dict(job, pr_number=7), "done", "ok", verdict="approve")
                 self.rescan()
-                self.assertEqual([ev["kind"] for ev in self.record(sid)["events"]], ["job"])
+                self.assertEqual([ev["kind"] for ev in self.events(sid)], ["job"])
                 self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
             else:
                 (ev,) = events
@@ -1453,11 +1491,11 @@ class PrEventTest(Base):
         self.gh.prs[7]["head"]["sha"] = HEAD_B
         self.rescan()
         self.rescan()
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertEqual((ev["kind"], ev["old"], ev["head"], ev["last"]), ("push", HEAD_A, HEAD_B, False))
         self.gh.prs[7]["head"]["sha"] = HEAD_A  # back to a SHA it saw: not again
         self.rescan()
-        self.assertEqual(len(self.record(sid)["events"]), 1)
+        self.assertEqual(len(self.events(sid)), 1)
 
     def test_ready_merged_closed(self):
         sid = self.active()
@@ -1467,7 +1505,7 @@ class PrEventTest(Base):
         self.rescan()
         self.gh.prs[7].update(state="closed", merged=True)
         self.rescan()
-        self.assertEqual([(e["kind"], e["last"]) for e in self.record(sid)["events"]],
+        self.assertEqual([(e["kind"], e["last"]) for e in self.events(sid)],
                          [("ready", False), ("merged", True)])
 
     def test_changes_seen_together_are_one_event(self):
@@ -1475,7 +1513,7 @@ class PrEventTest(Base):
         self.gh.prs[7].update(state="closed")
         self.gh.prs[7]["head"]["sha"] = HEAD_B
         self.rescan()
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertEqual((ev["kind"], ev["changes"]), ("closed", ["push", "closed"]))
 
     def test_pushes_while_a_job_runs_start_no_turn_and_go_into_the_next_event(self):
@@ -1483,9 +1521,10 @@ class PrEventTest(Base):
         failed_job("abc123", status="running", pr_number=7, repo="r")
         self.gh.prs[7]["head"]["sha"] = HEAD_B
         self.rescan()
+        self.assertEqual(self.events(sid), [])
+        turns.tick(self.bridge, self.now)  # the Subscription reads the push: kept for the next event
         rec = self.record(sid)
-        self.assertEqual((rec["events"], [(p["job"], p["old"], p["new"]) for p in rec["pushes"]]),
-                         ([], [("abc123", HEAD_A, HEAD_B)]))
+        self.assertEqual([(p["job"], p["old"], p["new"]) for p in rec["pushes"]], [("abc123", HEAD_A, HEAD_B)])
         skipped = [a for a in support.agent_actions("pr_sub.turn") if a["reason"] == "job_running"]
         self.assertTrue(skipped, "the silent event is traced")
         job = dev_jobs.load_job("abc123")
@@ -1495,8 +1534,9 @@ class PrEventTest(Base):
         self.rescan()
         self.gh.prs[7]["draft"] = False
         self.rescan()
-        (ev,) = self.record(sid)["events"]
+        (ev,) = self.events(sid)
         self.assertEqual([p["job"] for p in ev["pushes"]], ["abc123"])
+        turns.tick(self.bridge, self.now)  # the ready event takes the kept pushes
         self.assertEqual(self.record(sid)["pushes"], [])
         self.assertIn("job abc123", pr_sub_prompt.pushes_text(ev["pushes"]))
         self.assertIn("aaaaaaa -> bbbbbbb", pr_sub_prompt.pushes_text(ev["pushes"]))
@@ -1506,7 +1546,7 @@ class PrEventTest(Base):
         sid = self.active()
         with mock.patch.object(dev_jobs, "git", lambda repo, *args: "3" if args[:2] == ("rev-list", "--count") else ""):
             self.push(HEAD_B)
-        (ev,) = self.record(sid)["events"]
+            (ev,) = self.events(sid)  # the Subscription counts them when it reads the push
         self.assertEqual(ev["pushes"], [{"job": None, "commits": 3, "old": HEAD_A, "new": HEAD_B}])
         self.assertIn("a push: 3 commits, aaaaaaa -> bbbbbbb", pr_sub_prompt.pushes_text(ev["pushes"]))
 
@@ -1516,10 +1556,9 @@ class PrEventTest(Base):
         heads = [f"{n:040x}" for n in range(1, 61)]
         for head in heads:
             self.push(head)
-        rec = self.record(sid)
-        self.assertEqual((len(rec["events"]), len(rec["shas"])), (60, 61))
-        self.push(heads[0])  # a SHA from long ago: not an event again
-        self.assertEqual(len(self.record(sid)["events"]), 60)
+        self.assertEqual(len(self.events(sid)), 60)
+        self.push(heads[0])  # a SHA from long ago: not an event again (the same fact)
+        self.assertEqual(len(self.events(sid)), 60)
         pushes = [{"job": "abc123", "commits": 2, "old": heads[i], "new": heads[i + 1]} for i in range(30)]
         text = pr_sub_prompt.pushes_text(pushes)
         self.assertIn("30 pushes, 60 commits", text)
@@ -1557,17 +1596,17 @@ class ProgressTest(Base):
             self.rescan()
             self.assertFalse(subs.reported(JOB))
             if len(heads) == 1:
-                self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["dev_completed"])
+                self.assertEqual([e["kind"] for e in self.events(sid)], ["dev_completed"])
                 self.deliver()
             else:
                 # Round 1's report is already behind the remote head and the worker's round.
-                events = self.record(sid)["events"]
+                events = self.events(sid)
                 self.assertEqual([(e["kind"], e["head"]) for e in events],
                                  [("review_completed", heads[0]), ("dev_completed", heads[1])])
                 self.deliver()
                 self.deliver()
             self.assertFalse(self.tg.sent)
-            self.assertEqual(self.record(sid)["events"], [])
+            self.assertEqual(self.events(sid), [])
 
         issue = "private issue " + "x" * 4300 + " last word"
         changes = review_reply({"severity": "major", "issue": issue, "fix": "private fix"}, FOLLOWUP)
@@ -1582,10 +1621,10 @@ class ProgressTest(Base):
         self.assertNotEqual(*heads)
         self.assertEqual(len(self.calls), 3)
         self.rescan()
-        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["job"])
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["job"])
         self.deliver("Approved with a follow-up.")
         self.assertEqual(len(self.tg.sent), 1)
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
         for call, head in zip(self.calls, [heads[0], heads[0], heads[1], heads[1]], strict=True):
             self.assertEqual((call["conv_id"], call["task_kind"]), (CONV, "prsub"))
@@ -1623,23 +1662,24 @@ class ProgressTest(Base):
         stopped = worker.run_job(id=JOB, title=job["title"])
         self.assertEqual(stopped["status"], "cancelled", stopped.get("error"))
         self.assertEqual(worker.origin_log(stopped["branch"])[0], "initial")
-        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["dev_completed", "review_completed"])
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["dev_completed", "review_completed"])
         support.FakeGitHub.prs = worker.gh.created_prs
         worker.calls.clear()
         worker.steps = [[set_check("ok"), "Repaired the recovered check."]]
         return worker, sid
 
     def recovered_progress(self, worker, sid):
-        events = [e for e in self.record(sid)["events"] if e["job"] == "second"]
+        events = [e for e in self.events(sid) if e["job"] == "second"]
         self.assertEqual([e["kind"] for e in events], ["dev_completed"])
         fix = events[0]
         head = worker.sh(worker.origin, "rev-parse", worker.runner.branch)
         self.assertEqual((fix["pr"], fix["stage"], fix["round"], fix["head"]), (7, "fix", 0, head))
         self.assertEqual(worker.origin_log(worker.runner.branch)[:2], ["check.txt: ok", "check.txt: bad"])
-        self.assertIn("Recovered", fix["summary"])
-        self.assertIn("check.txt: bad", fix["summary"])
-        self.assertIn("`make validate` passed after a check fix turn", fix["check"])
-        self.assertEqual(fix["check_fix"], "Repaired the recovered check.")
+        step = loop_content.step("second", fix["round"], fix["head"])  # the step's content stays in the job
+        self.assertIn("Recovered", step["summary"])
+        self.assertIn("check.txt: bad", step["summary"])
+        self.assertIn("`make validate` passed after a check fix turn", step["check"])
+        self.assertEqual(step["check_fix"], "Repaired the recovered check.")
         self.assertEqual(fix["pushes"][0]["commits"], 2)
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
@@ -1650,7 +1690,7 @@ class ProgressTest(Base):
         worker.steps.append([lambda _: self.recovered_progress(worker, sid), REVIEW_APPROVE])
         done = worker.run_job(id="second", continues={"pr": 7}, max_rounds=1)
         self.assertEqual(done.get("verdict"), "approve", done.get("error"))
-        events = [e for e in self.record(sid)["events"] if e["job"] == "second"]
+        events = [e for e in self.events(sid) if e["job"] == "second"]
         self.assertEqual([e["kind"] for e in events], ["dev_completed", "job"])
         self.assertEqual((events[1]["result"], events[1]["head"]), ("approved", done["review_commit"]))
         self.assertFalse(events[1]["pushes"])
@@ -1672,7 +1712,7 @@ class ProgressTest(Base):
         with mock.patch.object(dev_jobs.Runner, "push_branch", side_effect=dev_jobs.JobError("push failed")):
             done = worker.run_job(id="second", continues={"pr": 7})
         self.assertEqual(done.get("error"), "push failed")
-        events = [e for e in self.record(sid)["events"] if e["job"] == "second"]
+        events = [e for e in self.events(sid) if e["job"] == "second"]
         self.assertEqual([e["kind"] for e in events], ["job"])
         self.assertEqual((events[0]["result"], events[0]["head"]), ("failed", done["initial_head"]))
 
@@ -1696,7 +1736,7 @@ class ProgressTest(Base):
                         [fail_delivery, REVIEW_CHANGES], PR_BODY.format(what="description fix"), REVIEW_APPROVE]
         done = worker.run_job(id=JOB, title=job["title"])
         self.assertEqual((done["status"], done.get("verdict")), ("done", "approve"), done.get("error"))
-        events = self.record(sid)["events"]
+        events = self.events(sid)
         self.assertEqual([e["kind"] for e in events], ["review_completed", "dev_completed", "job"])
         self.assertEqual({e["head"] for e in events}, {done["review_commit"]})
         self.deliver()
@@ -1729,7 +1769,7 @@ class ProgressTest(Base):
         self.assertFalse(done["review_published"])
         head = worker.sh(worker.origin, "rev-parse", job["branch"])
         self.gh.prs[7] = pr(head=head)
-        events = self.record(sid)["events"]
+        events = self.events(sid)
         self.assertEqual([e["kind"] for e in events], ["dev_completed", "review_completed", "dev_completed", "job"])
         self.assertNotEqual(events[1]["head"], head)
         for _ in events[:-1]:
@@ -1741,7 +1781,7 @@ class ProgressTest(Base):
         self.assertIn(FOLLOWUP["issue"], final)
         self.assertNotIn("Review round 1", final)
         self.assertEqual(len(self.tg.sent), 1)
-        self.assertFalse(self.record(sid)["events"])
+        self.assertFalse(self.events(sid))
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
     def test_approval_survives_deferral_before_the_final_check(self):
@@ -1760,7 +1800,7 @@ class ProgressTest(Base):
                 mock.patch("devjobs.pr_sync.refresh_dependencies"):
             done = worker.run_job(id=JOB, title=job["title"], scope=["f.txt"])
         self.assertEqual(done.get("verdict"), "waiting for #193", done.get("error"))
-        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["dev_completed", "review_completed"])
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["dev_completed", "review_completed"])
         self.gh.prs[7] = pr(head=done["review_commit"])
         self.deliver()
         self.deliver()
@@ -1777,7 +1817,7 @@ class ProgressTest(Base):
         with mock.patch.object(dev_jobs.Runner, "final_check", side_effect=dev_jobs.Cancelled):
             done = worker.run_job(id=JOB, title=job["title"])
         self.assertEqual(done["status"], "cancelled")
-        events = self.record(sid)["events"]
+        events = self.events(sid)
         self.assertEqual([e["kind"] for e in events], ["dev_completed", "review_completed"])
         self.assertNotIn("report", events[-1], "the findings stay in the job's record")
         self.assertEqual(events[-1]["head"], done["review_commit"])
@@ -1789,8 +1829,10 @@ class ProgressTest(Base):
         self.gh = FakeGitHub()
         sid = self.active(bind={"branch": job["branch"]}, grant=["pr.review"])
         self.gh.prs[7] = pr(head=HEAD_C, branch=job["branch"])
-        with mock.patch.object(subs, "commit_count", side_effect=[3, 2]) as count, \
-                mock.patch.object(dev_jobs, "git", side_effect=[HEAD_B, HEAD_C]), \
+        counts = {(HEAD_A, HEAD_B): 3, (HEAD_B, HEAD_C): 2}
+        with mock.patch.object(subs, "commit_count", side_effect=lambda repo, old, new: counts.get((old, new))) as count, \
+                mock.patch.object(dev_jobs, "git", side_effect=lambda cwd, *args, heads=iter([HEAD_B, HEAD_C]):
+                                  next(heads) if args == ("rev-parse", "HEAD") else ""), \
                 mock.patch.object(subs, "branch_head", return_value=HEAD_C):
             subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="first", check="passed")
             job.update(verdict="changes", review_reports=[
@@ -1806,10 +1848,10 @@ class ProgressTest(Base):
             job.update(review_reports=[{"round": 2, "head": HEAD_C, "verdict": "approve", "findings": []}])
             dev_jobs.finish_job(job, "done", "ok", verdict="approve")
             self.rescan()
-            self.assertEqual(count.call_args_list, [mock.call("r", HEAD_A, HEAD_B), mock.call("r", HEAD_B, HEAD_C)])
-        for _ in range(3 - len(self.calls)):
-            self.deliver()
-        self.deliver("Approved.")
+            for _ in range(3 - len(self.calls)):
+                self.deliver()
+            self.deliver("Approved.")
+        self.assertEqual({c.args for c in count.call_args_list}, {("r", HEAD_A, HEAD_B), ("r", HEAD_B, HEAD_C)})
         initial, review, fix, final = [call["text"] for call in self.calls]
         self.assertIn(f"job {JOB}: 3 commits, aaaaaaa -> bbbbbbb", initial)
         self.assertIn(f"/compare/{HEAD_A}...{HEAD_B}", initial)
@@ -1818,7 +1860,7 @@ class ProgressTest(Base):
         self.assertNotIn("Pushes since", review + final)
         self.assertIn("Review round 2 · verdict: approve", final)
         self.assertEqual(len(self.tg.sent), 1)
-        self.assertFalse(self.record(sid)["events"])
+        self.assertFalse(self.events(sid))
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
 
     def test_waiting_branch_pushes_survive_delivery_before_scan(self):
@@ -1860,7 +1902,7 @@ class ProgressTest(Base):
         self.gh.prs[7] = pr(state="closed")
         self.deliver()
         self.rescan()
-        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["closed"])
+        self.assertEqual([e["kind"] for e in self.events(sid)], ["closed"])
         self.deliver("Closed.")
         self.assertEqual(self.record(sid)["ended"]["reason"], "closed")
 
@@ -1871,20 +1913,21 @@ class ProgressTest(Base):
             subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="first", check="passed")
         with mock.patch.object(subs, "branch_head", return_value=HEAD_A):
             job_queue.finish_job(job, "done", "ok", verdict="changes", round=1, review_rounds=1)
-        self.assertEqual([ev["kind"] for ev in self.record(sid)["events"]], ["dev_completed", "job"])
+        self.assertEqual([ev["kind"] for ev in self.events(sid)], ["dev_completed", "job"])
         self.deliver()
         self.assertIn("first", self.calls[-1]["text"])
-        self.assertEqual(self.record(sid)["events"][0]["result"], "findings")
+        self.assertEqual(self.events(sid)[0]["result"], "findings")
         self.deliver()
         self.assertIn("All review rounds used", self.calls[-1]["text"])
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
 
     def test_revocation_drops_queued_progress_and_ignores_later_steps(self):
         job = failed_job(status="running", pr_number=7)
-        with mock.patch.object(dev_jobs, "git", return_value=HEAD_A) as git:
-            subs.job_progress(job, "dev_completed", dev_dir=self.tmp)
-            git.assert_not_called()
+        with mock.patch.object(dev_jobs, "git", return_value=HEAD_A):
+            subs.job_progress(job, "dev_completed", dev_dir=self.tmp)  # no Subscription: the fact is logged
+            self.assertEqual([f["kind"] for f in loop_facts.read("2000-01-01T00:00:00Z")], ["dev_completed"])
             sid = self.active()
+        with mock.patch.object(dev_jobs, "git", return_value=HEAD_B):
             subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="one", check="passed")
             turns.tick(self.bridge, self.now)
             self.assertTrue(self.bridge.pending)
@@ -1892,7 +1935,7 @@ class ProgressTest(Base):
             self.work_once()
             subs.job_progress(job, "dev_completed", dev_dir=self.tmp, fix_round=1)
         self.assertFalse(self.calls)
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
 
     def test_late_review_keeps_its_full_report_and_cannot_request_another_review(self):
         sid = self.active(grant=["pr.review"])
@@ -1913,18 +1956,19 @@ class ProgressTest(Base):
         self.deliver("Fix the remaining issue before merging.")
         self.assertIn("All review rounds used", self.calls[-1]["text"])
         self.assertIn("new issue", self.calls[-1]["text"])
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
 
     def test_failed_enqueue_does_not_claim_the_result(self):
         sid = self.active()
         job = failed_job(status="running", pr_number=7, trace_id=tracing.new_trace_id())
-        with mock.patch.object(subs, "locked", side_effect=OSError("private error")), \
+        with mock.patch.object(turn_record, "note_fact", return_value=(None, "private error", False)), \
                 mock.patch.object(dev_jobs, "git", return_value=HEAD_A):
             subs.job_progress(job, "dev_completed", dev_dir=self.tmp, summary="first", check="passed")
-        error = support.agent_actions("pr_sub.progress")[-1]
-        self.assertEqual((error["reason"], error["trace_id"]), ("OSError", job["trace_id"]))
+        error = support.agent_actions("dev_job.fact")[-1]
+        self.assertEqual((error["outcome"], error["reason"], error["trace_id"]),
+                         ("error", "root_unavailable", job["trace_id"]))
         self.assertNotIn("private error", json.dumps(error))
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
         self.assertFalse(subs.reported(JOB))
         job_queue.finish_job(job, "done", "ok", verdict="approve")
         self.deliver("Approved.")
@@ -1951,7 +1995,7 @@ class JobEventTest(Base):
         self.assertNotIn("pin", support.SIGNED_SUBS[sid])
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
         self.assertEqual(self.record(sid)["status"], "active")
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
         self.rescan()  # GitHub recovers. Pin the candidate without repeating the result.
         self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
@@ -2017,37 +2061,37 @@ class JobEventTest(Base):
 
     def ended(self, jid="abc123", **kw):
         job = failed_job(jid, pr_number=7, repo="r", branch="agent/fix-the-loop-abc123", **kw)
-        subs.job_ended(job)
+        self.end_job(job)
         return job
 
     def test_approved_findings_failed_are_one_event_each(self):
         sid = self.active()
         for kw, result in (({"status": "done", "verdict": "approve"}, "approved"),
                            ({"status": "done", "verdict": "changes"}, "findings"), ({}, "failed")):
-            job = self.ended(f"job{len(self.record(sid)['events']):03}", **kw)
-            self.assertEqual(self.record(sid)["events"][-1]["result"], result)
-            subs.job_ended(job)  # a repeat notification must not add another event
+            job = self.ended(f"job{len(self.events(sid)):03}", **kw)
+            self.assertEqual(self.events(sid)[-1]["result"], result)
+            self.end_job(job)  # a repeat notification must not add another event
         self.ended(status="cancelled")
         self.ended(status="done", verdict="waiting for #3")
-        self.assertEqual(len(self.record(sid)["events"]), 3)
+        self.assertEqual(len(self.events(sid)), 3)
         self.deliver()
-        subs.job_ended(dev_jobs.load_job("job000"))
-        self.assertEqual(len(self.record(sid)["events"]), 2)
+        self.end_job(dev_jobs.load_job("job000"))
+        self.assertEqual(len(self.events(sid)), 2)
 
     def test_each_subscriber_gets_the_findings_once(self):
         first = self.active()
         second = self.active(env=dict(ENV, RA_CONV_ID="aabbccdd"))
         job = self.ended(status="done", verdict="changes")
-        subs.job_ended(job)
+        self.end_job(job)
         for sid in (first, second):
-            event, = self.record(sid)["events"]
+            event, = self.events(sid)
             self.assertEqual((event["job"], event["result"]), (job["id"], "findings"))
 
     def test_finish_job_reports_it(self):
         sid = self.active()
         job = failed_job("abc123", status="running", pr_number=7, repo="r")
         dev_jobs.finish_job(job, "done", "ok", verdict="approve")
-        self.assertEqual(self.record(sid)["events"][-1]["job"], "abc123")
+        self.assertEqual(self.events(sid)[-1]["job"], "abc123")
 
     def test_full_published_findings_in_one_untrusted_block_and_only_counts_in_trace(self):
         self.active()
@@ -2139,16 +2183,13 @@ class JobEventTest(Base):
 class DeliveryTest(Base):
     def test_queue_cannot_cancel_or_end_a_live_pr(self):
         sid = self.active()
-        for reason in ("revoked", "cancelled", "no_pr", "merged"):
-            event = subs.new_event("ended", "job_end", None, self.record(sid), job=JOB, reason=reason, last=True)
-            self.tamper(sid, events=[event])
-            turns.tick(self.bridge, self.now)
-            self.assertEqual(self.record(sid)["events"], [])
-        for kind in ("closed", "merged", "push"):
-            event = subs.new_event(kind, "rescan", None, self.record(sid), head=HEAD_A, last=True)
-            self.tamper(sid, events=[event])
+        for n, kind in enumerate(("ended", "closed", "merged", "push")):  # no fact in root's log backs these
+            delivery = self.forge(sid, fact=f"f_{n:016x}", kind=kind, job=JOB, head=HEAD_A, last=True)
             self.deliver()
-        self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.record(sid)["delivery"]["state"], "failed")
+            self.assertIn(("skipped", "no_fact", delivery["trace_id"]),
+                          [(a["outcome"], a["reason"], a["trace_id"]) for a in support.agent_actions("pr_sub.turn")])
+        self.assertEqual(len(self.calls), 0)
         self.assertNotIn("ended", support.SIGNED_SUBS[sid])
         self.assertEqual(self.record(sid)["status"], "active")
         self.assertFalse(any(n.get("reason") in ("revoked", "cancelled") for n in self.notes(sid)))
@@ -2156,14 +2197,13 @@ class DeliveryTest(Base):
     def test_forged_no_pr_event_cannot_end_a_running_job(self):
         failed_job(status="running")
         sid = self.active(bind={"job": JOB})
-        ev = subs.new_event("ended", "job_end", None, self.record(sid), job=JOB, reason="no_pr", last=True)
-        self.tamper(sid, events=[ev])
+        self.forge(sid, kind="ended", job=JOB, reason="no_pr", last=True)
         turns.tick(self.bridge, self.now)
         self.assertNotIn("ended", support.SIGNED_SUBS[sid])
 
     def test_github_outage_keeps_failed_job_retry_and_finishes_confirmed_merge(self):
         sid = self.active(grant=["pr.review"])
-        subs.job_ended(failed_job(pr_number=7))
+        self.end_job(failed_job(pr_number=7))
         with mock.patch.object(self.gh, "get_pr", side_effect=OSError("offline")):
             self.deliver("REQUEST_PR_REVIEW")
         (failure,) = self.tg.sent
@@ -2223,7 +2263,7 @@ class DeliveryTest(Base):
         turns.tick(self.bridge, self.now)
         turns.tick(self.bridge, self.now + 20)
         self.assertEqual(len(self.bridge.pending), 1, "one turn per event")
-        return self.record(sid)["events"][0]
+        return self.events(sid)[0]
 
     def test_resumes_the_subscribing_conversation_with_the_prompt(self):
         sid = self.active()
@@ -2246,7 +2286,7 @@ class DeliveryTest(Base):
         self.assertEqual([(n["step"], n["trace_id"]) for n in self.notes(sid)],
                          [("matched", ev["trace_id"]), ("delivered", ev["trace_id"])])
         self.assertEqual(self.bridge.state[OWNER]["convs"][CONV]["session"], "s-sub2")
-        self.assertEqual(self.record(sid)["events"], [])
+        self.assertEqual(self.events(sid), [])
 
     def test_no_update_sends_nothing(self):
         sid = self.active()
@@ -2314,7 +2354,7 @@ class DeliveryTest(Base):
 
     def test_a_failed_jobs_event_carries_retry(self):
         sid = self.active()
-        subs.job_ended(failed_job(JOB, pr_number=7, repo="r"))
+        self.end_job(failed_job(JOB, pr_number=7, repo="r"))
         turns.tick(self.bridge, self.now)
         self.replies = [("s-sub2", "It failed in a deploy.", "ok")]
         self.work_once()
@@ -2377,14 +2417,11 @@ class ReviewGrantTest(Base):
         sid = self.active(grant=["pr.review"])
         with mock.patch.object(turns, "request_review") as request:
             def forge(kind, head):
-                event = subs.new_event(kind, "rescan", None, self.record(sid), head=head, changes=[kind])
-                self.tamper(sid, events=[event])
+                self.forge(sid, kind=kind, head=head, changes=[kind])
+                calls = len(self.calls)
                 self.deliver("REQUEST_PR_REVIEW")
-                self.assertNotIn("REQUEST_PR_REVIEW", self.calls[-1]["text"])
+                self.assertEqual(len(self.calls), calls, "no fact: no turn")
                 request.assert_not_called()
-                action = support.agent_actions("pr_sub.action")[-1]
-                self.assertEqual((action["outcome"], action["reason"], action["trace_id"]),
-                                 ("refused", "not_eligible", event["trace_id"]))
 
             forge("push", HEAD_A)
             forge("ready", HEAD_A)
@@ -2392,13 +2429,20 @@ class ReviewGrantTest(Base):
             self.push(HEAD_B)
             forge("push", HEAD_B)
             job_queue.finish_job(job, "done", "ok", verdict="approve")
-            (ev,) = self.record(sid)["events"]
-            self.tamper(sid, events=[dict(ev, kind="push", head=HEAD_B, changes=["push"])])
+            (ev,) = self.events(sid)
+            turns.tick(self.bridge, self.now)
+            # The job's result relabeled as a push: the turn takes its kind and head from root's fact.
+            self.tamper(sid, delivery=dict(self.record(sid)["delivery"], kind="push", head=HEAD_B, changes=["push"]))
             self.deliver("REQUEST_PR_REVIEW")
+            self.assertIn(f"Job: {JOB} (approved)", self.calls[-1]["text"])
+            self.assertNotIn("REQUEST_PR_REVIEW", self.calls[-1]["text"])
+            action = support.agent_actions("pr_sub.action")[-1]
+            self.assertEqual((action["outcome"], action["reason"], action["trace_id"]),
+                             ("refused", "not_eligible", ev["trace_id"]))
             request.assert_not_called()
             self.tamper(sid, seen={"head": HEAD_A, "state": "open", "draft": True}, shas=[HEAD_A])
             self.rescan()
-            self.deliver("REQUEST_PR_REVIEW")
+            self.assertEqual(self.events(sid), [], "a rewound record starts nothing: events come from facts")
             request.assert_not_called()
             self.gh.prs[7]["draft"] = True
             self.rescan()
@@ -2411,7 +2455,7 @@ class ReviewGrantTest(Base):
     def test_review_uses_a_registered_child_and_only_the_fixed_command(self):
         sid = self.active(grant=["pr.review"])
         self.push(HEAD_B)
-        (event,) = self.record(sid)["events"]
+        (event,) = self.events(sid)
         child = mock.Mock(pid=1234, returncode=0)
         child.communicate.return_value = ("Queued job abc123 to review PR #7.\n", "")
         with mock.patch.object(turns.subprocess, "Popen") as start, mock.patch.object(turn_record, "record") as record:
@@ -2436,7 +2480,7 @@ class ReviewGrantTest(Base):
         self.work_once()
         self.assertNotIn("sub_turn", self.calls[-1]["trace"])
         self.assertIn("REQUEST_PR_REVIEW", self.calls[-1]["text"])
-        subs.job_ended(failed_job(JOB, status="done", verdict="approve", pr_number=7, repo="r"))
+        self.end_job(failed_job(JOB, status="done", verdict="approve", pr_number=7, repo="r"))
         turns.tick(self.bridge, self.now)
         self.replies = [("s-sub3", "NO_UPDATE", "ok")]
         self.work_once()
@@ -2595,7 +2639,7 @@ class ReviewGrantTest(Base):
         agent_dev = support.load_tool("agent-dev")
         self.enterContext(mock.patch.object(agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True))
         rec = {"id": sid, "pr": 7, "head": HEAD_B, "turn": "100-1"}
-        ev_trace = self.record(sid)["events"][0]["trace_id"]
+        ev_trace = self.events(sid)[0]["trace_id"]
         argv = ["agent-dev", "start", "--repo", "r", "--continue", "7", "--review-only"]
         with mock.patch.object(turn_record, "current", return_value="prsub"), \
                 mock.patch.object(turn, "kind_of", lambda *a, **k: "prsub"), mock.patch.object(turn, "sub_of", return_value=rec), \
@@ -2617,15 +2661,18 @@ class ReviewGrantTest(Base):
 
 class TraceTest(Base):
     def test_one_trace_id_per_event(self):
+        """The event's trace id comes from its fact (the same fact always starts the same trace): only this test's
+        actions count."""
+        before = len(support.agent_actions())
         sid = self.active()
         self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
         self.gh.prs[7]["head"]["sha"] = HEAD_B
         self.rescan()
-        ev = self.record(sid)["events"][0]
+        ev = self.events(sid)[0]
         turns.tick(self.bridge, self.now)
         self.replies = [("s-sub2", "NO_UPDATE", "ok")]
         self.work_once()
-        steps = [(a["action"], a["outcome"], a["reason"]) for a in support.agent_actions()
+        steps = [(a["action"], a["outcome"], a["reason"]) for a in support.agent_actions()[before:]
                  if a["action"].startswith("pr_sub.") and a["trace_id"] == ev["trace_id"]]
         self.assertEqual(steps, [("pr_sub.received", "ok", None), ("pr_sub.matched", "ok", None),
                                  ("pr_sub.turn", "ok", "started"), ("pr_sub.turn", "ok", "no_update")])
@@ -2638,7 +2685,7 @@ class TraceTest(Base):
         self.push(HEAD_B)  # suppressed: a job runs
         job = dict(dev_jobs.load_job("abc123"), status="done", verdict="approve")
         dev_jobs.save_job(job)
-        subs.job_ended(job)
+        self.end_job(job)
         self.deliver()  # the job's event, NO_UPDATE
         self.assertEqual([(n["event"], n["step"]) for n in self.notes(sid)],
                          [("push", "suppressed"), ("job", "matched"), ("job", "silent")])

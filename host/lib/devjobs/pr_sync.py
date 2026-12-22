@@ -59,7 +59,8 @@ State: STATE under a file lock: "repos": {repo: {"live": card id, "done": {PR: b
 Pre-merge checks: after each scan its snapshot (SHAs, which PRs are clean, drafts, busy) goes to
 lib/devjobs/pr_validate.py, which runs `make validate` on main + each clean PR on its own thread and keeps one
 status message per repo in the same chat.
-PR subscriptions: after each scan, pr_subscriptions.observe() compares the subscribed PRs with what they last saw.
+Loop facts: after each scan, pr_subscriptions.observe() logs each listed PR's push / ready / merge / close facts
+(lib/devjobs/loop_facts.py) and updates the subscribed PRs' bindings.
 Tracing: every scan writes one action event (pr_sync.scan: trigger, counts, what happened to the card, "delivered":
 moved | fallback when it didn't land in the asked chat) under the
 webhook's trace id (or a new one); taps and ignores write theirs (pr_sync.sync, pr_sync.ignore). Metadata only.
@@ -181,7 +182,7 @@ def changed_files(repo_dir, base_ref, ref):
 
 
 def agent_prs(gh):
-    """The open same-repo agent/* PRs: [{"number", "title", "branch", "url", "draft", "created"}]."""
+    """The open same-repo agent/* PRs: [{"number", "title", "branch", "url", "draft", "created", "head", "state"}]."""
     prefix = dev_jobs().JOB_BRANCH_PREFIX
     out = []
     for pr in gh.open_prs():
@@ -190,7 +191,8 @@ def agent_prs(gh):
         if (head.get("repo") or {}).get("full_name") != gh.repo or not branch.startswith(prefix):
             continue
         out.append({"number": pr["number"], "title": pr.get("title") or "", "branch": branch,
-                    "url": pr.get("html_url"), "draft": bool(pr.get("draft")), "created": pr.get("created_at") or ""})
+                    "url": pr.get("html_url"), "draft": bool(pr.get("draft")), "created": pr.get("created_at") or "",
+                    "head": head.get("sha") or "", "state": "open"})
     return out
 
 
@@ -357,12 +359,13 @@ def scan(repo, notices, chat_id, gh=None, trigger="start", trace_id=None, owner=
     with _scan_lock:
         try:
             refresh_job_prs(repo, gh, trace_id, recover_open_closures=trigger == "start")
-            sent, meta, snap = _scan(dj, repo, repo_dir, notices, chat_id, gh, owner, note, trace_id)
+            sent, meta, snap, listed = _scan(dj, repo, repo_dir, notices, chat_id, gh, owner, note, trace_id)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
             raise
     tracing.write_action("pr_sync", "pr_sync.scan", "ok", None, trace_id, trigger=trigger, **meta)
-    pr_subscriptions.observe(repo, gh, trace_id, trigger)  # subscribed PRs' events (never raises)
+    # Every listed PR's facts (logged whether or not anything follows it), then subscribed PRs (never raises).
+    pr_subscriptions.observe(repo, gh, trace_id, trigger, open_prs=listed)
     if was_dev:  # the card's send may have followed a migrated dev chat
         chat_id = dev_chat.get() or chat_id
     try:  # pre-merge checks of the clean PRs (own thread; lib/devjobs/pr_validate.py)
@@ -382,6 +385,7 @@ def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace
         rs = repo_state(state, repo)
         done, ready = dict(rs["done"]), dict(rs["ready"])
     by_number, ordered, conflicts, target, waiting = plan(repo_dir, gh, base_ref, busy, done, base_sha, ready)
+    listed = list(by_number.values())
     extra = {}
     if target:
         ref = f"refs/remotes/origin/{target['branch']}"
@@ -404,17 +408,17 @@ def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace
                     and live.get("base_sha") == base_sha and live.get("status") in ("open", "queued"))
         if same:
             meta["card"] = "kept"
-            return None, meta, snap
+            return None, meta, snap, listed
         if live and live.get("status") == "open":
             why = out_of_date_reason(live, by_number, conflicts, busy, base, base_sha, target)
             mark_out_of_date(notices, live, why)
             meta["outdated"] = True
         rs["live"] = None
         if not target:
-            return None, meta, snap
+            return None, meta, snap, listed
         if rs.get("unconfirmed") == [target["number"], base_sha]:
             meta["card"] = "unconfirmed"
-            return None, meta, snap
+            return None, meta, snap, listed
         rs.pop("unconfirmed", None)
         card = secrets.token_hex(4)
         text, buttons = card_message(repo, base, base_sha, dict(target, **extra), card, len(waiting))
@@ -425,10 +429,10 @@ def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace
             # A tap still needs a confirmed message ID. Suppress a duplicate for this pull request and base.
             rs["unconfirmed"] = [target["number"], base_sha]
             meta["card"] = "unconfirmed"
-            return None, meta, snap
+            return None, meta, snap, listed
         if ids == []:
             meta["card"] = "refused"
-            return None, meta, snap
+            return None, meta, snap, listed
         if sent.reason or note:
             meta["delivered"] = "moved" if sent.moved_to else "fallback"
         message = next(iter(sent.messages), None)
@@ -447,7 +451,7 @@ def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace
             del state["cards"][old]
     meta["card"] = "sent"
     log(f"PR conflicts card {card} for {repo}: #{target['number']}" + (f", {len(waiting)} waiting" if waiting else ""))
-    return target["number"], meta, snap
+    return target["number"], meta, snap, listed
 
 
 def mark_out_of_date(notices, card, why):

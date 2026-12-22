@@ -235,6 +235,17 @@ def note_job(job_id, event, run=None, trace_id=None, **meta):
     return _json_answer(*_root(["note", "job"], req, run, trace_id))
 
 
+FACT_FIELDS = ("kind", "repo", "pr", "head", "job", "opened", "round", "verdict", "findings")
+
+
+def note_fact(kind, run=None, trace_id=None, **fields):
+    """Root writes one fact of the loop, once per fact id (ra_common/loop_events.py): a PR fact from the chat bridge,
+    a job fact from the dev-job worker. -> ({"ok", "fact", "duplicate"}, problem, refused)."""
+    req = {"kind": kind, "trace_id": trace_id,
+           **{k: v for k, v in fields.items() if k in FACT_FIELDS and v is not None}}
+    return _json_answer(*_root(["note", "fact"], req, run, trace_id))
+
+
 def check_job(job, run=None, trace_id=None, *, inspect_only=False):
     """Root checks a queued job's stamp. Only a claim consumes the run-once ID.
     -> (True, None, False) or (None, problem, refused)."""

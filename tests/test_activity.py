@@ -321,6 +321,42 @@ class ReaderTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 tool.main(["--source", "nope"], cfg={})
 
+    def test_cli_pr_filter_includes_its_jobs(self):
+        """--repo NAME --pr N: the PR's facts, Subscription events, and every line of a job linked to it (a job_pr
+        fact or a job line naming the PR), also those that don't name the PR themselves."""
+        from ra_common import loop_events
+        tool = load_tool("activity")
+        head = "a" * 40
+
+        def fact(kind, ts, pr=7, rid=None, **fields):
+            fields = dict(fields, repo="r", pr=pr)
+            fid = loop_events.fact_id(kind, "r", pr, fields.get("head"), rid, fields.get("round"))
+            details = loop_events.fact_details(fields, fid, {"repo": "r"} if rid else None, None)
+            return activity_event.make("job" if rid else "github", kind, "done", rid, "system", f"r #{pr}", details,
+                                       ts=ts)
+
+        self.write("2026-12-02",
+                   fact("pr_push", "2026-12-02T16:00:00Z", head=head),
+                   fact("pr_push", "2026-12-02T16:01:00Z", pr=8, head=head),  # another PR
+                   fact("job_pr", "2026-12-02T16:02:00Z", rid="abc123"),
+                   activity_event.make("job", "start", "started", "abc123", "system", "r", {"repo": "r"},
+                                       ts="2026-12-02T16:03:00Z"),  # names no PR: linked by job_pr
+                   fact("dev_completed", "2026-12-02T16:04:00Z", rid="abc123", head=head),
+                   activity_event.make("job", "start", "started", "zzz999", "system", "r", {"repo": "r"},
+                                       ts="2026-12-02T16:05:00Z"),  # an unlinked job
+                   activity_event.make("github", "pr_event", "sent", "0a1b2c3d", "system", "push on #7 in r",
+                                       {"event": "push", "repo": "r", "pr": 7}, ts="2026-12-02T16:06:00Z"),
+                   ev(ts="2026-12-02T16:07:00Z"))
+        out = io.StringIO()
+        with (mock.patch.object(activity, "ACTIVITY_DIR", self.base),
+              mock.patch.object(tool.host_config, "owner_tz_name", return_value="UTC"), redirect_stdout(out)):
+            self.assertEqual(tool.main(["--since", "1d", "--repo", "r", "--pr", "7"], cfg={}, now=NOW), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual([line.split(" · ")[1] for line in lines if " · " in line],
+                         ["github pr_event", "job dev_completed", "job start", "job job_pr", "github pr_push"])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(tool.main(["--pr", "7"], cfg={}, now=NOW), 2)
+
 
 class FakeS3:
     def __init__(self, fail=False):

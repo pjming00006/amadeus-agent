@@ -10,6 +10,15 @@ Root writes every event here, through `ra-turn` (the host files are root-only an
   github pr_event ...        `ra-turn note sub`: a Subscription's event (request id: the Subscription id). Event
                              "subscribed" with step "notice": its card went out and delivery started
   github unsubscribe ...     `ra-turn end sub`: root ended it; "active": true when its card had gone out
+Facts (`ra-turn note fact`, outcome done, actor system): what happened in a PR or a job round, logged once when it
+happens, whether or not anything follows it. Every fact carries a stable id (details "fact", fact_id(): its kind
+and content), so the same fact written or read twice is one fact; root writes each id once.
+  github pr_push | pr_ready | pr_merged | pr_closed   the chat bridge saw it on a PR (repo, pr, head; a push: the
+                             job queued or running on that PR, if any; a ready: "opened" when the PR was first seen
+                             already ready)
+  job dev_completed | review_completed               the dev-job worker published a step or finished a review
+                             (job, repo, pr, round, head, verdict, findings, producer: the job's agent)
+  job job_pr                 the dev-job worker opened or adopted the job's PR (job, repo, pr)
 Root takes the origin (chat, conversation) and the clone's name from its own signed copy (of the job or the
 Subscription), never from the request. The rest are fixed codes, ids and counts the caller passes and root checks:
 pr, continues (the PR a continuation picks up), round (a number or "merge"), verdict (VERDICTS), findings (a count).
@@ -20,7 +29,10 @@ Full review findings stay in the job's own record (host/lib/devjobs/loop_content
 Stdlib only.
 """
 
+import hashlib
 import re
+
+from ra_common import signed
 
 JOB_EVENTS = {"queued": ("queue", "started"), "done": ("finish", "done"), "failed": ("finish", "failed")}
 JOB_START = ("start", "started")
@@ -31,7 +43,10 @@ SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended", "dev_complete
 VERDICTS = ("approve", "changes", "clean", "needs_attention", "accepted", "failed", "pr_wait", "unknown")
 CHAT = re.compile(r"-?[0-9]{1,20}").fullmatch
 CONV = re.compile(r"[0-9a-f]{1,16}").fullmatch
-REPO = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}").fullmatch  # = signed.REPO_NAME: a clone under ~/workspace
+PR_FACTS = {"pr_push": "push", "pr_ready": "ready", "pr_merged": "merged", "pr_closed": "closed"}  # action -> event
+JOB_FACTS = ("dev_completed", "review_completed", "job_pr")
+FACTS = (*PR_FACTS, *JOB_FACTS)
+FACT_ID = re.compile(r"f_[0-9a-f]{16}").fullmatch
 ROUND_MAX = 99
 PR_MAX = 10**9
 
@@ -77,24 +92,155 @@ def checked_meta(req):
     return out, None
 
 
+def checked_origin(chat, conv):
+    """{"chat", "conv"}, each only when well-formed (the one check for every origin root writes or the Feed reads)."""
+    chat, conv = str(chat or ""), str(conv or "")
+    return {k: v for k, v in (("chat", chat if CHAT(chat) else None), ("conv", conv if CONV(conv) else None)) if v}
+
+
 def job_origin(kept_job):
     """{"chat", "conv"} from root's signed copy of a job (its chat_id and origin.conv_id), each when well-formed."""
     job = kept_job if isinstance(kept_job, dict) else {}
-    chat = str(job.get("chat_id") or "")
-    conv = str((job.get("origin") or {}).get("conv_id") or "") if isinstance(job.get("origin"), dict) else ""
-    return {k: v for k, v in (("chat", chat if CHAT(chat) else None), ("conv", conv if CONV(conv) else None)) if v}
+    origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
+    return checked_origin(job.get("chat_id"), origin.get("conv_id"))
 
 
 def sub_origin(kept_sub):
     """{"chat", "conv"} from root's signed copy of a Subscription (its origin), each when well-formed."""
     origin = (kept_sub or {}).get("origin") if isinstance((kept_sub or {}).get("origin"), dict) else {}
-    chat, conv = str(origin.get("chat_id") or ""), str(origin.get("conv_id") or "")
-    return {k: v for k, v in (("chat", chat if CHAT(chat) else None), ("conv", conv if CONV(conv) else None)) if v}
+    return checked_origin(origin.get("chat_id"), origin.get("conv_id"))
 
 
 def repo_of(record):
     repo = str((record or {}).get("repo") or "")
-    return repo if REPO(repo) else None
+    return repo if signed.REPO_NAME(repo) else None
+
+
+# ---- facts ----------------------------------------------------------------------------------------------------
+
+def fact_id(kind, repo, pr=None, head=None, job=None, rnd=None):
+    """A fact's stable id from its content: a PR fact by kind, repo, PR and head; a job fact by kind, job, round and
+    head (job_pr: job and PR). The same fact always gets the same id, whoever writes or reads it."""
+    if kind in PR_FACTS:
+        parts = (kind, repo, pr, head)
+    elif kind == "job_pr":
+        parts = (kind, job, pr)
+    else:
+        parts = (kind, job, rnd, head)
+    text = "|".join("" if p is None else str(p) for p in parts)
+    return "f_" + hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def event_trace(fid, sub_id):
+    """The trace id of the event a fact starts for one Subscription: derived from both, so the bridge's observation
+    (root's eligibility and finality) and the later delivery agree on it, and each Subscription's event has its own."""
+    return "t_" + hashlib.sha256(f"{sub_id}:{fid}".encode()).hexdigest()[:16]
+
+
+def checked_fact(req, kept_job=None):
+    """A fact request checked field by field -> (kind, fields) or (None, the bad field). PR facts: repo, pr, head
+    (40 or 64 hex), job (a push only), opened (a ready only). Job facts: the job (its kept copy gives repo and
+    origin), pr, round, head, verdict, findings."""
+    kind = req.get("kind") if isinstance(req.get("kind"), str) else None
+    if kind not in FACTS:
+        return None, "kind"
+    out = {"kind": kind, "pr": pr_number(req.get("pr"))}
+    if out["pr"] is None:
+        return None, "pr"
+    head = req.get("head")
+    if head is not None and not (isinstance(head, str) and signed.GIT_OID(head)):
+        return None, "head"
+    if kind in PR_FACTS:
+        repo, job, opened = req.get("repo"), req.get("job"), req.get("opened")
+        if not (isinstance(repo, str) and signed.REPO_NAME(repo)):
+            return None, "repo"
+        if head is None:
+            return None, "head"
+        if job is not None and (kind != "pr_push" or not (isinstance(job, str) and signed.JOB_ID(job))):
+            return None, "job"
+        if opened is not None and (kind != "pr_ready" or type(opened) is not bool):
+            return None, "opened"
+        out.update(repo=repo, head=head, job=job, opened=opened or None)
+        return out, None
+    meta, bad = checked_meta({k: req.get(k) for k in ("round", "verdict", "findings")})
+    if bad:
+        return None, bad
+    if kind == "job_pr" and (meta or head is not None):
+        return None, "round" if meta else "head"
+    if kind == "dev_completed" and (head is None or "verdict" in meta or "findings" in meta
+                                    or meta.get("round") == "merge"):
+        return None, "head" if head is None else "verdict"
+    if kind == "review_completed" and (head is None or "round" not in meta):
+        return None, "head" if head is None else "round"
+    out.update(head=head, **meta)
+    return out, None
+
+
+def fact_details(fields, fid, kept_job, trace_id):
+    """A fact's details, in the order make() keeps them (at most DETAILS_MAX): the id, then the origin, clone and
+    producer from root's copy of the job (job facts), then the checked fields."""
+    job = kept_job if isinstance(kept_job, dict) else {}
+    agent = str(job.get("agent") or "")
+    details = {"fact": fid, **(job_origin(job) if job else {}), "repo": fields.get("repo") or repo_of(job),
+               "pr": fields["pr"], "head": fields.get("head"), "job": None if job else fields.get("job"),
+               "round": fields.get("round"), "verdict": fields.get("verdict"), "findings": fields.get("findings"),
+               "opened": fields.get("opened"), "producer": agent if signed.NAME_PART(agent) else None,
+               "trace_id": trace_id}
+    return {k: v for k, v in details.items() if v is not None}
+
+
+def fact(ev):
+    """One fact as the readers take it, or None (not a fact, or its id doesn't match its content):
+    {"id", "kind", "ts", "repo", "pr", "head", "job", "round", "verdict", "findings", "opened", "producer",
+    "trace_id"}. A job fact's job is its request id."""
+    action, d = ev.get("action"), ev.get("details") or {}
+    if ev.get("actor") != "system" or ev.get("outcome") != "done" or action not in FACTS:
+        return None
+    if (ev.get("source"), action in PR_FACTS) not in (("github", True), ("job", False)):
+        return None
+    job = d.get("job") if action in PR_FACTS else ev.get("request_id")
+    out = {"id": d.get("fact"), "kind": action, "ts": ev.get("ts"), "repo": d.get("repo"),
+           "pr": pr_number(d.get("pr")), "head": d.get("head"), "job": job, "round": round_value(d.get("round")),
+           "verdict": d.get("verdict") if d.get("verdict") in VERDICTS else None, "findings": count(d.get("findings")),
+           "opened": d.get("opened") is True, "producer": d.get("producer"),
+           "trace_id": d.get("trace_id")}
+    if not (out["pr"] and isinstance(out["repo"], str)) or out["id"] != fact_id(
+            action, out["repo"], out["pr"], out["head"], job, out["round"]):
+        return None
+    return out
+
+
+def job_finish(ev):
+    """A job's `job finish` line as the readers take it next to the facts ({"id", "kind": "job_finish", "ts", "job",
+    "repo", "pr", "verdict", ...}), or None."""
+    if not (is_job_event(ev) and ev.get("action") == JOB_EVENTS["done"][0] and ev.get("request_id")):
+        return None
+    d = ev.get("details") or {}
+    return {"id": f"finish:{ev['request_id']}", "kind": "job_finish", "ts": ev.get("ts"), "job": ev["request_id"],
+            "repo": d.get("repo"), "pr": pr_number(d.get("pr")) or pr_number(d.get("continues")),
+            "outcome": ev.get("outcome"), "head": None, "round": round_value(d.get("round")),
+            "verdict": d.get("verdict"), "findings": count(d.get("findings")), "trace_id": d.get("trace_id")}
+
+
+def loop_facts(events):
+    """The facts and job results among activity events (oldest first), each once (the first copy of an id)."""
+    seen, out = set(), []
+    for ev in events:
+        item = fact(ev) or job_finish(ev)
+        if item and item["id"] not in seen:
+            seen.add(item["id"])
+            out.append(item)
+    return out
+
+
+def about_pr(events, repo, pr):
+    """The activity events about PR `pr` of clone `repo`: the PR's facts, Subscription events and job lines with
+    that PR, and every job line of a job linked to it (a job_pr fact, or a job line that names the PR)."""
+    def names(ev):
+        d = ev.get("details") or {}
+        return d.get("repo") == repo and pr in (pr_number(d.get("pr")), pr_number(d.get("continues")))
+    jobs = {ev.get("request_id") for ev in events if ev.get("source") == "job" and ev.get("request_id") and names(ev)}
+    return [ev for ev in events if names(ev) or (ev.get("source") == "job" and ev.get("request_id") in jobs)]
 
 
 def job_details(kept_job, meta, trace_id):

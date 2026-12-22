@@ -200,7 +200,7 @@ class SubscriptionButtonsTest(SubscriptionBase):
                                    ("abc124", {"unavailable": "offline"}, "provider error"),
                                    ("abc125", None, "session gone")):
             job = failed_job(jid, pr_number=7)
-            subs.job_ended(job)
+            self.end_job(job)
             if not reply:
                 self.chat_with()
             result = chat_reply.parse_reply("claude", 1, json.dumps(dict(reply or {}, error="failed")), "")
@@ -225,7 +225,7 @@ class SubscriptionButtonsTest(SubscriptionBase):
 
     def test_failed_job_no_update_keeps_silent(self):
         self.active()
-        subs.job_ended(failed_job(pr_number=7))
+        self.end_job(failed_job(pr_number=7))
         self.deliver()
         self.assertEqual(self.tg.sent, [])
 
@@ -281,7 +281,7 @@ class SubscriptionButtonsTest(SubscriptionBase):
         sid = self.subscribe(note="Private owner text", grant=["pr.review"])["id"]
         pr_sub_turns.tick(self.bridge, self.now)
         self.push(HEAD_B)
-        self.assertTrue(self.record(sid)["events"])
+        self.assertTrue(self.events(sid))
         _, raw, event = self.queue_revoke(sid)
         queue = self.bridge.sqs
         body = json.loads(raw)
@@ -294,13 +294,13 @@ class SubscriptionButtonsTest(SubscriptionBase):
             queue.delete_message.assert_not_called()
             self.assertFalse(self.bridge.pending)
             self.assertTrue(self.record(sid)["card"]["open"])
-            self.assertTrue(self.record(sid)["events"])
+            self.assertTrue(self.events(sid))
         rt = self.root_end(sid)
         self.bridge.poll(0)
         self.assertEqual(rt.read_sub(sid)["ended"]["reason"], "revoked")
         queue.delete_message.assert_called_once_with(QueueUrl="q", ReceiptHandle="r1")
         self.assertEqual(self.record(sid)["status"], "ended")
-        self.assertFalse(self.record(sid)["events"])
+        self.assertFalse(self.events(sid))
         pr_sub_turns.tick(self.bridge, self.now)
         self.assertFalse(self.record(sid)["card"]["open"])
         self.assertFalse(self.bridge.pending)

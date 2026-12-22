@@ -198,7 +198,10 @@ class BridgeBase(Isolated):
         return sid, reply, None
 
     def work_once(self):
-        """What Bridge.work does for one item."""
+        """What Bridge.work does for one item (a test fails instead of waiting when nothing can run)."""
+        with self.bridge.cond:
+            if self.bridge.pick() is None:
+                raise AssertionError("no turn is queued")
         item, turn = self.bridge.next_message()
         job_failures.taken(item)
         tb.handle(notice_sender(self.tg), self.bridge.allowed, self.bridge.state, item["body"], turn)

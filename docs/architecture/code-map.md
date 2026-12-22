@@ -286,12 +286,17 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
 host/lib/devjobs/pr_subscriptions.py  Subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
-                            from the owner's chat turn, events from each pr_sync scan
-                            and from a job's end (job_queue.finish_job), the PR pinned with root,
-                            activity lines through root (ra-turn note sub), which the Feed reads
+                            from the owner's chat turn, the PR facts of each pr_sync scan and a job's step facts
+                            (loop_facts), the PR pinned with root, activity lines through root (ra-turn note sub),
+                            which the Feed reads
+host/lib/devjobs/pr_sub_feed.py       a Subscription's reading side: the loop facts after its cursor, matched by repo + pinned
+                            PR or by job, grouped into one event, one delivery at a time (pending / delivered / failed)
+host/lib/devjobs/loop_facts.py        the loop facts' producers (PR push / ready / merged / closed after each scan; a job's
+                            step, review and PR link from the worker, retried at its next step) and reader
 host/lib/devjobs/pr_sub_context.py    Subscription wording for the Feed and host-managed Open loops items
 host/lib/devjobs/loop_content.py      the content under the activity log's job and Subscription events: full review
-                            findings by job, round and head from the job's review_reports; a result's summary
+                            findings by job, round and head from the job's review_reports, a step's summary and
+                            check from its step_reports; a result's summary
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
 host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription turns

@@ -1,12 +1,13 @@
-"""PR subscription delivery (lib/devjobs/pr_subscriptions.py stores subscriptions and events): the FYI card,
+"""PR subscription delivery (lib/devjobs/pr_subscriptions.py stores subscriptions, lib/devjobs/pr_sub_feed.py reads
+their facts from the activity log): the FYI card,
 one event turn at a time in the subscribing conversation, its prompt, and the owner's Revoke.
 
 tick() (the bridge's main thread, after every SQS poll): a "new" subscription gets its FYI card ("📡 PR subscription
 <id>", Revoke) in the chat root recorded for it, once root's copy reads back (`ra-turn verify sub`); only then is it
 "active", and a card that can't go out ends it. An ended one's card gets its reason and loses Revoke. An active one
-with a waiting event gets one "prsub" turn queued in root's chat (not while one of its turns is queued or running).
-run() (a bridge worker, turn_core.handle): the event is taken off the record first (a crash after that loses it:
-accepted), root's copy is read back again (the note, grant, chat and conversation come from it; a queued turn for
+with a fact to deliver gets one "prsub" turn queued in root's chat (not while one of its turns is queued or running).
+run() (a bridge worker, turn_core.handle): the delivery counts one try first (one still pending after a restart is
+queued again, at most pr_sub_feed.MAX_TRIES times), its event is built from the facts, root's copy is read back again (the note, grant, chat and conversation come from it; a queued turn for
 another chat is skipped), the PR is read from GitHub (its author, title, description and head now), and the
 subscribing conversation resumes without tools. Only the bridge's separate review command gets a prsub record
 with SUB/PR/HEAD, after a verified transition and an explicit request under pr.review.
@@ -31,7 +32,7 @@ import named_profiles
 from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
-from devjobs import loop_content, pr_sub_context, pr_subscriptions as core
+from devjobs import loop_content, pr_sub_context, pr_sub_feed as feed, pr_subscriptions as core
 from devjobs.pr_sub_binding import SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
 from devjobs.pr_sub_prompt import JOB_WORDS, PROMPTS, event_words, prompt
 from ra_common import grants
@@ -68,7 +69,7 @@ def _tick(bridge, now):
                 core.end(sub["id"], *pending)
         elif sub.get("status") == "new":
             send_card(bridge, sub)
-        elif sub.get("status") == "active" and sub.get("events"):
+        elif sub.get("status") == "active":
             queue_event(bridge, sub, now)
 
 
@@ -124,8 +125,7 @@ def send_card(bridge, sub):
                 return  # never activate an unverified match
             if facts and not sub.get("pr"):
                 # Include a retry where root pinned the first match before the observation failed.
-                for record, ev, step, reason in core.changed(kept, facts, None, "activation", trace_id):
-                    core.note(record, ev, step, reason)
+                core.observe_one(kept, facts, trace_id)
     chat = chat_of(bridge, kept) if kept else None
     sent = None
     if kept and chat:
@@ -180,63 +180,67 @@ def close_card(notices, sub):
                trace_id, sub=sid)
 
 
-def mid_of(sid, ev):
-    return f"{core.KIND}:{sid}:{ev['id']}"
-
-
-def drop_event(sid, evid):
-    with core.locked() as st:
-        record = st["subs"].get(sid)
-        if record:
-            record["events"] = [e for e in record["events"] if e["id"] != evid]
+def mid_of(sid, delivery):
+    return f"{core.KIND}:{sid}:{delivery['fact']}"
 
 
 def queue_event(bridge, sub, now):
-    """One turn for the subscription's oldest waiting event, in the chat root
-    recorded, unless one is queued or running already."""
-    ev = next(iter(sub["events"]), None)
-    if ev is None:
-        return
-    mid = mid_of(sub["id"], ev)
+    """One turn for the subscription's next delivery (lib/devjobs/pr_sub_feed.py), in the chat root recorded,
+    unless one is queued or running already. A --job subscription whose job ended without a PR (and without a
+    result to deliver) ends."""
+    sid = sub["id"]
+    waiting = core.queued(sub)
+    if waiting:
+        with bridge.cond:
+            if mid_of(sid, waiting) in bridge.pending or mid_of(sid, waiting) in bridge.done:
+                return
+    taken = feed.next_delivery(sid, now)
+    if not taken:
+        return end_without_pr(sub)
+    sub, delivery = taken
+    mid, trace_id = mid_of(sid, delivery), delivery["trace_id"]
     with bridge.cond:
         if mid in bridge.pending or mid in bridge.done:
             return
-    kept, problem, refused = turn_record.verify_sub(sub["id"], trace_id=ev["trace_id"])
+    kept, problem, refused = turn_record.verify_sub(sid, trace_id=trace_id)
     if problem:
         if refused:
-            core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
-            core.end(sub["id"], "unverified", ev["trace_id"])
+            core.trace("turn", "skipped", "unverified", trace_id, sub=sid)
+            core.end(sid, "unverified", trace_id)
         return  # else root couldn't be asked: the next tick tries again
-    if ev["kind"] == "ended":
-        job = core.job_failures().load(kept["bind"].get("job")) if "job" in kept["bind"] else None
-        if (not core.terminal_without_pr(kept, job) or ev.get("job") != job["id"]
-                or core.job_result(job) or ev.get("reason") != "no_pr"):
-            drop_event(sub["id"], ev["id"])
-            core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
-            return
-    if not ev.get("noted"):  # a job's event: the worker can't have root note it
-        core.note(sub, ev, "matched")
-        with core.locked() as st:
-            record = st["subs"].get(sub["id"])
-            for e in (record or {}).get("events") or []:
-                if e["id"] == ev["id"]:
-                    e["noted"] = True
-    if ev["kind"] == "ended":  # a --job binding whose job ended without a PR
-        drop_event(sub["id"], ev["id"])
-        core.trace("turn", "skipped", "no_pr", ev["trace_id"], sub=sub["id"])
-        core.note(sub, ev, "skipped", "no_pr")
-        return core.end(sub["id"], "no_pr", ev["trace_id"])
     chat = chat_of(bridge, kept)
     if not chat:
-        drop_event(sub["id"], ev["id"])
-        core.trace("turn", "skipped", "chat_unavailable", ev["trace_id"], sub=sub["id"])
-        return gone(bridge.notices, bridge.owner, sub, ev)
+        feed.finish(sid, delivery["fact"], "failed")
+        core.trace("turn", "skipped", "chat_unavailable", trace_id, sub=sid)
+        return gone(bridge.notices, bridge.owner, sub, feed.event_of(sub, None))
     activity = bridge.activity()  # outside the lock: runs provider.sh
     with bridge.cond:
         bridge.enqueue(mid, {"handle": None, "sent": now * 1000,
-                             "body": {"chat_id": chat, "user_id": bridge.owner, core.KIND: {"sub": sub["id"], "event": ev["id"]}}})
-        bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(sub["id"]), activity, now))
-    log(f"PR subscription {sub['id']}: {ev['kind']} turn queued")
+                             "body": {"chat_id": chat, "user_id": bridge.owner,
+                                      core.KIND: {"sub": sid, "event": delivery["fact"]}}})
+        bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(sid), activity, now))
+    log(f"PR subscription {sid}: {delivery['kind']} turn queued")
+
+
+def end_without_pr(sub):
+    """A --job subscription whose job ended without a PR and with no result left to deliver ends (root checks the
+    signed binding: a queued event never decides finality)."""
+    if "job" not in sub["bind"] or sub.get("pr") or core.queued(sub):
+        return
+    job = core.job_failures().load(sub["bind"]["job"])
+    if (not job or job.get("status") not in ("done", "cancelled", "failed") or core.job_pr(job)
+            or (core.job_result(job) and job["id"] not in sub.get("jobs", []))):
+        return
+    trace_id = feed.trace_for(f"ended:{job['id']}", sub["id"])
+    kept, problem, _ = turn_record.verify_sub(sub["id"], trace_id=trace_id)
+    if problem or not core.terminal_without_pr(kept, job):
+        return
+    ev = {"kind": "ended", "trace_id": trace_id, "job": job["id"]}
+    core.trace("matched", "ok", None, trace_id, sub=sub["id"], event="ended", pr=None)
+    core.trace("turn", "skipped", "no_pr", trace_id, sub=sub["id"])
+    core.note(sub, ev, "matched")
+    core.note(sub, ev, "skipped", "no_pr")
+    core.end(sub["id"], "no_pr", trace_id)
 
 
 def task_id(sid):
@@ -247,17 +251,6 @@ def task_of(body):
     """{"id"} of a queued event turn's body for the idle marker, or {}."""
     d = body.get(core.KIND)
     return {"id": task_id(d.get("sub"))} if isinstance(d, dict) else {}
-
-
-def take_event(sid, evid):
-    """(record copy, event) with the event taken off the record (a crash after this loses it: accepted), or None."""
-    with core.locked() as st:
-        sub = st["subs"].get(sid)
-        ev = next((e for e in (sub or {}).get("events") or [] if e.get("id") == evid), None)
-        if not core.live(sub) or ev is None:
-            return None
-        sub["events"].remove(ev)
-        return json.loads(json.dumps(sub)), ev
 
 
 def current_pr(sub, kept, ev, job=None):
@@ -272,7 +265,13 @@ def current_pr(sub, kept, ev, job=None):
     pin = kept.get("pin") or {}
     number = ra_signed.bound_pr(kept)
     candidate = False
-    if ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS:
+    gone_review = ev["kind"] == "review_completed" and job is None
+    if gone_review:
+        # The job's record is gone: its findings are unavailable (loop_content traces it), but the review is still
+        # reported when the Subscription follows the PR it names.
+        if not number or ev.get("pr") != number or ev["pr"] != core.bound_pr(sub):
+            return invalid
+    elif ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS:
         if (not job or job.get("id") != ev.get("job") or job.get("repo") != kept["repo"]
                 or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()):
             return invalid
@@ -348,6 +347,7 @@ def current_pr(sub, kept, ev, job=None):
             record = st["subs"].get(sub["id"])
             if core.live(record) and not record.get("pr"):
                 core.adopt(record, facts, job_head)
+                record["pr"]["job"] = job["id"]  # its facts from before this match still count (pr_sub_feed)
                 pr_sub_context.board(record, ev["trace_id"], ev)
     return (kept, dict(pr, html_url=facts["url"]), False) if kept else invalid
 
@@ -469,12 +469,22 @@ def resumable(state, lock, chat_id, kept, agents):
 
 
 def run(tb, notices, agents, msg, state, lock):
-    """The worker runs one event turn (turn_core.handle): resume the subscribing conversation."""
+    """The worker runs one event turn (turn_core.handle): resume the subscribing conversation. The delivery ends
+    delivered (a reply sent, or NO_UPDATE) or failed, whatever happens."""
     d = msg.get(core.KIND) if isinstance(msg.get(core.KIND), dict) else {}
-    taken = take_event(str(d.get("sub") or ""), str(d.get("event") or ""))
+    sid, fid = str(d.get("sub") or ""), str(d.get("event") or "")
+    taken = feed.take(sid, fid)
     if not taken:
-        return log(f"PR subscription event {d.get('event')}: gone; not run")
-    sub, ev = taken
+        return log(f"PR subscription event {fid}: gone; not run")
+    outcome = "failed"
+    try:
+        outcome = _run(tb, notices, agents, msg, state, lock, *taken) or "failed"
+    finally:
+        feed.finish(sid, fid, outcome)
+
+
+def _run(tb, notices, agents, msg, state, lock, sub, ev):
+    """-> "delivered" when the conversation answered (a reply sent, or NO_UPDATE), else None."""
     trace_id, owner = ev["trace_id"], msg.get("user_id")
     kept, problem, refused = turn_record.verify_sub(sub["id"], trace_id=trace_id)
     if problem:
@@ -516,6 +526,7 @@ def run(tb, notices, agents, msg, state, lock):
         unattended_turn.record_result(notices, chat_id, core.KIND, trace_turn, text, agent=dest.agent,
                                       profile_id=dest.ref.id, conv_id=conv_id, sent=sent, reply=reply, outcome=outcome)
 
+    outcome = None
     if reason := failure_reason(new_session, limit, trace_turn):
         record(trace_turn.get("outcome") if trace_turn.get("outcome") in ("aborted", "refused") else "error")
         core.trace("turn", "error", reason, trace_id, sub=sub["id"])
@@ -526,6 +537,7 @@ def run(tb, notices, agents, msg, state, lock):
         record("no_update")
         core.trace("turn", "ok", "no_update", trace_id, sub=sub["id"])
         core.note(sub, ev, "silent", "no_update")
+        outcome = "delivered"
     else:
         if (reply or "").strip() == "REQUEST_PR_REVIEW":
             if may_review:
@@ -546,8 +558,10 @@ def run(tb, notices, agents, msg, state, lock):
         core.trace("turn", "ok" if sent.complete else "error", "delivered" if sent.complete else "delivery_failed", trace_id,
                    sub=sub["id"])
         core.note(sub, ev, "delivered" if sent.complete else "failed", None if sent.complete else "delivery_failed")
+        outcome = "delivered" if sent.complete else None
     if ev.get("last"):
         core.end(sub["id"], ev["kind"] if ev["kind"] in ("merged", "closed") else "no_pr", trace_id)
+    return outcome
 
 
 def revoke(body, notices):

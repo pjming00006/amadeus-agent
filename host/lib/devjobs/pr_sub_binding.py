@@ -2,7 +2,7 @@
 
 import re
 
-from devjobs import dev_job_leases
+from devjobs import dev_job_leases, loop_facts
 from devjobs.dev_job_cards import parse_time
 from ra_common import signed as ra_signed
 from tracing import turn_record
@@ -57,6 +57,11 @@ def adopt(sub, facts, base=None):
     for head in heads:
         if head and head not in sub["shas"]:
             sub["shas"].append(head)
+    # The PR's facts before this match are its baseline (lib/devjobs/pr_sub_feed.py); so is this observation for
+    # the facts' producer when no scan saw the PR yet.
+    sub["bound_at"] = loop_facts.position()
+    if facts.get("head"):
+        loop_facts.seed(sub["repo"], dict(facts, state="open"))  # as seen: its merge or close is still a fact
 
 
 def agent_pr_problem(facts):
