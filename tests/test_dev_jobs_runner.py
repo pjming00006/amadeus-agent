@@ -271,7 +271,6 @@ class RunnerFlowTest(JobHarness):
         for n in (1, 3, 5):
             with self.subTest(rounds=n):
                 self.calls.clear()
-                self.heads = iter(str(i) for i in range(30))
                 self.replies = [(f"dev-{i}", PR_BODY.format(what="change")) if i % 2 == 0 else ("rev", REVIEW_CHANGES)
                                 for i in range(2 * n)]
                 job = dict(id="abcdef", agent="claude", repo="r", task="Fix it.", status="queued",

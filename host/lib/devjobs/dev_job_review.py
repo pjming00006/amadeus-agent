@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
-from devjobs import dev_job_git, review_policy
+from devjobs import dev_job_git, loop_controller, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
@@ -74,6 +74,11 @@ class ReviewSteps:
         commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
         full = rnd != "merge"
+        step = None
+        if self.loop.kind == "development":
+            if not full:
+                self.loop = self.loop.synced(commit)
+            step = loop_controller.Step(self.job["id"], "review" if full else "merge_review", self.phase[1], commit)
         # A sibling of the checkout keeps git status clean and stays readable by the reviewing user.
         directory = TemporaryDirectory(prefix=f"review-{rnd}-", dir=self.review_dir.parent) if full else nullcontext()
         with directory as path:
@@ -108,11 +113,25 @@ class ReviewSteps:
         if not found:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
-        self.post_review(rnd, result, commit)
-        if not full:
-            self.check_cancel()
+        pr = self.post_review(rnd, result, commit)
+        if step:
+            # Keep the review on the commit it read. A newer tip cannot spend this round or start a fix.
+            live = ((pr or {}).get("head") or {}).get("sha")
+            if live and live != commit:
+                self.verify_pr("fix" if result["verdict"] == "changes" else "final", pr)
+            try:
+                self.loop = self.loop.complete(step, head=self._git(self.dev_dir, "rev-parse", "HEAD"),
+                                               verdict=result["verdict"])
+            except ValueError as error:
+                self.fail(str(error), reason="pr_head_changed")
+        # Publication preserves the report even when the controller rejects the checkout.
+        # Only accepted development results can supply evidence for a later fix.
+        if pr and not turn_record.review_evidence(self.job, record=True, trace_id=self.job["trace_id"]):
+            self.note("Could not verify this review for a future continuation.")
         if incomplete:
             raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
+        if not full:
+            self.check_cancel()
         return result
 
     def ask_reviewer(self, ask, rules, label):
@@ -142,7 +161,8 @@ class ReviewSteps:
         return result, found, missing
 
     def post_review(self, rnd, result, commit):
-        """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
+        """Keep the review for salvage and return the PR observed at publication, if any."""
+        pr = None
         self.result = result
         # Keep every round in full: the activity log points at them (loop_content.report), so a delivery after
         # the next round still finds its own. A job's result reports the latest round and later merge reviews.
@@ -155,7 +175,7 @@ class ReviewSteps:
         self.pending_review = True
         if self.gh and self.pr_number:
             self.update(open_findings=[])
-            self.verify_pr("publish")
+            pr = self.verify_pr("publish")
             # A step stop includes publication of the current verdict. Only "now" interrupts it.
             apply_control(self.job, now_only=True)
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
@@ -170,15 +190,13 @@ class ReviewSteps:
                           reason="review_publication")
             self.update(review_published=True, review_reports=[*reviews, review], published_round=rnd,
                         github_repo=self.gh_repo(), open_findings=blocking_findings(result))
-            if not turn_record.review_evidence(self.job, record=True, trace_id=self.job["trace_id"]):
-                self.note("Could not verify this review for a future continuation.")
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         if rnd != "merge":
             self.followup_findings.clear()  # full reviews report all still-open follow-ups
         for finding in result["findings"]:
             if finding.get("severity") == "followup" and finding not in self.followup_findings:
                 self.followup_findings.append(finding)
-        return result
+        return pr
 
     def matches_subscription(self, stage, pr):
         """Check the signed grant against GitHub and both worktrees, including after the reviewer returns."""

@@ -181,7 +181,9 @@ class SyncInJobTest(MainMoves, GitJobTest):
                                lambda agent, account, session, extra, root: fake([], env=extra)):
             dev_jobs.run_job(child, notice_sender(self.tg), None)
         self.assertEqual(self.roles(), ["dev", "review"])
-        self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")
+        finished = dev_jobs.load_job(child["id"])
+        self.assertEqual((finished["verdict"], finished["loop_id"]), ("approve", "abcdef"))
+        self.assertEqual((self.runner.loop.active_job, self.runner.loop.completed), (child["id"], 1))
 
     def test_running_holder_ends_unresolved_and_its_close_blocks_the_continuation(self):
         child = self.defer_to_holder(running=True)
@@ -516,6 +518,12 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual(job["verdict"], "needs attention")
         self.assertIn("findings on the merge resolution", self.tg.texts()[-1])
         self.assertEqual([r["round"] for r in job["review_reports"]], [1, "merge"])
+        merged = self.sh(self.origin, "rev-parse", job["branch"])
+        self.assertNotEqual(merged, job["review_reports"][0]["head"])
+        loop = self.runner.loop
+        self.assertEqual((loop.phase, loop.head, loop.reviewed_head, loop.verdict, loop.completed),
+                         ("needs_attention", merged, merged, "changes", 1))
+        self.assertEqual(self.roles(), ["dev", "review", "dev", "review"])
         self.assertIn("off-by-one in loop", job["review_reports"][-1]["findings"][0])
         self.assertIn("off-by-one in loop", self.tg.texts()[-1])
         FakeGitHub.prs = self.gh.created_prs
@@ -557,17 +565,36 @@ class SyncContinueTest(MainMoves, GitJobTest):
                    "body": "## Why\nx"}
         FakeGitHub.prs = {49: self.pr}
 
-    def test_continued_branch_waits_without_opening_a_pr(self):
+    def defer_continued_branch(self):
         dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes",
                            "repo": "r", "pr_number": 193, "lease": ["f.txt"]})
         with mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)), \
                 mock.patch.object(pr_sync, "refresh_dependencies"):
-            ended = self.run_job(continues={"branch": self.BRANCH}, scope=["docs/**"])
+            ended = self.run_job(continues={"branch": self.BRANCH}, scope=["docs/**"], max_rounds=2)
         self.assertEqual(ended["verdict"], "waiting for #193")
         self.assertEqual(self.calls, [])
         self.assertFalse(self.gh.created_prs)
+        return ended
+
+    def test_continued_branch_waits_without_opening_a_pr(self):
+        self.defer_continued_branch()
         (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
         self.assertEqual((child["continues"], child["after"]), ({"branch": self.BRANCH}, ["hold01"]))
+
+    def test_continued_branch_keeps_known_pr_loop_across_lease_handoff(self):
+        dev_jobs.save_job({"id": "first1", "status": "done", "finished": dev_jobs.now_iso(),
+                           "repo": "r", "pr_number": 49, "branch": self.BRANCH, "lease": ["docs/**"]})
+        FakeGitHub.by_head = {self.BRANCH: self.pr}
+        ended = self.defer_continued_branch()
+        self.assertEqual(ended["loop_id"], "first1")
+        dev_job_gates.record_pr_states("r", {193: "merged"}, 1, None)
+        (child,), waits = dev_jobs.startable(dev_jobs.list_jobs())
+        self.assertEqual((child["id"], waits), (ended["continuation_id"], {}))
+        self.assertEqual(child["continues"], {"branch": self.BRANCH, "pr": 49})
+        self.steps = [REVIEW_APPROVE]
+        resumed = self.run_job(**child)
+        self.assertEqual((resumed["verdict"], resumed["loop_id"], resumed["max_rounds"]), ("approve", "first1", 2))
+        self.assertEqual((self.runner.loop.active_job, self.roles()), (child["id"], ["review"]))
 
     def test_continue_on_a_conflicting_branch_syncs_first(self):
         self.move_main()

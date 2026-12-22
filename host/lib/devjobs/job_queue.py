@@ -26,6 +26,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
 from ra_common.user_settings import MAX_DEV_ROUNDS, REGISTRY
+from devjobs import loop_controller
 from chat import dev_chat
 from chat.notice_format import notice
 import host_config
@@ -241,28 +242,24 @@ def apply_control(job, *, locked=False, stop_only=False, now_only=False):
         if problem:
             job_action(job, "rounds", "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
             raise dj.JobError("Could not verify job controls.")
-        rounds = answer["rounds"]
-        if rounds in ("stop", "now"):
-            raise dj.Cancelled()
-        if stop_only or now_only:
-            return
-        (dj.JOBS_DIR / f"{job['id']}.rounds").unlink(missing_ok=True)
-        if rounds is None:
-            return
-        if rounds == "after-round":
-            job["stop_after_round"] = True
-            dj.save_job(job)
-            job_action(job, "cancel", "ok", "applied", timing=rounds)
-            return
-        if (type(rounds) is not int or not 1 <= rounds <= MAX_DEV_ROUNDS
-                or job.get("review_only") or job.get("sync")):
+        request = answer["rounds"]
+        try:
+            action, value = loop_controller.control(job, request, stop_only=stop_only or now_only)
+        except ValueError as error:
             job_action(job, "rounds", "refused", "invalid_control")
-            raise dj.JobError("Invalid round change.")
-        completed = job.get("completed_rounds", 0)
-        rounds = min(rounds, MAX_DEV_ROUNDS - completed)
-        job["review_rounds"] = completed + rounds
+            raise dj.JobError(str(error)) from error
+        if action == "cancel":
+            raise dj.Cancelled()
+        if not (stop_only or now_only):
+            (dj.JOBS_DIR / f"{job['id']}.rounds").unlink(missing_ok=True)
+        if action is None:
+            return
+        job[action] = value
         dj.save_job(job)
-        job_action(job, "rounds", "ok", "applied", rounds=rounds)
+        if action == "stop_after_round":
+            job_action(job, "cancel", "ok", "applied", timing=request)
+        else:
+            job_action(job, "rounds", "ok", "applied", rounds=value - job.get("completed_rounds", 0))
 
 
 def claim(job, locked=False):
@@ -279,7 +276,9 @@ def claim(job, locked=False):
             if saved["status"] == "cancelled":
                 return False  # cancellation already wrote the terminal event
             from devjobs import dev_job_gates as gates
-            held = gates.held_leases(dj.list_jobs(), gates.load())
+            jobs = dj.list_jobs()
+            held = gates.held_leases(jobs, gates.load())
+            job["loop_id"] = loop_controller.lineage(job, jobs)
             job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
             key = "dev_job_timeout_minutes"
             job["timeout_minutes"] = host_config.operational_limit(key, REGISTRY[key].default)
