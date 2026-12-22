@@ -412,7 +412,7 @@ def cmd_note_sub(stdin):
         raise Refused("only the chat bridge notes a subscription's event")
     req = read_stdin(stdin)
     sid = req.get("id") if isinstance(req.get("id"), str) and signed.SUB_ID(req["id"]) else None
-    event, step = req.get("event"), req.get("step")
+    event, step = (v if isinstance(v, str) else None for v in (req.get("event"), req.get("step")))
     reason, job, pr, trace_id = req.get("reason"), req.get("job"), req.get("pr"), req.get("trace_id")
     meta, bad = loop_events.checked_meta({k: req.get(k) for k in ("round", "verdict", "findings")})
     if not (sid and event in SUB_EVENTS and step in SUB_STEPS and (reason is None or SUB_REASON(str(reason)))
@@ -450,7 +450,8 @@ def cmd_note_job(stdin):
     and only for a job root signed (the line comes from root's own copy); done / failed: the dev-job worker only."""
     trace.trace("turn.note_job")
     req = read_stdin(stdin)
-    jid, event, trace_id = job_id_of(req), req.get("event"), req.get("trace_id")
+    jid, trace_id = job_id_of(req), req.get("trace_id")
+    event = req.get("event") if isinstance(req.get("event"), str) else None  # a list or object is no event
     meta, bad = loop_events.checked_meta(req)
     trace.trace(job=jid, event=event if event in loop_events.JOB_EVENTS else "other")
     if (jid == "other" or event not in loop_events.JOB_EVENTS or bad
@@ -534,7 +535,10 @@ def cmd_check_job(stdin, now, *, inspect_only=False):
         keep_job(job, job["signed"]["iat"])  # restore an expired Retry copy from the verified record
         files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
     # It leaves the queue: the Feed drops its queued entry (loop_events). Best effort, never stops the run.
-    details = loop_events.job_details(read_kept_job(jid), {}, trace.current_trace_id())  # root's own copy
+    # From the job signed.check_job just verified (its signed fields, as keep_job kept them): no read after the
+    # run-once id is spent.
+    details = loop_events.job_details(signed.kept_copy(job, job["signed"]["iat"])["job"], {},
+                                      trace.current_trace_id())
     action, outcome = loop_events.JOB_START
     activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn")
     print(f"ok: job {jid} may run")
@@ -603,8 +607,9 @@ def cmd_control_job(stdin, now, *, take):
                 files.write_private(path, json.dumps({"trace_id": job["trace_id"], "pending": True, "rounds": rounds}))
     trace.trace(rounds=rounds)
     if not take:
-        activity.record("job", "control", "started", jid, "owner", "",
-                        {"rounds": rounds, "trace_id": trace.current_trace_id()}, tool="ra-turn")
+        where = {k: v for k, v in loop_events.job_details(job, {}, None).items() if k in ("repo", "pr", "continues")}
+        activity.record("job", "control", "started", jid, "owner", job_subject(where),
+                        {"rounds": rounds, "trace_id": trace.current_trace_id(), **where}, tool="ra-turn")
     print(json.dumps({"rounds": rounds}))
     return 0
 

@@ -67,6 +67,20 @@ class RootBase(unittest.TestCase):
     def ran(self, *jids):
         self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({j: T0 for j in jids}))
 
+    def signed_job(self, jid, conv, **fields):
+        job = {"id": jid, "repo": "r", "task": "Private task text", "title": "Private title", "agent": "claude",
+               "account": "main", "chat_id": OWNER, "origin": {"conv_id": conv}, "status": "queued",
+               "created": at(T0), "trace_id": tracing.new_trace_id(), **fields}
+        job["signed"] = signed.sign_job(support.SIGN_KEY, job, None, T0)
+        self.rt.keep_job(job, T0)  # as `ra-turn sign job` does
+        return job
+
+    def check(self, job):
+        with mock.patch.object(self.rt.turn, "proc_cgroup", return_value=self.rt.JOBS_CGROUP), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(self.rt.cmd_check_job(io.BytesIO(json.dumps(job).encode()), self.clock), 0)
+        self.addCleanup(self.rt.trace.TRACE.clear)
+
     def digest(self, conv, chat=OWNER, since=None):
         st, now = {}, self.clock + 30
         for ev in self.events():
@@ -157,14 +171,6 @@ class QueueExitTest(RootBase):
     """A queued job leaves the Feed when it starts (root's `check job`) or the owner stops it (root's
     `control job`), and neither shows as an item: the job files said only queued, done or failed."""
 
-    def signed_job(self, jid, conv):
-        job = {"id": jid, "repo": "r", "task": "Private task text", "title": "Private title", "agent": "claude",
-               "account": "main", "chat_id": OWNER, "origin": {"conv_id": conv}, "status": "queued",
-               "created": at(T0), "trace_id": tracing.new_trace_id()}
-        job["signed"] = signed.sign_job(support.SIGN_KEY, job, None, T0)
-        self.rt.keep_job(job, T0)  # as `ra-turn sign job` does
-        return job
-
     def feed(self, st, seen):
         """Hand the log's new lines to note() as chat_decisions does (one state across reads)."""
         for ev in self.events():
@@ -176,12 +182,6 @@ class QueueExitTest(RootBase):
 
     def line(self, st, conv):
         return ce.digest(st.get("elsewhere", []), OWNER, conv, T0 - 3600, "UTC", self.clock + 30)[0]
-
-    def check(self, job):
-        with mock.patch.object(self.rt.turn, "proc_cgroup", return_value=self.rt.JOBS_CGROUP), \
-                redirect_stdout(io.StringIO()):
-            self.assertEqual(self.rt.cmd_check_job(io.BytesIO(json.dumps(job).encode()), self.clock), 0)
-        self.addCleanup(self.rt.trace.TRACE.clear)
 
     def test_queued_then_running(self):
         job = self.signed_job("run001", "aaaa0001")
@@ -209,6 +209,20 @@ class QueueExitTest(RootBase):
         self.assertEqual(self.line(st, "late0001"), "[Feed since 01:00: 02:02 job run001 done (PR #12) here "
                                                     "(another conversation)]")
         self.assertNotIn("Private", json.dumps(self.events()))
+
+    def test_the_start_line_reads_nothing_after_the_run_once_id_is_spent(self):
+        job = self.signed_job("fault1", "aaaa0001")
+        real = self.rt.files.read_private
+
+        def read_private(path, *args, **kw):
+            if str(path).startswith(self.rt.KEPT_DIR):
+                raise OSError("kept copy unreadable")
+            return real(path, *args, **kw)
+
+        with mock.patch.object(self.rt.files, "read_private", read_private):
+            self.check(job)  # exit 0: the job runs
+        self.assertIn("fault1", self.rt.checked_jobs())
+        self.assertEqual([(e["action"], e["details"]["conv"]) for e in self.events()], [("start", "aaaa0001")])
 
     def test_queued_then_cancelled(self):
         job = self.signed_job("stop01", "aaaa0001")
@@ -272,6 +286,24 @@ class RootTraceTest(RootBase):
         self.assertTrue(all(e["writer"] == "root" and e["type"] == "action" for e in events))
         for secret in ("Private", "drop table", "<b>"):
             self.assertNotIn(secret, text)
+
+    def test_a_list_or_object_is_refused_not_a_crash(self):
+        self.keep("trace2")
+        for event in (["queued"], {"queued": 1}):
+            with self.subTest(event=event):
+                self.assertEqual(self.main(json.dumps({"id": "trace2", "event": event}))[0], 3)
+        sid = "0a1b2c3d"
+        self.rt.write_sub({"id": sid, "repo": "r", "full_name": "o/r", "bind": {"pr": 7}, "note": "", "grants": [],
+                           "origin": {"chat_id": OWNER, "conv_id": "c0ffee01"}})
+        for req in ({"id": sid, "event": ["push"], "step": "matched"}, {"id": sid, "event": "push", "step": {"a": 1}}):
+            with self.subTest(req=req), mock.patch.dict(os.environ, {"RA_TRACE_ID": self.trace_id}), \
+                    redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(self.rt.main(["note", "sub"], io.BytesIO(json.dumps(req).encode())), 3)
+        _, events = self.traced()
+        self.assertEqual([(e["action"], e["outcome"], e["meta"]) for e in events],
+                         [("turn.note_job", "refused", {"job": "trace2", "event": "other"})] * 2
+                         + [("turn.note_sub", "refused", {})] * 2)
+        self.assertEqual(self.events(), [])
 
     def test_a_lost_line_is_an_error_and_keeps_the_mark(self):
         self.keep("lost01")
@@ -493,6 +525,41 @@ class PrFilterTest(RootBase):
         for argv in (["--pr", "7"], ["--repo", "r"], ["--repo", "../r", "--pr", "7"], ["--repo", "r", "--pr", "0"]):
             with self.subTest(argv=argv), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(cli.main(argv, cfg={}), 2)
+
+
+class PrStopTest(RootBase):
+    """`activity --repo NAME --pr N` ends a stopped job's history at the owner's stop, queued or running."""
+
+    def stop(self, job, rounds):
+        self.call(lambda req: self.rt.cmd_control_job(req, self.clock, take=False), id=job["id"], rounds=rounds,
+                  trace_id=job["trace_id"])
+
+    def test_stops_in_the_pr_history(self):
+        cont = {"pr": 7, "branch": "agent/x"}
+        queued = self.signed_job("stopq1", "aaaa0001", continues=cont)
+        running = self.signed_job("stopr1", "aaaa0001", continues=cont)
+        other = self.signed_job("stopo1", "aaaa0001", repo="other", continues=cont)
+        for job in (queued, running, other):
+            self.call(self.rt.cmd_note_job, id=job["id"], event="queued")
+        self.stop(queued, "stop")
+        self.stop(other, "stop")
+        self.check(running)
+        self.stop(running, "stop")
+        found = loop_events.for_pr(self.events(), "r", 7)
+        self.assertEqual([(e["request_id"], e["action"], e["details"].get("rounds")) for e in found],
+                         [("stopq1", "queue", None), ("stopr1", "queue", None), ("stopq1", "control", "stop"),
+                          ("stopr1", "start", None), ("stopr1", "control", "stop")])
+        self.assertEqual({k: found[2]["details"][k] for k in ("repo", "continues")}, {"repo": "r", "continues": 7})
+        self.assertEqual(found[2]["subject"], "r #7")
+        cli, logged = support.load_tool("activity"), self.events()
+        with mock.patch.object(cli.activity, "read_local", lambda since, problems=None, now=None: logged), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["--repo", "r", "--pr", "7"], cfg={}), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(any("job control" in line and "stopr1" in line for line in lines), lines)
+        self.assertFalse(any("stopo1" in line for line in lines), "the same PR number in another clone")
+        self.assertNotIn("Private", json.dumps(self.events()))
 
 
 class SubscriptionNoteFailureTest(unittest.TestCase):

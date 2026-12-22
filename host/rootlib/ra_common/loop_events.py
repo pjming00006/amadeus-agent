@@ -5,8 +5,8 @@ Root writes every event here, through `ra-turn` (the host files are root-only an
   job queue started          `ra-turn note job` queued: a job entered the queue (request id: the job id)
   job start started          `ra-turn check job`: root let the worker run it (it left the queue)
   job finish done | failed   `ra-turn note job` done / failed: the worker finished it (cancelled jobs aren't noted)
-  job control started        `ra-turn control job` (actor owner): the owner's stop or round change; a stop takes
-                             a queued job out of the queue
+  job control started        `ra-turn control job` (actor owner): the owner's stop or round change, with the
+                             job's repo and pr / continues from root's copy; a stop takes a queued job out of the queue
   github pr_event ...        `ra-turn note sub`: a Subscription's event (request id: the Subscription id). Event
                              "subscribed" with step "notice": its card went out and delivery started
   github unsubscribe ...     `ra-turn end sub`: root ended it; "active": true when its card had gone out
@@ -183,11 +183,11 @@ def feed_item(ev):
 
 def for_pr(events, repo, number):
     """The job and Subscription events about PR `number` of clone `repo` (its name under ~/workspace), in order:
-    an event whose pr (or the PR a job continues) is that number. Any session can see where a PR is."""
+    an event whose pr (or the PR a job continues) is that number, the owner's stops of those jobs included. Any session can see where a PR is."""
     out = []
     for ev in events:
         d = ev.get("details") or {}
-        if (is_job_event(ev) or is_sub_event(ev)) and str(d.get("repo") or "") == repo and number in (
+        if (is_job_event(ev) or is_job_stop(ev) or is_sub_event(ev)) and str(d.get("repo") or "") == repo and number in (
                 pr_number(d.get("pr")), pr_number(d.get("continues"))):
             out.append(ev)
     return out
