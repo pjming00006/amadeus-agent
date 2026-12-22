@@ -22,7 +22,7 @@ from unittest import mock
 import support
 from chat import chat_decisions, chat_elsewhere as ce  # noqa: E402
 from devjobs import dev_jobs, loop_content  # noqa: E402
-from ra_common import Refused, activity, activity_event, loop_events, signed  # noqa: E402
+from ra_common import Refused, activity, activity_event, signed  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 T0 = 1764900000  # 2025-12-05 02:00 UTC
