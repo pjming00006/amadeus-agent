@@ -1050,8 +1050,8 @@ done
         kept = {"origin": {"chat_id": "42", "conv_id": "c1"}}
         event = {"kind": "closed", "trace_id": "t_1234567890abcdef"}
         self.enterContext(patch.object(tb.turn_record, "verify_sub", return_value=(kept, None, False)))
-        self.enterContext(patch.multiple(sub, take_event=lambda *_: ({"id": "sub1"}, event),
-                                         current_pr=lambda *_: (kept, {"number": 1}, None),
+        self.enterContext(patch.multiple(sub.feed, take=lambda *_: ({"id": "sub1"}, event), finish=lambda *_: None))
+        self.enterContext(patch.multiple(sub, current_pr=lambda *_: (kept, {"number": 1}, None),
                                          prompt=lambda *_: ("Check the PR.", {})))
         self.enterContext(patch.object(sub.core, "note"))
         self.enterContext(patch.object(tb.job_failures, "origin_identity", return_value=("fake", "main")))

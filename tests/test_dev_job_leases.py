@@ -784,7 +784,7 @@ class PRGateTest(JobsDirTest):
         gh = mock.Mock()
         gh.get_pr.return_value = {"state": "open"}
         gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
-        with mock.patch.object(pr_sync, "_scan", return_value=(None, {}, {})), \
+        with mock.patch.object(pr_sync, "_scan", return_value=(None, {}, {}, [])), \
                 mock.patch.object(pr_sync.pr_validate, "request"):
             pr_sync.scan("ra", notice_sender(support.FakeTelegram()), 42, gh=gh, trigger="start")
         self.assertEqual(gh.unmerged_closure_windows.call_args_list, [mock.call(193), mock.call(194)])

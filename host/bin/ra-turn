@@ -44,6 +44,12 @@ only what that turn may ask for (ra_common/signed.py).
                                  from whoever queued it (id, event, trace_id only), once, before it ran and only for a
                                  job root signed; "done" (a job that ran) / "failed" from the dev-job worker only
                                  (ra_common/loop_events.py)
+  sudo ra-turn note fact         one fact of the loop (ra_common/loop_events.py, JSON on stdin), written once per
+                                 fact id: pr_push / pr_ready / pr_merged / pr_closed from the chat bridge
+                                 ({"kind", "repo", "pr", "head", "job", "opened", "trace_id"}); dev_completed /
+                                 review_completed / job_pr from the dev-job worker ({"kind", "job", "pr", "round",
+                                 "head", "verdict", "findings", "trace_id"}: clone, origin and producer from root's
+                                 copy of the job). Prints {"ok", "fact", "duplicate"}
   sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
                                  stdin): root's copy of the job when the fields a Retry takes are still what root
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
@@ -154,6 +160,9 @@ KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every 
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
+FACTS_FILE = os.path.join(SECRETS_DIR, "loop-facts.json")  # fact id -> when root wrote it (each fact once)
+FACTS_LOCK = os.path.join(SECRETS_DIR, "loop-facts.lock")
+FACTS_KEPT = 30 * 86400
 END_REASONS = ("revoked", "cancelled", "merged", "closed", "session_gone", "no_pr", "card_failed", "unverified")
 SUB_EVENTS = loop_events.SUB_EVENTS
 # note sub: step -> activity outcome. matched: a turn will look at it; the rest: what became of it.
@@ -202,10 +211,18 @@ def prune_kept_jobs(now):
 
 
 def keep_job(job, iat):
+    """Root's copy of what it signed. A re-sign keeps the copy's "noted" mark: the job's queueing is in the log once."""
     files.ensure_dir(SECRETS_DIR)
     files.ensure_dir(KEPT_DIR)
+    try:
+        old, _ = kept_job_file(job["id"])
+    except OSError:
+        old = None  # an unreadable copy is replaced: a run never waits on it
+    kept = signed.kept_copy(job, iat)
+    if old and old.get("noted") is True:
+        kept["noted"] = True
     files.write_private(os.path.join(KEPT_DIR, f"{job['id']}.json"),
-                        json.dumps(signed.kept_copy(job, iat), ensure_ascii=False, sort_keys=True))
+                        json.dumps(kept, ensure_ascii=False, sort_keys=True))
 
 
 def sub_path(sid):
@@ -481,6 +498,69 @@ def cmd_note_job(stdin):
     return 0
 
 
+def written_facts(now):
+    """The fact ids root wrote in the last FACTS_KEPT seconds ({id: epoch}); an unreadable ledger starts empty (a
+    fact may then be written twice: readers take each id once)."""
+    try:
+        data = json.loads(files.read_private(FACTS_FILE, SECRETS_DIR, text=True)) \
+            if os.path.lexists(FACTS_FILE) else {}
+    except (ValueError, OSError):
+        data = {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if loop_events.FACT_ID(str(k)) and type(v) is int and now - v <= FACTS_KEPT}
+
+
+def cmd_note_fact(stdin, now):
+    """One fact (loop_events), once per id. PR facts: the chat bridge only. Job facts: the dev-job worker only, for a
+    job root signed (its clone, origin and producer come from root's copy)."""
+    trace.trace("turn.note_fact")
+    req = read_stdin(stdin)
+    kind = req.get("kind") if req.get("kind") in loop_events.FACTS else "other"
+    trace.trace(kind=kind)
+    trace_id = req.get("trace_id")
+    if trace_id is not None and not activity_event.valid_trace_id(trace_id):
+        raise Refused("not a fact note")
+    kept_job = None
+    if kind in loop_events.JOB_FACTS:
+        jid = job_id_of({"id": req.get("job")})
+        trace.trace(job=jid)
+        require_job_worker()
+        kept, _ = kept_job_file(jid)
+        if not kept:
+            raise Refused("root has no signed copy of this job")
+        kept_job = kept["job"]
+    elif turn.sudo_caller() != turn.bridge_main_pid():
+        raise Refused("only the chat bridge notes a PR fact")
+    fields, bad = loop_events.checked_fact(req)
+    if bad:
+        raise Refused(f"not a fact note ({bad})")
+    if kept_job is not None:
+        cont = kept_job.get("continues") if isinstance(kept_job.get("continues"), dict) else {}
+        if loop_events.repo_of(kept_job) is None or (cont.get("pr") and cont["pr"] != fields["pr"]):
+            raise Refused("the fact doesn't match root's copy of the job")
+        fields.update(repo=kept_job["repo"], job=jid)
+    fid = loop_events.fact_id(kind, fields["repo"], fields["pr"], fields.get("head"), fields.get("job"),
+                              fields.get("round"))
+    trace.trace(fact=fid)
+    files.ensure_dir(SECRETS_DIR)
+    with approval.Lock(FACTS_LOCK):
+        written = written_facts(now)
+        if fid in written:
+            print(json.dumps({"ok": True, "fact": fid, "duplicate": True}))
+            return 0
+        details = loop_events.fact_details(fields, fid, kept_job, trace_id)
+        source = "job" if kept_job is not None else "github"
+        subject = f"{fields['repo']} #{fields['pr']}"
+        if not activity.record(source, kind, "done", fields.get("job") if kept_job is not None else None, "system",
+                               subject, details, tool="ra-turn"):
+            raise Failed("the activity log couldn't be written")  # the producer tries again
+        files.write_private(FACTS_FILE, json.dumps(dict(written, **{fid: int(now)}), sort_keys=True))
+    print(json.dumps({"ok": True, "fact": fid, "duplicate": False}))
+    return 0
+
+
 def job_subject(details):
     repo, pr = details.get("repo"), details.get("pr") or details.get("continues")
     return f"{repo}{f' #{pr}' if pr else ''}" if repo else ""
@@ -714,7 +794,7 @@ def run(argv, stdin=None, now=None):
         (cmd == "sign" and args in (["task"], ["job"], ["sub"])) or \
         (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review") and args == ["job"]) or \
         (cmd in ("verify", "end", "pin", "note") and args == ["sub"]) or \
-        (cmd == "note" and args == ["job"])
+        (cmd == "note" and args in (["job"], ["fact"]))
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -739,6 +819,8 @@ def run(argv, stdin=None, now=None):
     if cmd == "pin":
         return cmd_pin_sub(stdin)
     if cmd == "note":
+        if args == ["fact"]:
+            return cmd_note_fact(stdin, now)
         return cmd_note_sub(stdin) if args == ["sub"] else cmd_note_job(stdin)
     if cmd == "continue":
         return cmd_continue_job(stdin, now)

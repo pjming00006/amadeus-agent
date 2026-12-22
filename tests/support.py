@@ -198,6 +198,7 @@ def isolated_sub_root(test, path):
     rt.SECRETS_DIR, rt.SUB_DIR, rt.SUB_LOCK = map(str, (path, path / "subs", path / "subs.lock"))
     rt.KEPT_DIR = str(path / "kept")
     rt.CHECKED_LOCK, rt.CHECKED_FILE = str(path / "lock"), str(path / "checked")
+    rt.FACTS_LOCK, rt.FACTS_FILE = str(path / "facts.lock"), str(path / "facts.json")
     rt.load_key = lambda: SIGN_KEY
     test.enterContext(mock.patch.object(rt.activity, "ACTIVITY_DIR", str(path / "activity")))
     test.enterContext(mock.patch.object(rt.turn, "sudo_caller", return_value=101))
@@ -206,63 +207,71 @@ def isolated_sub_root(test, path):
 
 
 def root_activity(test, path):
-    """Route `note sub`, `end sub` and `note job` through the real ra-turn and its activity writer (under
-    path/activity), with SIGNED_SUBS / SIGNED_COPIES / SIGNED_JOBS as root's own records (copied in before each call
-    and back after it). -> ra-turn's module. The dev-job worker and the chat bridge are both process 101."""
+    """Run the real turn_record wrappers (`note sub`, `end sub`, `note job`, `note fact`) and the real ra-turn with
+    its activity writer (under path/activity); only the sudo subprocess is faked: it checks the command and hands
+    the request to ra-turn's own command. SIGNED_SUBS / SIGNED_COPIES / SIGNED_JOBS are root's records (copied in
+    before each call and back after it). Every call is kept in ROOT_RUNS as (argv after ra-turn, request).
+    The dev-job worker and the chat bridge are both process 101. -> ra-turn's module."""
     import io
+    import subprocess
     import time
-    from contextlib import redirect_stdout
+    from contextlib import redirect_stderr, redirect_stdout
     from unittest import mock
+    from devjobs import loop_facts
     rt = isolated_sub_root(test, path)
     test.enterContext(mock.patch.object(rt.turn, "unit_main_pid", return_value=101))
+    test.enterContext(mock.patch.object(rt.files, "is_root", return_value=True))
+    test.enterContext(mock.patch.object(loop_facts, "BASE", str(pathlib.Path(path) / "activity")))
+    ROOT_RUNS.clear()
 
-    def call(command, req, trace_id):
-        request = io.BytesIO(json.dumps(req).encode())
-        env = {"RA_TRACE_ID": trace_id} if trace_id else {}
-        with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()) as out:
-            try:
-                command(request)
-            except ra_common.Refused as e:
-                return None, str(e), True
-            except ra_common.Failed as e:  # main() exits 1: turn_record says root didn't answer
-                return None, str(e), False
-            finally:
-                rt.trace.TRACE.clear()  # as ra-turn's main() does for each run
-        return json.loads(out.getvalue()), None, False
+    def prepare_sub(req):
+        sid = req.get("id")
+        if sid in SIGNED_SUBS:
+            rt.write_sub(SIGNED_SUBS[sid])
+        return sid
 
-    def with_sub(sub_id, command, req, trace_id):
-        if sub_id not in SIGNED_SUBS:
-            return None, "root has no copy of this subscription", True
-        rt.write_sub(SIGNED_SUBS[sub_id])
-        answer = call(command, req, trace_id)
-        SIGNED_SUBS[sub_id] = rt.read_sub(sub_id)
-        return answer
-
-    def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
-        ROOT_NOTES.append({"action": "pr_event", "sub": sub_id, "event": event, "step": step, "trace_id": trace_id,
-                           **{k: v for k, v in meta.items() if v is not None}})
-        return with_sub(sub_id, rt.cmd_note_sub, dict(meta, id=sub_id, event=event, step=step, trace_id=trace_id),
-                        trace_id)
-
-    def end_sub(sub_id, reason, run=None, trace_id=None):
-        return with_sub(sub_id, lambda req: rt.cmd_end_sub(req, int(time.time())), {"id": sub_id, "reason": reason},
-                        trace_id)
-
-    def note_job(job_id, event, run=None, trace_id=None, **meta):
-        if job_id in SIGNED_COPIES:
-            rt.files.ensure_dir(rt.SECRETS_DIR)
-            rt.files.ensure_dir(rt.KEPT_DIR)
-            kept = rt.kept_job_file(job_id)[0] or SIGNED_COPIES[job_id]
-            rt.files.write_private(os.path.join(rt.KEPT_DIR, f"{job_id}.json"), json.dumps(dict(kept)))
+    def prepare_job(jid):
         rt.files.ensure_dir(rt.SECRETS_DIR)
+        rt.files.ensure_dir(rt.KEPT_DIR)
+        if jid in SIGNED_COPIES and not rt.kept_job_file(jid)[0]:
+            rt.files.write_private(os.path.join(rt.KEPT_DIR, f"{jid}.json"), json.dumps(dict(SIGNED_COPIES[jid])))
         rt.files.write_private(rt.CHECKED_FILE, json.dumps({k: int(time.time()) for k in SIGNED_JOBS}))
-        req = dict({k: v for k, v in meta.items() if v is not None}, id=job_id, event=event, trace_id=trace_id)
-        return call(rt.cmd_note_job, req, trace_id)
 
-    test.enterContext(mock.patch.object(turn_record, "note_sub", note_sub))
-    test.enterContext(mock.patch.object(turn_record, "end_sub", end_sub))
-    test.enterContext(mock.patch.object(turn_record, "note_job", note_job))
+    real_run = subprocess.run
+
+    def sudo(argv, *args, input=None, env=None, **kw):
+        if list(argv[:3]) != ["sudo", "-n", turn_record.RA_TURN]:
+            return real_run(argv, *args, input=input, env=env, **kw)  # anything else (git) runs as it is
+        verb, req = tuple(argv[3:]), json.loads(input)
+        ROOT_RUNS.append((verb, req))
+        sid = None
+        if verb[1:] == ("sub",):
+            sid = prepare_sub(req)
+            if verb[0] == "note":
+                ROOT_NOTES.append({"action": "pr_event", "sub": sid, "event": req.get("event"),
+                                   "step": req.get("step"), "trace_id": req.get("trace_id"),
+                                   **{k: v for k, v in req.items()
+                                      if k not in ("id", "event", "step", "trace_id") and v is not None}})
+        elif verb == ("note", "job"):
+            prepare_job(req.get("id"))
+        elif verb == ("note", "fact"):
+            prepare_job(req.get("job"))
+        trace_env = {"RA_TRACE_ID": (env or {}).get("RA_TRACE_ID")} if (env or {}).get("RA_TRACE_ID") else {}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, trace_env), redirect_stdout(out), redirect_stderr(err):
+            code = rt.main(list(argv[3:]), io.BytesIO(input.encode()), int(time.time()))
+        if sid in SIGNED_SUBS:
+            SIGNED_SUBS[sid] = rt.read_sub(sid)
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+    test.enterContext(mock.patch.object(turn_record.subprocess, "run", sudo))
+    for name, real in (("note_sub", _real_note_sub), ("end_sub", _real_end_sub), ("note_job", _real_note_job),
+                       ("note_fact", _real_note_fact)):
+        test.enterContext(mock.patch.object(turn_record, name, real))
     return rt
+
+
+ROOT_RUNS = []  # root_activity: (ra-turn argv after the tool name, the request) of every sudo call
 
 
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
@@ -395,11 +404,58 @@ def _note_job(job_id, event, run=None, trace_id=None, **meta):
         return None, "root has no signed copy of this job", True
     JOB_NOTES.append({"job": job_id, "event": event, "trace_id": trace_id,
                       **{k: v for k, v in meta.items() if v is not None}})
+    if event in ("done", "failed"):  # the `job finish` line Subscriptions read (root's, from its kept copy)
+        from ra_common import activity as ra_activity
+        from ra_common import activity_event, loop_events
+        kept = (SIGNED_COPIES.get(job_id) or {}).get("job")
+        if not kept:  # a test's job saved straight to the queue: its record stands in for root's copy
+            from devjobs import job_failures
+            kept = job_failures.load(job_id) or {}
+        checked, _ = loop_events.checked_meta(meta)
+        details = loop_events.job_details(kept, checked or {}, trace_id)
+        action, outcome = loop_events.JOB_EVENTS[event]
+        ra_activity.write_local(activity_event.make("job", action, outcome, job_id, "system", "", details),
+                                str(FACT_LOG))
     return {"ok": True}, None, False
 
 
+def _note_fact(kind, run=None, trace_id=None, **fields):
+    """Root's `note fact` in-process: the same checks and details (ra_common/loop_events.py), written once per id
+    to FACT_LOG. Job facts need root's kept copy (SIGNED_COPIES)."""
+    from ra_common import activity as ra_activity
+    from ra_common import activity_event, loop_events
+    ROOT_CALLS.append(("note_fact", trace_id))
+    req = dict(fields, kind=kind, trace_id=trace_id)
+    kept = None
+    if kind in loop_events.JOB_FACTS:
+        kept = (SIGNED_COPIES.get(fields.get("job")) or {}).get("job")
+        if not kept:  # a test's job saved straight to the queue: its record stands in for root's copy
+            from devjobs import job_failures
+            kept = job_failures.load(fields.get("job"))
+        if not kept:
+            return None, "root has no signed copy of this job", True
+    checked, bad = loop_events.checked_fact(req)
+    if bad:
+        return None, f"not a fact note ({bad})", True
+    if kept:
+        checked.update(repo=kept["repo"], job=fields["job"])
+    fid = loop_events.fact_id(kind, checked["repo"], checked["pr"], checked.get("head"), checked.get("job"),
+                              checked.get("round"))
+    if fid in FACT_IDS:
+        return {"ok": True, "fact": fid, "duplicate": True}, None, False
+    ev = activity_event.make("job" if kept else "github", kind, "done", checked.get("job") if kept else None, "system",
+                             f"{checked['repo']} #{checked['pr']}",
+                             loop_events.fact_details(checked, fid, kept, trace_id))
+    ra_activity.write_local(ev, str(FACT_LOG))
+    FACT_IDS.add(fid)
+    return {"ok": True, "fact": fid, "duplicate": False}, None, False
+
+
+_real_note_sub, _real_end_sub, _real_note_job = turn_record.note_sub, turn_record.end_sub, turn_record.note_job
+_real_note_fact = turn_record.note_fact
 turn_record.verify_sub, turn_record.end_sub = _verify_sub, _end_sub
 turn_record.pin_sub, turn_record.note_sub, turn_record.note_job = _pin_sub, _note_sub, _note_job
+turn_record.note_fact = _note_fact
 
 
 def _migrate_job(checkpoint, trace_id=None):
@@ -573,8 +629,24 @@ def _isolate_job_failures():
 
     job_failures.SPOOL = JOB_FAILURES / "spool"
     job_failures.DONE = JOB_FAILURES / "job-failures.json"
-    from devjobs import pr_subscriptions
+    from devjobs import loop_facts, pr_subscriptions
     pr_subscriptions.STATE = JOB_FAILURES / "pr-subscriptions.json"
+    loop_facts.STATE = JOB_FAILURES / "loop-facts.json"
+    loop_facts.BASE, loop_facts.OWNER = str(FACT_LOG), os.getuid()
+
+
+FACT_LOG = JOB_FAILURES / "activity"  # the loop facts the in-process root writes (and pr_sub_feed reads)
+FACT_IDS = set()  # root's ledger: each fact id once
+
+
+def reset_facts():
+    """A test's own fact log: the facts, root's ledger, the producer's PR state and its waiting job facts."""
+    from devjobs import loop_facts
+    shutil.rmtree(FACT_LOG, ignore_errors=True)
+    FACT_IDS.clear()
+    loop_facts.STATE.unlink(missing_ok=True)
+    loop_facts._pending.clear()
+    loop_facts._cache.clear()
 
 
 _isolate_job_failures()

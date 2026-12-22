@@ -150,6 +150,12 @@ class WatermarkTest(unittest.TestCase):
         late = items + [item(T0 - 300, "t2late", noted=T0 + 90)]  # an event read late (the bucket's poll)
         self.assertEqual(self.run_turn(late, T0 + 120), "[Feed since 02:01: 01:55 task t2late confirmed]\nhello")
 
+    def test_an_item_noted_in_the_second_of_a_read_shows_once(self):
+        self.run_turn([], T0 + 0.2)  # the read: watermark T0 + 0.2
+        items = [item(T0 - 60, "t1same", noted=T0 + 0.7)]  # the bridge notes it in the same second
+        self.assertEqual(self.run_turn(items, T0 + 1.5), "[Feed since 02:00: 01:59 task t1same confirmed]\nhello")
+        self.assertEqual(self.run_turn(items, T0 + 2.5), "hello", "once")
+
     def test_gone_conversations_lose_their_watermark(self):
         self.state[OWNER]["elsewhere"] = {"gone0000": T0 - 50, "bbbb0002": T0 - 50}
         self.run_turn([], T0)

@@ -390,8 +390,8 @@ def tick(bridge, now=None, force_remote=False):
     if not bridge.owner:
         return
     try:
-        with _lock:
-            _tick(bridge, int(now or time.time()), force_remote)
+        with _lock:  # a test's fixed clock is also its "noted"; else _tick stamps it after the read
+            _tick(bridge, int(now or time.time()), force_remote, None if now is None else float(now))
     except Exception as e:  # noqa: BLE001
         log(f"decisions: {e!r}")
 
@@ -404,11 +404,11 @@ def catch_up(state=None, bridge=None, now=None, wait=None):
     bridge = bridge or (_bridge[0] if _bridge else None)
     if not bridge or not getattr(bridge, "owner", None) or (state is not None and bridge.state is not state):
         return "off"
-    now = int(now or time.time())
+    given, now = now, int(now or time.time())  # tick gets the caller's clock: None stamps "noted" after its read
     last = bridge.__dict__.get("decisions_read") or {}
     if now - (last.get("remote") or 0) < FRESH:
         return "fresh"
-    reader = threading.Thread(target=tick, args=(bridge, now), kwargs={"force_remote": True}, daemon=True)
+    reader = threading.Thread(target=tick, args=(bridge, given), kwargs={"force_remote": True}, daemon=True)
     reader.start()
     reader.join(FRESH_WAIT if wait is None else wait)
     outcome = "timeout" if reader.is_alive() else "read"
@@ -485,6 +485,7 @@ def receive(bridge, body, now=None):
     if not bridge.owner or not ev or ev["source"] not in REMOTE_SOURCES:
         tracing.write_action("bridge", "decision.push", "refused", "off" if not bridge.owner else "bad_event", trace)
         return log("decisions: pushed event dropped (malformed, or not one we read)") or 0
+    clock = None if now is None else float(now)  # the Feed's "noted": stamped after any log read below
     now = int(now or time.time())
     meta = {"source": ev["source"], "request_id": ev["request_id"],
             "decision_trace_id": tracing.valid_trace_id(ev["details"].get("trace_id"))}
@@ -500,7 +501,8 @@ def receive(bridge, body, now=None):
                 bridge.__dict__.setdefault("decisions_read", {"local": 0, "remote": 0}).update(local=now, remote=now)
             else:
                 events = []
-            kept = apply(bridge, st, traced_taps(st, events) + [dict(ev, push_trace_id=trace)], now)
+            noted = time.time() if clock is None else clock  # later than any turn's read that missed these
+            kept = apply(bridge, st, traced_taps(st, events) + [dict(ev, push_trace_id=trace)], now, noted)
             meta["origin_trace_id"] = origin_trace(st, ev)
             save(st, now)
     except Exception as e:  # noqa: BLE001
@@ -511,7 +513,7 @@ def receive(bridge, body, now=None):
     return kept
 
 
-def _tick(bridge, now, force_remote):
+def _tick(bridge, now, force_remote, noted=None):
     last = bridge.__dict__.setdefault("decisions_read", {"local": 0, "remote": 0})
     local = now - last["local"] >= LOCAL_EVERY
     remote = force_remote or now - last["remote"] >= REMOTE_EVERY
@@ -522,12 +524,15 @@ def _tick(bridge, now, force_remote):
     last["local"] = now
     if remote:
         last["remote"] = now
-    apply(bridge, st, traced_taps(st, events), now)
+    # The Feed's "noted", stamped after the read (the S3 one can take seconds): a turn whose for_turn() ran
+    # during the read set its watermark earlier, so these items stay newer than it and show in its next turn.
+    apply(bridge, st, traced_taps(st, events), now, time.time() if noted is None else noted)
     save(st, now)
 
 
-def apply(bridge, st, events, now):
-    """Attach each event's line to its conversation; queue the turns asked for. -> lines attached (count)."""
+def apply(bridge, st, events, now, noted=None):
+    """Attach each event's line to its conversation; queue the turns asked for. -> lines attached (count).
+    noted: when the bridge saw them, for the Feed (a float, like chat_elsewhere's watermark; default now)."""
     wakes, kept = [], 0
     pending_moves = st.setdefault("pending_moves", {})
     # S3 keys have a random suffix. Same-second proposals must precede their taps.
@@ -567,7 +572,7 @@ def apply(bridge, st, events, now):
             if wake:
                 wakes.append((where, key))
         if new:  # the other conversations' digest (lib/chat/chat_elsewhere.py): never raises
-            chat_elsewhere.note(st, ev, origin_for(st, ev), shown, epoch(ev["ts"]), now)
+            chat_elsewhere.note(st, ev, origin_for(st, ev), shown, epoch(ev["ts"]), now if noted is None else noted)
         if card_id and ev["outcome"] == "proposed" and req_key in st["reqs"]:
             decisions = pending_moves.get(req_key, {})
             waiting.extendleft(reversed(sorted(decisions.values(), key=lambda ev: ev["ts"])))

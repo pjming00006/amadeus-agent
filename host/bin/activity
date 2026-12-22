@@ -6,6 +6,8 @@
   activity --source deploy         one feature: email drive app calendar repo task followup deploy power
                                    sendas chat job homeline mail peer
   activity -n 200                  more lines (at most 1000)
+  activity --repo NAME --pr N      every line about that PR of a clone: its facts (push, ready, merged, closed),
+                                   Subscription events, and the lines of every job linked to it (job_pr)
 
 One line per event: local time · source action · outcome · actor (owner / agent / system) · request id ·
 subject · details. Times are the owner's zone (the chat config's "timezone").
@@ -29,7 +31,7 @@ _HOST = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_HOST / "lib"))
 sys.path.insert(1, str(_HOST / "rootlib"))
 import host_config  # noqa: E402
-from ra_common import activity, activity_event  # noqa: E402
+from ra_common import activity, activity_event, loop_events  # noqa: E402
 
 
 def parser():
@@ -38,6 +40,8 @@ def parser():
     p.add_argument("--since", default=activity.DEFAULT_SINCE, metavar="WHEN",
                    help="2d, 12h, 90m or YYYY-MM-DD (default 7d)")
     p.add_argument("--source", choices=activity_event.SOURCES, help="only this feature")
+    p.add_argument("--repo", metavar="NAME", help="with --pr: the clone under ~/workspace")
+    p.add_argument("--pr", type=int, metavar="N", help="with --repo: only lines about this PR")
     p.add_argument("-n", type=int, default=activity.DEFAULT_COUNT, metavar="N",
                    help=f"at most N lines (default {activity.DEFAULT_COUNT})")
     return p
@@ -64,6 +68,9 @@ def main(argv=None, cfg=None, now=None):
             cfg = {}
             problems.append(f"couldn't read the chat config ({e.__class__.__name__}); showing this host's half only")
     tz_name = host_config.owner_tz_name()
+    if (args.repo is None) != (args.pr is None):
+        print("activity: --repo and --pr go together", file=sys.stderr)
+        return 2
     try:
         n = activity.count(args.n)
         since = activity.parse_since(args.since, now, tz_name)
@@ -73,7 +80,10 @@ def main(argv=None, cfg=None, now=None):
     now = now or datetime.datetime.now(datetime.timezone.utc)
     local = activity.read_local(since, problems=problems, now=now)
     remote = remote_events(cfg, since, problems) if cfg else []
-    print(activity.report(activity.merge(local, remote), n, tz_name, args.source, problems))
+    events = activity.merge(local, remote)
+    if args.pr is not None:
+        events = loop_events.about_pr(events, args.repo, args.pr)
+    print(activity.report(events, n, tz_name, args.source, problems))
     return 0
 
 

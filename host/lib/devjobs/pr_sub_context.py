@@ -28,11 +28,23 @@ def result_head(job):
     return job.get("review_commit") or job.get("finished_head")
 
 
+def newest_waiting(sub):
+    """The newest event the subscription hasn't delivered: what the log holds for it, else its delivery
+    (lib/devjobs/pr_sub_feed.py). Never raises."""
+    from devjobs import pr_sub_feed  # lazily: it imports pr_subscriptions
+    try:
+        waiting = pr_sub_feed.pending_of(sub)
+    except Exception as e:  # noqa: BLE001 (the board's text only)
+        host_config.log(f"Subscription {sub.get('id')}: waiting events not read ({type(e).__name__})")
+        waiting = []
+    return waiting[-1] if waiting else None
+
+
 def initial_event(sub):
     """Recover a consumed result only for the PR and head the Subscription currently sees."""
     from devjobs import pr_subscriptions as core
 
-    queued = sub["events"][-1] if sub["events"] else None
+    queued = newest_waiting(sub)
     seen = sub.get("seen") or {}
     head = seen.get("head")
     if not head or not core.bound_pr(sub) or seen.get("state") in ("merged", "closed"):

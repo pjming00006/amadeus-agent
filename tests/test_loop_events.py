@@ -5,6 +5,8 @@ PR Subscription Feed:
 - Feed parity: job and Subscription lines read from the log say what the job files and the Subscription digest
   said before (same words, same "where", same conversations left out)
 - the content reader (lib/devjobs/loop_content.py): full findings by job, round and reviewed head
+- facts: `ra-turn note fact` writes each fact once with its checked fields (job facts: clone, origin and producer
+  from root's copy), a re-sign keeps a job's queued mark, and the real turn_record wrappers reach ra-turn
 """
 
 import io
@@ -22,7 +24,7 @@ from unittest import mock
 import support
 from chat import chat_decisions, chat_elsewhere as ce  # noqa: E402
 from devjobs import dev_jobs, loop_content  # noqa: E402
-from ra_common import Refused, activity, activity_event, signed  # noqa: E402
+from ra_common import Refused, activity, activity_event, loop_events, signed  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 T0 = 1764900000  # 2025-12-05 02:00 UTC
@@ -461,6 +463,133 @@ class NoteSubTest(RootBase):
             with self.subTest(meta=meta):
                 self.refused(self.rt.cmd_note_sub, id=self.sid, **meta)
         self.assertEqual(self.events(), [])
+
+
+class ResignTest(RootBase):
+    def test_a_resign_keeps_the_queued_mark(self):
+        """keep_job() replaces the kept copy; the "noted" mark survives, so a re-signed job id queues one line."""
+        self.keep("again1")
+        self.call(self.rt.cmd_note_job, id="again1", event="queued")
+        self.keep("again1", title="Signed again")
+        self.refused(self.rt.cmd_note_job, id="again1", event="queued")
+        self.assertEqual([(e["action"], e["request_id"]) for e in self.events()], [("queue", "again1")])
+        self.assertEqual(self.rt.kept_job_file("again1")[0]["job"]["title"], "Signed again")
+
+
+class NoteFactTest(RootBase):
+    """`ra-turn note fact`: PR facts from the bridge, job facts from the worker, each fact once."""
+
+    def setUp(self):
+        super().setUp()
+        self.trace_id = tracing.new_trace_id()
+
+    def note(self, **req):
+        return self.call(lambda stdin: self.rt.cmd_note_fact(stdin, self.clock), **req)
+
+    def refused_fact(self, **req):
+        with self.assertRaises(Refused):
+            self.note(**req)
+
+    def test_a_pr_fact_is_written_once_with_checked_fields(self):
+        first = self.note(kind="pr_push", repo="r", pr=7, head=HEAD_A, job="abc123", trace_id=self.trace_id)
+        again = self.note(kind="pr_push", repo="r", pr=7, head=HEAD_A, trace_id=tracing.new_trace_id())
+        self.assertEqual((first["duplicate"], again["duplicate"], again["fact"]), (False, True, first["fact"]))
+        (ev,) = self.events()
+        self.assertEqual((ev["source"], ev["action"], ev["outcome"], ev["actor"], ev["request_id"]),
+                         ("github", "pr_push", "done", "system", None))
+        self.assertEqual(ev["details"], {"fact": first["fact"], "repo": "r", "pr": 7, "head": HEAD_A, "job": "abc123",
+                                         "trace_id": self.trace_id})
+        fact = loop_events.fact(ev)
+        self.assertEqual((fact["id"], fact["kind"], fact["job"]), (first["fact"], "pr_push", "abc123"))
+        self.assertTrue(activity_event.valid_trace_id(loop_events.event_trace(fact["id"], "0a1b2c3d")))
+        self.assertNotEqual(loop_events.event_trace(fact["id"], "0a1b2c3d"), loop_events.event_trace(fact["id"], "1"))
+        self.note(kind="pr_ready", repo="r", pr=7, head=HEAD_A, opened=True)
+        self.assertEqual([loop_events.fact(e)["opened"] for e in self.events()], [False, True])
+
+    def test_job_facts_take_the_clone_origin_and_producer_from_roots_copy(self):
+        self.signed_job("fact01", "aaaa0001", repo="r")
+        self.note(kind="job_pr", job="fact01", pr=12, repo="forged", trace_id=self.trace_id)
+        self.note(kind="review_completed", job="fact01", pr=12, round=2, head=HEAD_B, verdict="changes", findings=3)
+        self.note(kind="dev_completed", job="fact01", pr=12, head=HEAD_A)
+        link, review, step = self.events()
+        self.assertEqual((link["source"], link["action"], link["request_id"]), ("job", "job_pr", "fact01"))
+        self.assertEqual(link["details"], {"fact": loop_events.fact_id("job_pr", "r", 12, job="fact01"),
+                                           "chat": OWNER, "conv": "aaaa0001", "repo": "r", "pr": 12,
+                                           "producer": "claude", "trace_id": self.trace_id})
+        self.assertEqual({k: review["details"][k] for k in ("round", "head", "verdict", "findings")},
+                         {"round": 2, "head": HEAD_B, "verdict": "changes", "findings": 3})
+        self.assertEqual([loop_events.fact(e)["kind"] for e in (link, review, step)],
+                         ["job_pr", "review_completed", "dev_completed"])
+        self.assertNotIn("Private", json.dumps(self.events()))
+
+    def test_who_may_write_and_bad_input(self):
+        self.signed_job("fact02", "aaaa0001", continues={"pr": 5, "branch": "agent/x"})
+        self.worker.return_value = 999  # not the worker
+        self.refused_fact(kind="job_pr", job="fact02", pr=5)
+        self.worker.return_value = 101
+        for req in ({"kind": "job_pr", "job": "nojob1", "pr": 5},  # root never signed it
+                    {"kind": "job_pr", "job": "fact02", "pr": 6},  # not the PR root signed it to continue
+                    {"kind": "dev_completed", "job": "fact02", "pr": 5},  # no head
+                    {"kind": "dev_completed", "job": "fact02", "pr": 5, "head": HEAD_A, "round": "merge"},
+                    {"kind": "review_completed", "job": "fact02", "pr": 5, "head": HEAD_A},  # no round
+                    {"kind": "pr_push", "repo": "r", "pr": 7, "head": "Private"},
+                    {"kind": "pr_push", "repo": "../r", "pr": 7, "head": HEAD_A},
+                    {"kind": "pr_ready", "repo": "r", "pr": 7, "head": HEAD_A, "job": "abc123"},
+                    {"kind": "pr_push", "repo": "r", "pr": 7, "head": HEAD_A, "opened": True},
+                    {"kind": "pr_push", "repo": "r", "pr": 0, "head": HEAD_A},
+                    {"kind": "pr_push", "repo": "r", "pr": 7, "head": HEAD_A, "trace_id": "Private"},
+                    {"kind": "push", "repo": "r", "pr": 7, "head": HEAD_A}):
+            with self.subTest(req=req):
+                self.refused_fact(**req)
+        with mock.patch.object(self.rt.turn, "sudo_caller", return_value=555):  # not the chat bridge
+            self.refused_fact(kind="pr_push", repo="r", pr=7, head=HEAD_A)
+        self.assertEqual(self.events(), [])
+
+    def test_a_lost_line_is_written_on_the_next_try(self):
+        with mock.patch.object(self.rt.activity, "write_local", side_effect=OSError("disk full")), \
+                mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(self.rt.Failed):
+                self.note(kind="pr_merged", repo="r", pr=7, head=HEAD_A)
+        self.assertEqual(self.note(kind="pr_merged", repo="r", pr=7, head=HEAD_A)["duplicate"], False)
+        self.assertEqual(len(self.events()), 1)
+
+
+class RealWrapperTest(unittest.TestCase):
+    """support.root_activity runs the real turn_record wrappers: only sudo is faked, and the command and the exact
+    request reach ra-turn."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.rt = support.root_activity(self, self.tmp)
+        self.addCleanup(self.rt.trace.TRACE.clear)
+        self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", self.tmp / "jobs"))
+
+    def test_note_job_note_sub_and_note_fact(self):
+        from devjobs import job_queue, loop_facts
+        from devjobs import pr_subscriptions as subs
+        job = {"id": "wrap01", "repo": "r", "task": "t", "trace_id": tracing.new_trace_id(), "status": "queued",
+               "agent": "claude"}
+        support.SIGNED_COPIES[job["id"]] = signed.kept_copy(job, T0)
+        self.addCleanup(support.SIGNED_COPIES.pop, job["id"], None)
+        sid = "3c4d5e6f"
+        support.SIGNED_SUBS[sid] = {"id": sid, "repo": "r", "full_name": "o/r", "bind": {"pr": 7}, "note": "",
+                                    "origin": {"chat_id": OWNER, "conv_id": "c0ffee01"}, "grants": []}
+        self.addCleanup(support.SIGNED_SUBS.pop, sid, None)
+        self.assertTrue(job_queue.note_activity(job, "queued"))
+        ev = {"kind": "push", "trace_id": tracing.new_trace_id()}
+        subs.note({"id": sid, "pr": {"number": 7}}, ev, "delivered")
+        self.assertEqual(loop_facts.write("pr_push", job["trace_id"], repo="r", pr=7, head=HEAD_A)[:2], "f_")
+        self.assertEqual(support.ROOT_RUNS, [
+            (("note", "job"), {"id": "wrap01", "event": "queued", "trace_id": job["trace_id"]}),
+            (("note", "sub"), {"id": sid, "event": "push", "step": "delivered", "trace_id": ev["trace_id"],
+                               "reason": None, "job": None, "pr": 7, "round": None, "verdict": None,
+                               "findings": None}),
+            (("note", "fact"), {"kind": "pr_push", "trace_id": job["trace_id"], "repo": "r", "pr": 7,
+                                "head": HEAD_A})])
+        self.assertEqual([(e["source"], e["action"]) for e in activity.read_local(
+            datetime.fromtimestamp(time.time() - 86400, timezone.utc), base=str(self.tmp / "activity"),
+            owner_uid=os.geteuid())], [("job", "queue"), ("github", "pr_event"), ("github", "pr_push")])
 
 
 class ContentTest(unittest.TestCase):

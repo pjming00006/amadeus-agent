@@ -63,42 +63,54 @@ over matching branches when deciding which jobs are covered (`dev_job_leases.sam
 
 ## Events
 
-`pr_sync` checks the current head, draft flag and state on webhook rescans and at bridge startup. Startup
-includes repos followed by live Subscriptions. No periodic polling fallback is installed.
+A Subscription keeps no events of its own. Producers log each [loop fact](activity-log.md#loop-events) once,
+whether or not anything follows the PR, and every Subscription reads the same facts from the activity log
+(`pr_sub_feed.py`). Its record keeps a cursor (the last fact it handled), one delivery (pending, delivered or
+failed, with a try count) and its binding and push accounting.
 
-- A new SHA, becoming ready for review, merging or closing produces one event. Changes found together share
-  one event. Each head counts once. A merge or close is final. Root retains the state and event trace ID
-  so delivery can finish during a GitHub outage. A queued event alone cannot end a Subscription.
-- A waiting `--branch` or `--job` Subscription gets one `ready` event if the PR opens ready for review.
-  This works with or without a grant. An existing PR or a draft sets the baseline. When a running job
-  opens the PR, its first progress update covers the opening without a separate ready event or review. If the job
-  finished before the PR opened, the Subscription still gets the event even on the same SHA.
-- Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
-  commit count when available, and old and new heads. A newly opened PR uses the job base when known,
-  whether a scan, progress update or job result arrives first. While a branch waits for a match, the
-  worker tracks each candidate PR's pushes separately. Only the matching PR's heads count after binding.
-  A continuation uses the branch's initial remote head. The worker saves the final remote head with
-  terminal status so a concurrent scan can attribute it.
+- `pr_sync` checks the open agent PRs on webhook rescans and at bridge startup (startup includes repos followed
+  by live Subscriptions; no periodic polling). `pr_subscriptions.observe()` logs their facts and each
+  subscribed PR's (`loop_facts.observe_prs`): a new head (`pr_push`, with the job queued or running on the PR),
+  draft to ready (`pr_ready`; `opened` when first seen ready), merged or closed. Then it updates each live
+  Subscription's binding and root's observation.
+- The dev-job worker logs `dev_completed` after opening the PR and after each published fix (its summary, check
+  result and commit go into the job's `step_reports`), `review_completed` before it starts another fix (round,
+  verdict, reviewed commit and finding count; the findings stay in `review_reports`) and `job_pr` when the job
+  opens or adopts its PR. A job's result is its `job finish` line. A successful edit to the PR description counts
+  even when the commit stays the same. A check fix goes with the step it fixed. If another PR holds a lease, the
+  parent job reports the fix once it pushes to its existing PR. The worker never waits for a delivery or reply.
+- **Matching.** A PR fact counts for a Subscription by repo and pinned PR, after the scan that pinned it (that
+  scan's own facts are its baseline). A job fact counts through its job: the job the Subscription was set for, or
+  the PR the job works on (its record, or the `job_pr` link when the record is gone), as
+  `pr_subscriptions.covers()` checks. Known PR numbers win over matching branches (`dev_job_leases.same_pr`).
+- **One event per observation.** Facts from one scan for one PR make one event (merged, closed, ready, push, in
+  that order, listing every change). Each head counts once. A merge or close is final. Root retains the state and
+  the event's trace ID (derived from the fact, so the scan and the delivery agree on it) so delivery can finish
+  during a GitHub outage. A fact alone cannot end a Subscription.
+- A waiting `--branch` or `--job` Subscription gets one `ready` event if the PR opens ready for review after
+  the Subscription. This works with or without a grant. An existing PR or a draft sets the baseline. When a
+  running job opens the PR, its first progress update covers the opening without a separate ready event or
+  review. If the job finished before the PR opened, the Subscription still gets the event even on the same SHA.
+  A match that sees the PR already merged or closed delivers that ending.
+- Pushes while a matching job is queued or running are noted as suppressed and wait for the next prompt. Each
+  carries the job ID, commit count when available, and old and new heads. A newly opened PR uses the job base
+  when known. While a branch waits for a match, each candidate PR's pushes are tracked separately. Only the
+  matching PR's heads count after binding. A continuation uses the branch's initial remote head. The worker saves
+  the final remote head with terminal status so a concurrent scan can attribute it.
   Beyond twenty pushes the prompt shows the first and last ten and totals for the rest.
-- The worker calls `pr_subscriptions.job_progress` after opening the PR and after each published fix.
-  Each `dev_completed` event saves that step's summary, check result and commit. A successful edit to
-  the PR description counts even when the commit stays the same. A check fix goes with the step it fixed.
-  If another PR holds a lease, the parent job reports the fix once it pushes to its existing PR.
-- Before the worker starts another fix, `review_completed` records the independent review's round, verdict,
-  reviewed commit and finding count. The full findings stay in the job's `review_reports`, which keeps every
-  round; the event turn reads them through `loop_content.report(job, round, head)`. The final review travels
-  with the job result, including a clean approval and any merge review. Each review keeps its own commit. If a
-  job stops for a lease or cancellation after review, a separate update carries the review because there is no
-  result event.
-- The worker only queues progress. It never waits for an assessment, delivery or reply. The bridge
-  checks the saved job and PR binding before resuming the conversation. It uses the queued step even
+- **Delivery state.** On each bridge poll an active Subscription without a pending delivery reads the facts after
+  its cursor and moves to the next one it delivers. The turn counts one try, then marks the delivery delivered (a
+  reply or `NO_UPDATE`) or failed. A delivery still pending after a bridge restart is queued again, at most three
+  times. The same fact written or read twice is one fact, and a job's result is delivered once.
+- The bridge checks the saved job and PR binding before resuming the conversation. It uses the fact's step even
   if the next fix has changed the PR description or a later review has been added to the job's reports.
-  If the job's record is gone, the prompt says the findings aren't available (logged and traced as
-  `dev_job.content`).
-  Progress cannot request a review, control the job or count as delivery of the final result.
-- `job_queue` calls `pr_subscriptions.job_ended` for job results. Approval, findings or failure produces
-  one event. A failed job's event replaces the investigation. Its reply or fallback notice carries **Retry**.
-  The investigation waits on the spool during activation. If the FYI card fails, normal failure handling resumes.
+  If the job's record is gone, a `review_completed` fact is still delivered when the Subscription and the PR it
+  names can be verified, and the prompt says the findings aren't available (logged and traced as
+  `dev_job.content`). Progress cannot request a review, control the job or count as delivery of the final result.
+- A job result (approval, findings or failure) produces one event. A failed job's event replaces the
+  investigation. Its reply or fallback notice carries **Retry**. The investigation waits on the spool during
+  activation. If the FYI card fails, normal failure handling resumes. A `--job` Subscription whose job ends
+  without a PR and without a result ends.
 
 The [trace](tracing.md) runs from `pr_sub.received` and `pr_sub.matched` through the turn and any review
 request. Root writes [activity](activity-log.md) for events and granted reviews with the same trace ID.
@@ -106,7 +118,7 @@ These records contain metadata only.
 
 ## Delivery
 
-`pr_sub_turns` verifies root's copy again when taking an event. It resumes the recorded agent and account in
+`pr_sub_turns` verifies root's copy again when taking a delivery. It resumes the recorded agent and account in
 the original conversation. The prompt includes the owner's note, repo, PR, event, head, author, compare link
 and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
 
@@ -157,10 +169,12 @@ or publishing a review of another head. A granted review leaves the PR's file le
 | --- | --- | --- |
 | `/etc/remote-agent/config.json` | Host deploy | Bridge, CLI, jobs worker and root tools read the shared webhook allowlist |
 | `/srv/agent/secrets/pr-subscriptions/<id>.json` and lock, root 0600 | `ra-turn` | Root only. The bridge gets copies through `verify sub` and `pin sub` |
-| `~/.local/state/remote-agent/pr-subscriptions.json` and lock, agent-owned | Bridge, jobs worker and owner-turn CLIs | The same processes. Local records hold events and delivery state |
+| `~/.local/state/remote-agent/pr-subscriptions.json` and lock, agent-owned | Bridge, jobs worker and owner-turn CLIs | The same processes. Local records hold the binding, cursor and delivery state, no events |
+| `/srv/agent/activity/*.jsonl` (loop facts), root 0644 | `ra-turn note fact` | The bridge's Subscriptions (`pr_sub_feed`), `activity` |
 | `/run/remote-agent/turns/*.json`, root 0644 | `ra-turn begin` | Root tools and `turn_record.current` |
 
-Only the bridge process may use `sudo ra-turn verify sub`, `pin sub` and `note sub`. `note job` (dev jobs'
+Only the bridge process may use `sudo ra-turn verify sub`, `pin sub` and `note sub`, and `note fact` for PR facts
+(job facts: the dev-job worker only). `note job` (dev jobs'
 lifecycle lines) is described in [Loop events](activity-log.md#loop-events). Root accepts `end sub`
 from the bridge or a cancellation from the owner's chat turn. In a normal Codex chat the `pr-sub` prefix rule
 lets the CLI run outside the sandbox.
@@ -171,3 +185,6 @@ Owner decisions on 2026-12-19 leave three followups. Restarts, crashes and lost 
 events. A missing session gets no recovery beyond the notice. An event skipped for a usage limit or provider
 error is not retried. Comments and reviews do not trigger events. Subscriptions never start fixes or make
 decisions.
+An owner decision on 2026-12-21 accepts a one-time gap for Subscriptions and queued events that exist at the
+deploy that moved Subscriptions onto facts. Facts that are lost are not rebuilt from GitHub or job files, and a
+PR fact keeps its id when the same head becomes ready or closes twice (the second time is not a new fact).

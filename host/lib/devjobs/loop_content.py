@@ -5,6 +5,8 @@ log (ra_common/loop_events.py) carries the job id, round and counts; this reads 
 reviews(job)               the latest full review and any merge review after it (what a job's result reports);
                            older jobs: their last digest (review_history / decision.history), legacy=True
 report(job_id, rnd, head)  one round's full report ({"round", "head", "verdict", "findings", ...}), or None
+step(job_id, rnd, head)    one published step ({"round", "stage", "head", "summary", "check", "check_fix"}) from
+                           job["step_reports"] (pr_subscriptions.job_progress keeps every step), or None
 summary(job)               {"outcome", "round", "findings"} of a job's result (codes and counts only)
 
 A job keeps every round's report (a review never drops an earlier round), so a delivery that comes after the
@@ -51,6 +53,31 @@ def load(job_id):
     return job_failures.load(job_id)
 
 
+def _missing(job_id, what, rnd, reason, trace_id):
+    log(f"job {job_id}: no {what} for round {rnd} ({reason})")
+    tracing.write_action("dev_job", "dev_job.content", "error", reason, tracing.valid_trace_id(trace_id),
+                         job_id=job_id if isinstance(job_id, str) else None)
+
+
+def step(job_id, rnd, head, *, trace_id=None, job=None):
+    """Job `job_id`'s published step of fix round `rnd` (None: its initial changes) at commit `head`. None when the
+    job or the step is gone (logged and traced, never raises)."""
+    try:
+        record = job if isinstance(job, dict) and job.get("id") == job_id else load(job_id)
+        if not record:
+            reason = "no_job"
+        else:
+            found = [s for s in record.get("step_reports") or []
+                     if isinstance(s, dict) and s.get("round") == rnd and s.get("head") == head]
+            if found:
+                return found[-1]
+            reason = "no_step"
+    except Exception as exc:  # noqa: BLE001 (content is best effort)
+        reason = type(exc).__name__
+    _missing(job_id, "step", rnd, reason, trace_id)
+    return None
+
+
 def report(job_id, rnd, head=None, *, trace_id=None, job=None):
     """Job `job_id`'s report of review round `rnd` (a number or "merge"); with `head`, the one of that reviewed
     commit (a job can have more than one merge review). job: the record when the caller has it. None when the job
@@ -68,7 +95,5 @@ def report(job_id, rnd, head=None, *, trace_id=None, job=None):
             reason = "no_round"
     except Exception as exc:  # noqa: BLE001 (content is best effort: the delivery goes on without it)
         reason = type(exc).__name__
-    log(f"job {job_id}: no review report for round {rnd} ({reason})")
-    tracing.write_action("dev_job", "dev_job.content", "error", reason, tracing.valid_trace_id(trace_id),
-                         job_id=job_id if isinstance(job_id, str) else None)
+    _missing(job_id, "review report", rnd, reason, trace_id)
     return None

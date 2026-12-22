@@ -346,8 +346,9 @@ groups. Both default to `on`. Platforms without an adapter get no Feed.
 - Each item shows a source, ID, outcome, PR number when available and where it happened. Cached group titles
   are quoted, capped at 64 characters and marked as untrusted.
 - **Where it comes from, fast:** the activity log only, no S3 read of its own. `chat_decisions` already reads
-  both halves of the log (this host's files every 15 s, and gets the pushes, plus a turn's catch-up) and hands every
-  new event to `chat_elsewhere.note()`, which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn
+  both halves of the log (this host's files on a bridge poll at most every 15 s, the bucket every 5 min, the pushes,
+  plus a turn's catch-up) and hands every new event to `chat_elsewhere.note()` (an item reaches the Feed at the next
+  bridge poll that reads it), which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn
   reads that file only (written atomically, so no lock and no wait on a running S3 read). Dev jobs and
   Subscriptions reach the log through root ([Loop events](activity-log.md#loop-events)). An event's origin: the
   agent's request carries its conversation and chat (`RA_CONV_ID` / `RA_CHAT_ID` via
@@ -355,7 +356,8 @@ groups. Both default to `on`. Platforms without an adapter get no Feed.
   one root took from its signed copy; the owner's tap only carries the request id and takes its request's
   origin. The owner's own commands (`/at`, `/every`, `/deploy`) have none: they show in every conversation.
 - **Watermark** per conversation in the chat state (`"elsewhere": {conv_id: epoch}`), moved at each enabled chat turn;
-  an item counts when the bridge noted it after that (an event read late still shows once). A fresh
+  an item counts when the bridge noted it after that (an event read late still shows once). Both times are the
+  same clock with fractions of a second, so an item noted in the second of a turn's read shows in the next turn. A fresh
   conversation looks back 2 h, none more than 24 h. At most 5 items, newest first, `+N more` for the rest, times
   in the owner's zone.
 - **Never fails a turn:** any problem is logged and traced (`elsewhere.digest`, outcome `error`, the exception's

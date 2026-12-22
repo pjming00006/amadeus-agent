@@ -22,7 +22,8 @@ The host keeps one item per active Subscription. See [Open loops](architecture/o
 
 A Subscription lets one conversation follow one PR. The owner can ask the agent to set one up with
 `pr-sub` and gets a **Revoke** card in that chat. [`pr_subscriptions.py`](../host/lib/devjobs/pr_subscriptions.py)
-keeps the link and queues events. See [setting up a Subscription](architecture/pr-subscriptions.md#setting-one-up).
+keeps the link; it keeps no events of its own and reads the PR's facts from the activity log after its cursor
+([`pr_sub_feed.py`](../host/lib/devjobs/pr_sub_feed.py)). See [setting up a Subscription](architecture/pr-subscriptions.md#setting-one-up).
 
 ## PR Subscription Feed
 
@@ -34,7 +35,9 @@ for read-only `prsub` turns. Full review findings come from the job's own record
 ## Loop events
 
 The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed
-(and the owner's stop), and a Subscription's start, events and end. They are the one layer under the Feed.
+(and the owner's stop), a Subscription's start, events and end, and the loop's **facts**: a PR's push, ready,
+merge or close, a job's published step, finished review and PR link. A fact is logged once with a stable id,
+whether or not anything follows it. They are the one layer under the Feed and every Subscription.
 They hold codes, IDs and counts; the findings they point at stay in the job's record. See
 [Loop events](architecture/activity-log.md#loop-events).
 
