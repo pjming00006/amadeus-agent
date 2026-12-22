@@ -94,7 +94,8 @@ def matches(sub, f, job, links, order):
     if kind in PR_FACTS:
         return (bool(core.bound_pr(sub)) and f["pr"] == core.bound_pr(sub) and not before_bind(sub, f, order)
                 and f["id"] not in (sub.get("baseline") or []))
-    if kind == "job_pr":
+    # Final reports belong to the finish delivery, even across separate polls or a delayed repair.
+    if kind == "job_pr" or f.get("review_status") in ("final_published", "final_local"):
         return False
     if before_bind(sub, f, order) and f.get("job") not in (sub["bind"].get("job"), (sub.get("pr") or {}).get("job")):
         return False  # the match came later: only the job that made it reports what it did before

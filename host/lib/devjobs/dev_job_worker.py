@@ -4,7 +4,7 @@ Every 5 s: reap finished job threads; pick the first queued job dev_jobs.startab
 leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), have root check it
 (job_queue.root_checked), claim it (status running, lease, running marker) and run it in its own thread (spawn).
 One start per pass, so the next pass sees its lease and, a minute later, its memory. At start, before any queued job,
-recover_jobs() fails interrupted running jobs. The scheduler expires held leases before starting queued work.
+recover_jobs() reconciles interrupted running jobs. The scheduler expires held leases before starting queued work.
 The keep-awake thread covers running jobs and queued
 jobs waiting for a scheduled lease release. A separate dependency check runs at most every 30 s
 while queued jobs wait for PRs. After a deploy the worker exits once no job runs,
@@ -20,6 +20,7 @@ import time
 
 import awake_holds
 from chat.notice_format import notice
+from devjobs import loop_recovery
 from devjobs.github_auth import GitHubRateLimited
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
@@ -61,12 +62,15 @@ def recover_interrupted(job, tg, default_chat, reason, error):
         gates.send_update(job, tg, job.get("chat_id") or default_chat, default_chat, msg, held)
 
 
-def spawn(job, tg, default_chat):
+def spawn(job, tg, default_chat, *, recovering=False):
     """Run the job in its own thread."""
     dj = _dj()
     def target():
         try:
-            dj.run_job(job, tg, default_chat)
+            if recovering:
+                recover_loop(job, tg, default_chat)
+            else:
+                dj.run_job(job, tg, default_chat)
         except BaseException as e:  # noqa: BLE001  (run_job catches the job's errors; this is a last resort)
             dj.log(f"job {job.get('id')}: worker thread died: {e!r}")
             try:
@@ -184,8 +188,51 @@ def announce(released, tg, default_chat):
         AWAKE.set()  # drop the keep-awake hold now
 
 
-def recover_jobs(jobs, tg, default_chat):
-    """Fail interrupted jobs and convert authenticated legacy PR waits."""
+def recover_loop(job, tg, default_chat):
+    dj = _dj()
+    try:
+        try:
+            loop_recovery.take(job)
+        except loop_recovery.UnverifiedStep:
+            # No execution, checkout cleanup or model-based investigation from untrusted state.
+            verified = loop_recovery.attest(job, "verify")
+            reason = ("The worker stopped during a step. Check the saved worktree and PR reviews "
+                      "before starting a continuation.")
+            job.pop("waiting", None)
+            if verified:
+                job["retry_facts"] = True
+                try:
+                    dj.apply_control(job, stop_only=True)
+                except dj.Cancelled:
+                    dj.finish_job(job, "cancelled", "ok", "cancelled", loop_run=True)
+                    if tg:
+                        dj.dev_job_gates.send_update(job, tg, default_chat, default_chat,
+                                                     notice(f"🚫 Job {job['id']} cancelled"), False)
+                    return
+                except dj.JobError:
+                    pass  # still require owner attention
+                dj.finish_job(job, "done", "error", "interrupted", verdict="needs attention", attention=reason,
+                              loop_run=True)
+            else:
+                # Do not attest a modified report, look up its repo or use its chat destination.
+                job.update(status="done", finished=dj.now_iso(), verdict="needs attention", attention=reason)
+                with job_claim_lock():
+                    dj.save_job(job)
+                dj.job_action(job, "state", "error", "unverified", status="done")
+            if tg:
+                msg = notice(f"⚠️ Job {job['id']} needs attention", ("Reason", reason))
+                dj.dev_job_gates.send_update(job, tg, default_chat, default_chat, msg, False)
+            return
+        loop_recovery.write_reports(job, repair=True)
+        dj.run_job(job, tg, default_chat, recovering=True)
+    finally:
+        dj.leases.unmark_active(dj.JOBS_DIR, job["id"])
+
+
+def recover_jobs(jobs, tg, default_chat, *, threads=None):
+    """Reuse existing worker slots for GitHub checks and any remaining steps."""
+    if threads is None:
+        loop_recovery.repair(jobs)
     dj = _dj()
     for job in dj.running_jobs(jobs):
         checkpoint = job.get("checkpoint")
@@ -203,6 +250,13 @@ def recover_jobs(jobs, tg, default_chat):
         if "checkpoint" in job or target:
             recover_interrupted(job, tg, default_chat, "migration_refused",
                                 "the legacy job wait could not be verified. Its worktree was kept.")
+            continue
+        if "loop_state" in job:
+            if threads is None:
+                recover_loop(job, tg, default_chat)
+            else:
+                dj.leases.mark_active(dj.JOBS_DIR, job["id"])
+                threads[job["id"]] = spawn(job, tg, default_chat, recovering=True)
             continue
         recover_interrupted(job, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
     if problem := turn_record.migrate_job({}):
@@ -233,10 +287,11 @@ def main():
     tg, default_chat = dj.notice_channel()
     rejected = set()
     threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
-    recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
     threads, restart = {}, False
+    recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat, threads=threads)
     dependencies = DependencyPoll()
+    repair_thread, repair_due = None, 0
 
     AWAKE.set()
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
@@ -264,6 +319,13 @@ def main():
             claimed = job and not refused and dj.claim(job, locked=True)
         if not restart:
             dependencies.tick(jobs)
+            if time.monotonic() >= repair_due and not (repair_thread and repair_thread.is_alive()):
+                pending = [j for j in jobs if j["id"] not in threads and loop_recovery.pending(j)]
+                if pending:
+                    repair_thread = threading.Thread(target=loop_recovery.repair, args=(pending,),
+                                                     name="job-facts", daemon=True)
+                    repair_thread.start()
+                repair_due = time.monotonic() + 60
         announce(released, tg, default_chat)  # after the lock: a chat send mustn't hold up the queue
         if refused:
             continue

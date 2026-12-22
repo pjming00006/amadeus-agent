@@ -158,8 +158,10 @@ details root writes and how readers take them.
   each id once (`loop_events.loop_facts()`). A push carries the job queued or running on the PR, a ready
   `opened` when the PR was first seen already ready. The bridge's producer state
   (`~/.local/state/remote-agent/loop-facts.json`, the last head, draft flag and state per PR) moves on only once a
-  PR's facts are in the log, so a failed write is tried again on the next scan; the worker keeps a failed job fact
-  until its next step (then logged and traced as `pr_sync.fact` / `dev_job.fact`).
+  PR's facts are in the log. The next scan retries a failed write. The worker retries job facts at the next step.
+  A terminal save includes a pending marker until root acknowledges the facts and finish. The worker
+  [checks pending records and interrupted jobs](dev-jobs.md#background-dev-jobs) against root's report digest.
+  Root records the finish once per job. Readers also deduplicate by `finish:ID` if an acknowledgement is lost.
 - **Readers.** A Subscription reads the facts after its cursor (`pr_sub_feed.py`, see
   [Subscriptions](pr-subscriptions.md#events)); `activity --repo NAME --pr N` lists every line about one PR,
   including the lines of jobs linked to it (`loop_events.about_pr()`: a job line naming the PR or a `job_pr`
@@ -168,7 +170,9 @@ details root writes and how readers take them.
   job's `review_reports`, which keeps every round (a later round never drops an earlier one), `step(job, round,
   head)` from its `step_reports` (each published step's summary and check), and `reviews(job)`, the latest full
   round and later merge reviews, for a job's result. There is no other copy: a `review_completed` fact carries the
-  job, round and reviewed head, not the findings.
+  job, round and reviewed head. Its `review_status` records `published` or `local` (publication unconfirmed).
+  The `final_` prefix groups the review with the Subscription’s job result. The review keeps its own
+  verdict even when the job fails.
 - **Best effort.** A line root can't write (sudo unavailable, a refusal, or root's own write failing: `note job`
   and `note sub` then exit 1, keeping the queued or active mark they set) or content that's gone never stops a job,
   a delivery or a turn: it is logged and traced (`dev_job.activity`, `pr_sub.note`, `dev_job.content`,

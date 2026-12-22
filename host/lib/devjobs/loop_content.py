@@ -6,7 +6,7 @@ reviews(job)               the latest full review and any merge review after it 
                            older jobs: their last digest (review_history / decision.history), legacy=True
 report(job_id, rnd, head)  one round's full report ({"round", "head", "verdict", "findings", ...}), or None
 step(job_id, rnd, head)    one published step ({"round", "stage", "head", "summary", "check", "check_fix"}) from
-                           job["step_reports"] (pr_subscriptions.job_progress keeps every step), or None
+                           job["step_reports"] (add_step keeps every published step), or None
 summary(job)               {"outcome", "round", "findings"} of a job's result (codes and counts only)
 
 A job keeps every round's report (a review never drops an earlier round), so a delivery that comes after the
@@ -57,6 +57,15 @@ def _missing(job_id, what, rnd, reason, trace_id):
     log(f"job {job_id}: no {what} for round {rnd} ({reason})")
     tracing.write_action("dev_job", "dev_job.content", "error", reason, tracing.valid_trace_id(trace_id),
                          job_id=job_id if isinstance(job_id, str) else None)
+
+
+def add_step(job, head, *, fix_round=None, summary=None, check=None, check_fix=None):
+    report = {"round": fix_round, "stage": "dev" if fix_round is None else "fix", "head": head,
+              "summary": summary, "check": check}
+    if check_fix:
+        report["check_fix"] = check_fix
+    job.setdefault("step_reports", []).append(report)
+    return report
 
 
 def step(job_id, rnd, head, *, trace_id=None, job=None):

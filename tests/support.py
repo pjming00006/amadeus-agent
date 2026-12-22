@@ -468,10 +468,19 @@ turn_record.migrate_job = _migrate_job
 
 # Worker commands normally use sudo. Keep their state in memory for offline runner tests.
 _real_root = turn_record._root
-JOB_CONTROLS, JOB_REVIEWS = {}, {}
+JOB_CONTROLS, JOB_REVIEWS, JOB_BOUNDARIES = {}, {}, {}
 
 
 def _worker_root(argv, data, run=None, trace_id=None):
+    if argv == ["boundary", "job"]:
+        key, stage = (data["id"], data["trace_id"]), data["stage"]
+        digest, reports = JOB_BOUNDARIES.get(key, (None, None))
+        if ((stage in ("take", "verify") and reports != data["reports"])
+                or (stage == "take" and digest != data["digest"])):
+            return None, "no matching boundary", True
+        if stage != "verify":
+            JOB_BOUNDARIES[key] = (data["digest"] if stage == "arm" else None, data["reports"])
+        return "", None, False
     if argv == ["review", "job"]:
         key = data["pr_key"]
         if data["record"]:

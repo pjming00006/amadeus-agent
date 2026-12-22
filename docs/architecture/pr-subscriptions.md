@@ -74,9 +74,9 @@ failed, with a try count) and its binding and push accounting.
   draft to ready (`pr_ready`; `opened` when first seen ready), merged or closed. Then it updates each live
   Subscription's binding and root's observation.
 - The dev-job worker logs `dev_completed` after opening the PR and after each published fix (its summary, check
-  result and commit go into the job's `step_reports`), `review_completed` before it starts another fix (round,
-  verdict, reviewed commit and finding count; the findings stay in `review_reports`) and `job_pr` when the job
-  opens or adopts its PR. A job's result is its `job finish` line. A successful edit to the PR description counts
+  result and commit go into the job's `step_reports`). Each PR review gets a `review_completed` fact with its
+  round, verdict, reviewed commit, publication status and finding count. Findings stay in `review_reports`.
+  The worker logs `job_pr` when it opens or adopts the PR. A job's result is its `job finish` line. A successful edit to the PR description counts
   even when the commit stays the same. A check fix goes with the step it fixed. If another PR holds a lease, the
   parent job reports the fix once it pushes to its existing PR. The worker never waits for a delivery or reply.
 - **Matching.** A PR fact counts for a Subscription by repo and pinned PR, after the scan that pinned it (that
@@ -104,7 +104,9 @@ failed, with a try count) and its binding and push accounting.
   times. The same fact written or read twice is one fact, and a job's result is delivered once.
 - The bridge checks the saved job and PR binding before resuming the conversation. It uses the fact's step even
   if the next fix has changed the PR description or a later review has been added to the job's reports.
-  If the job's record is gone, a `review_completed` fact is still delivered when the Subscription and the PR it
+  Reviews marked `final_published` or `final_local` travel only with the job result, even when the two facts
+  arrive in different polls or in reverse order. Neither fact can request another review.
+  If the job's record is gone, a progress review is still delivered when the Subscription and the PR it
   names can be verified, and the prompt says the findings aren't available (logged and traced as
   `dev_job.content`). Progress cannot request a review, control the job or count as delivery of the final result.
 - A job result (approval, findings or failure) produces one event. A failed job's event replaces the

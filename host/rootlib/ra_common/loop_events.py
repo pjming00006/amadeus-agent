@@ -172,6 +172,11 @@ def checked_fact(req, kept_job=None):
         return None, "head" if head is None else "verdict"
     if kind == "review_completed" and (head is None or "round" not in meta):
         return None, "head" if head is None else "round"
+    status = req.get("review_status")
+    if status is not None:
+        if kind != "review_completed" or status not in ("published", "local", "final_published", "final_local"):
+            return None, "review_status"
+        out["review_status"] = status
     out.update(head=head, **meta)
     return out, None
 
@@ -184,6 +189,7 @@ def fact_details(fields, fid, kept_job, trace_id):
     details = {"fact": fid, **(job_origin(job) if job else {}), "repo": fields.get("repo") or repo_of(job),
                "pr": fields["pr"], "head": fields.get("head"), "job": None if job else fields.get("job"),
                "round": fields.get("round"), "verdict": fields.get("verdict"), "findings": fields.get("findings"),
+               "review_status": fields.get("review_status"),
                "opened": fields.get("opened"), "producer": agent if signed.NAME_PART(agent) else None,
                "trace_id": trace_id}
     return {k: v for k, v in details.items() if v is not None}
@@ -204,6 +210,8 @@ def fact(ev):
            "verdict": d.get("verdict") if d.get("verdict") in VERDICTS else None, "findings": count(d.get("findings")),
            "opened": d.get("opened") is True, "producer": d.get("producer"),
            "trace_id": d.get("trace_id")}
+    if action == "review_completed" and d.get("review_status"):
+        out["review_status"] = d["review_status"]
     if not (out["pr"] and isinstance(out["repo"], str)) or out["id"] != fact_id(
             action, out["repo"], out["pr"], out["head"], job, out["round"]):
         return None

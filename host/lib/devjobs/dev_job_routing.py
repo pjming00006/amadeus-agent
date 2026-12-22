@@ -78,6 +78,7 @@ class RouteSteps:
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
         self.route_pending = bool(self.route_id or job.get("expected_head"))
+        self.resume_profile = None
 
     @host_config.turn_settings()
     def agent_turn(self, session, text, workdir, rules, readonly=False):
@@ -156,6 +157,10 @@ class RouteSteps:
                 else:
                     candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, profiles=profiles,
                                                       fresh=False)
+                if self.resume_profile:
+                    candidates = tuple(sel for sel in candidates if sel.candidate.id == self.resume_profile)
+                    if not candidates:
+                        self.fail("The selected job profile is no longer available.")
             except (Failed, job_routes.RouteError) as e:
                 job_routes.record(None, "refused", "rules_unreadable", trace_id, "dev_job", kind="dev",
                                   candidate=self.route_id, mode=mode, **meta)

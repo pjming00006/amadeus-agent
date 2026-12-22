@@ -67,7 +67,7 @@ from chat.chat_reply import parse_reply
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
 import host_config  # same directory
 from tracing import tracing
-from devjobs import dev_job_cards, dev_job_gates, dev_job_git, loop_controller
+from devjobs import dev_job_cards, dev_job_gates, dev_job_git, loop_controller, loop_recovery
 from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, immediate_stop, job_action,  # noqa: F401
@@ -350,11 +350,11 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         # the PR client, the last PR description and review result.
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
-        self.review_session = None
+        self.last_comment = self.review_session = None
         self.unread_patches = []
         self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
-        self.pending_fix = None  # a checked fix may publish through defer_for_pr instead of publish_fix
+        self.pending_step = None  # a checked fix may publish through defer_for_pr instead of publish_fix
         self.pending_review = False  # the last review normally travels with the job result
         self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)
         self.followup_findings = []
@@ -551,8 +551,12 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         pr = self.prepare(cont)
         self.tell("started", ("Repo", job["repo"]), ("Branch", self.branch),
                   ("Continues", continues_label(cont) if cont else None))
-        last_comment = result = None
         self.loop = self.loop.refresh(job)
+        loop_recovery.save(self, "started")
+        return self.run_steps(pr)
+
+    def run_steps(self, pr=None, result=None):
+        job = self.job
         while True:
             step = self.loop.step
             if step.action == "review_only":
@@ -561,7 +565,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 self.begin_continuation(pr)
                 return self.run_sync_job()
             if step.action in ("continue", "resume"):
-                last_comment = self.begin_continuation(pr)
+                self.last_comment = self.begin_continuation(pr)
                 prior = self.open_review() if self.pr_number and step.action == "continue" else None
                 head = self._git(self.dev_dir, "rev-parse", "HEAD")
                 self.loop = self.loop.refresh(job).complete(step, head=head,
@@ -569,17 +573,26 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 if self.loop.action == "fix":
                     self.update(previous_round=prior["published_round"])
                     result = {"summary": "Open findings from the previous review.", "findings": prior["open_findings"]}
+                    self.result = result
+                if self.pr_number:
+                    loop_recovery.save(self, "continued", resume=True)
+                    loop_recovery.take(job)
             elif step.action in ("dev", "fix"):
                 if step.action == "dev":
                     self.run_dev()
                 else:
-                    self.report_pending_review()
+                    self.report_pending_review(resume=True)
                     self.run_review_fix(step.round, self.summary, result)
                 self.loop = self.loop.complete(step, head=self._git(self.dev_dir, "rev-parse", "HEAD")).refresh(job)
+                if self.pending_step:
+                    self.report_published_step(resume=True)
+                elif self.pr_number:
+                    loop_recovery.save(self, "developed", resume=True)
+                    loop_recovery.take(job)
             elif step.action == "review":
                 if step.round == 1:
                     self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
-                result = self.review_round(last_comment)
+                result = self.review_round(self.last_comment)
             elif step.action == "final_check":
                 self.tell(f"review {step.round} approved", emoji="✅")
                 if not self.final_check():  # A final sync reports its own merge review.
@@ -589,6 +602,33 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 return self.loop.verdict, result
             else:
                 raise JobError("Unknown development step.")
+
+    def resume_steps(self):
+        """Continue a claimed boundary. A published review still needs its normal acceptance checks."""
+        job, result = self.job, self.result
+        stage = job["loop_state"]["stage"]
+        if stage == "settled":
+            return job["verdict"], result
+        if stage == "accepted":
+            if self.loop.kind == "review_only":
+                return self.finish_review_only(result)
+            if self.loop.action != "final_check":
+                self.finish_steps(after_review=True)
+        if stage == "published":
+            rnd = job["published_round"]
+            step = self.loop.step if self.loop.kind == "development" else None
+            self.phase = ("review", job.get("round", 0))
+            self.accept_review(step, rnd, result, job["review_commit"], self.recovered_pr)
+            if self.loop.kind == "review_only":
+                return self.finish_review_only(result)
+            if rnd == "merge":
+                if result["verdict"] != "approve":
+                    raise NeedsAttention("The reviewer found issues in the merge resolution.")
+                if self.refresh_conflicts():
+                    raise NeedsAttention("The base branch changed. Check the merge again.")
+                return "approve", result
+            self.finish_review(rnd, result)
+        return self.run_steps(result=result)
 
     def review_checkout(self):
         """A fresh checkout of the branch tip for the reviewer, so it can't see or keep dev leftovers."""
@@ -640,7 +680,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
             if not job.get("review_only"):
                 self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
-                self.report_published_fix()
+                self.report_published_step()
 
         retained_lease = self.deferred_lease(original_lease, holder)
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
@@ -659,12 +699,13 @@ def review_words(job):
     return f"approved after {job['round']} round{'s' if job['round'] != 1 else ''}"
 
 
-def run_job(job, tg, default_chat, *, legacy_holder=None):
+def run_job(job, tg, default_chat, *, legacy_holder=None, recovering=False):
     if not claim(job):
         return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
     runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
     continuation_id = None
+    keep_checkout = False
     try:
         try:
             if legacy_holder:
@@ -674,7 +715,20 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
                 if job.get("sync") and (sync := checkpoint.get("pending_sync")):
                     runner.pending_merge_review = dict(sync, head=checkpoint["head"])
                 raise leases.PRHeld(legacy_holder)
-            verdict, result = runner.run()
+            if recovering:
+                try:
+                    problem = loop_recovery.restore(runner)
+                except Cancelled:
+                    raise
+                except Exception:  # noqa: BLE001 (unavailable Git, credentials or GitHub)
+                    problem = "verification_failed"
+                if problem:
+                    job_action(job, "recovery", "error", problem)
+                    raise loop_recovery.UnverifiedStep(
+                        "Could not verify the interrupted step. Check the saved worktree and PR before continuing.")
+                verdict, result = runner.resume_steps()
+            else:
+                verdict, result = runner.run()
         except JobError as e:
             # Serialize a deadline or usage-limit salvage with the owner's last chance to cancel.
             if e.reason in ("timeout", "limited"):
@@ -692,8 +746,19 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             target = job.get("pr_url") or job.get("compare_url")
             published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
                                   and job.get("review_published"))
-            pr_details = runner.verify_pr("final") if published_approval else None
-            followups = runner.publish_followups(pr_details)
+            if recovering and job["loop_state"]["stage"] == "settled":
+                followups = job["followups"]
+            else:
+                pr_details = runner.verify_pr("final") if published_approval else None
+                followups = runner.publish_followups(pr_details)
+                if job.get("review_published"):
+                    job.update(verdict=verdict, followups=followups)
+                    loop_recovery.save(runner, "settled", resume=True)
+    except loop_recovery.UnverifiedStep as e:
+        keep_checkout = True
+        job["retry_facts"] = True
+        runner.end_loop("needs_attention", verdict="needs attention", attention=str(e))
+        runner.tell("needs attention", ("Reason", str(e)), ("Link", job.get("pr_url")), emoji="⚠️", terminal=True)
     except NeedsAttention as e:
         runner.finish_needs_attention(e)
     except Cancelled:
@@ -773,7 +838,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             job.pop("waiting", None)
             save_job(job)
         trace_job_timing(job)
-        if continuation_id and not legacy_holder:
+        if keep_checkout or (continuation_id and not legacy_holder):
             runner.logf.close()
         else:
             runner.cleanup()

@@ -235,7 +235,7 @@ def note_job(job_id, event, run=None, trace_id=None, **meta):
     return _json_answer(*_root(["note", "job"], req, run, trace_id))
 
 
-FACT_FIELDS = ("kind", "repo", "pr", "head", "job", "opened", "round", "verdict", "findings")
+FACT_FIELDS = ("kind", "repo", "pr", "head", "job", "opened", "round", "verdict", "findings", "review_status")
 
 
 def note_fact(kind, run=None, trace_id=None, **fields):
@@ -264,14 +264,30 @@ def control_job(job, rounds=None, *, take=False, stop_only=False, now_only=False
     return _json_answer(*_root(["take" if take else "control", "job"], req, trace_id=trace_id))
 
 
+def job_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def job_boundary(job, stage):
+    # Bind the entire execution snapshot, including the lease and controls. Report repair
+    # can still work after the next step starts or a Retry adds fields to a terminal job.
+    fields = ("id", "trace_id", "repo", "github_repo", "branch", "pr_number", "pr_url", "continues",
+              "review_reports", "step_reports", "progress_reviews", "status", "review_only", "sync",
+              "expected_repo", "expected_head", "chat_id", "continuation_id")
+    if job.get("status") != "running":
+        fields += ("finished", "verdict", "round", "review_published")
+    req = {"id": job["id"], "trace_id": job.get("trace_id"), "stage": stage,
+           "digest": job_digest({k: v for k, v in job.items() if k != "retry_facts"}),
+           "reports": job_digest([job.get(k) for k in fields])}
+    _, problem, refused = _root(["boundary", "job"], req, trace_id=job.get("trace_id"))
+    return problem, refused
+
+
 def review_evidence(job, *, record, trace_id):
     """Bind a worker-published review to its PR, checkout and exact structured findings."""
-    def digest(value):
-        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
     fields = ("id", "repo", "github_repo", "pr_number", "branch", "review_commit", "published_round", "open_findings")
-    req = {"id": job["id"], "record": record, "pr_key": digest([job["github_repo"].lower(), job["pr_number"]]),
-           "digest": digest([job.get(k) for k in fields])}
+    req = {"id": job["id"], "record": record, "pr_key": job_digest([job["github_repo"].lower(), job["pr_number"]]),
+           "digest": job_digest([job.get(k) for k in fields])}
     _, problem, _ = _root(["review", "job"], req, trace_id=trace_id)
     return problem is None
 

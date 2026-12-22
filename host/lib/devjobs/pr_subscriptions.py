@@ -554,6 +554,8 @@ def job_result(job):
         return "failed"
     if job.get("status") != "done" or str(job.get("verdict") or "").startswith("waiting for"):
         return None
+    if job_pr(job) and job.get("verdict") == "approve" and job.get("review_published") is False:
+        return "findings"
     return "approved" if job.get("verdict") in ("approve", "clean") else "findings"
 
 
@@ -664,7 +666,7 @@ def record_job_head(sub, job, head):
     return old, pushes
 
 
-def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check=None, check_fix=None):
+def job_progress(job, kind, *, dev_dir=None, report=None, **step):
     """Worker only. A published step (dev_completed: its summary and check kept in job["step_reports"], read with
     loop_content.step) or a finished review (review_completed: loop_content.report) becomes one fact, whether or not
     anything follows the PR. Never stops the job."""
@@ -672,25 +674,15 @@ def job_progress(job, kind, *, dev_dir=None, fix_round=None, summary=None, check
         if not job.get("pr_number"):
             return
         if kind == "dev_completed":
-            head = dev_jobs().git(dev_dir, "rev-parse", "HEAD")
-            if not SHA.fullmatch(head):
-                raise ValueError("missing step commit")
-            report = {"round": fix_round, "stage": "dev" if fix_round is None else "fix", "head": head,
-                      "summary": summary, "check": check}
-            if check_fix:
-                report["check_fix"] = check_fix
-            job["step_reports"] = [*(job.get("step_reports") or []), report]
-            dev_jobs().save_job(job)
-            fields = {"round": fix_round}
+            if report is None:
+                report = loop_content.add_step(job, dev_jobs().git(dev_dir, "rev-parse", "HEAD"), **step)
+                dev_jobs().save_job(job)
+            head, fields = report["head"], {"round": report["round"]}
         else:
-            # The findings stay in the job's record: the fact points at them (job, round, head; loop_content).
-            head = job["review_reports"][-1]["head"]
-            if not SHA.fullmatch(head):
-                raise ValueError("missing step commit")
-            summary_ = loop_content.summary(job)
-            rnd = summary_["round"] if summary_["round"] is not None else job["review_reports"][-1].get("round")
-            fields = {"round": rnd, "verdict": loop_events.verdict_code(summary_["outcome"]),
-                      "findings": summary_["findings"]}
+            fields = loop_facts.review_fields(report or job["review_reports"][-1])
+            head = fields.pop("head")
+        if not SHA.fullmatch(head):
+            raise ValueError("missing step commit")
         loop_facts.job_fact(job, kind, pr=job_pr(job), head=head, **fields)
         board_job(job, dict(fields, kind=kind, outcome=fields.get("verdict") and fields["verdict"].replace("_", " ")),
                   progress=True)
