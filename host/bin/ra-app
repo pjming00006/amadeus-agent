@@ -1995,7 +1995,9 @@ def private_page_ok(out, rule, extra):
     if not lines or len(lines) > limit + 1:
         return False
     end = lines.pop()
-    if end != "End of results" and (len(lines) != limit or not re.fullmatch(r"Next cursor " + prefix + r"[a-f0-9]{32}", end)):
+    # The Worker may stop a detail page early to stay under the page size. List continuations stay full.
+    full = 0 < len(lines) if detail else len(lines) == limit
+    if end != "End of results" and (not full or not re.fullmatch(r"Next cursor " + prefix + r"[a-f0-9]{32}", end)):
         return False
     return all(row.startswith("{") and row.endswith("}") for row in lines)
 
