@@ -858,7 +858,7 @@ ensure_swap() {
     mkswap "$SWAPFILE" >/dev/null
   fi
   grep -q "^$SWAPFILE " /etc/fstab || echo "$SWAPFILE none swap sw 0 0" >>/etc/fstab
-  swapon --show=NAME --noheadings | grep -qx "$SWAPFILE" || swapon "$SWAPFILE"
+  grep -qx "$SWAPFILE" <<<"$(swapon --show=NAME --noheadings)" || swapon "$SWAPFILE"
   # Swap only under real memory pressure.
   echo 'vm.swappiness=10' >/etc/sysctl.d/99-remote-agent-swap.conf
   sysctl -q -w vm.swappiness=10
@@ -1564,7 +1564,7 @@ cmd_idle_check() {
   if [ "$(bridge_turns)" -gt 0 ]; then last=$now; busy=1; fi
   # An app with secrets is running (sudo ra-app: a long sync, a venv build or an approved apply the
   # bridge started); its sandboxed transient units are named ra-app-<app>.run-<hex>.service or ra-app-<app>.build-<hex>.service.
-  if systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null | grep -q .; then
+  if [ -n "$(systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null)" ]; then
     last=$now; busy=1
   fi
   # A third-party repo is running in ra-sandbox (an I/O-bound install or a demo server can stay under

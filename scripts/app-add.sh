@@ -20,7 +20,7 @@ pubkey=$(grep '^ssh-ed25519' <<<"$out")
 [ -n "$repo" ] && [ -n "$pubkey" ] || { echo "error: unexpected answer from the host: $out" >&2; exit 1; }
 key_body=$(cut -d' ' -f1-2 <<<"$pubkey")
 
-if gh api "repos/$repo/keys" --jq '.[].key' | grep -qF "$key_body"; then
+if grep -qF "$key_body" <<<"$(gh api "repos/$repo/keys" --jq '.[].key')"; then
   echo "read-only deploy key already registered on $repo"
 else
   gh repo deploy-key add - --title "remote-agent ra-app $app (read-only)" -R "$repo" <<<"$pubkey"

@@ -77,13 +77,13 @@ case "$cmd" in
     ;;
   logs)
     unit=${3:-vllm}
-    lines=${4:-200}
+    count=${4:-200}
     [[ "$unit" =~ ^(vllm|setup|benchmark|idle)$ ]] || usage
-    [[ "$lines" =~ ^[0-9]{1,5}$ ]] || usage
+    [[ "$count" =~ ^[0-9]{1,5}$ ]] || usage
     # A finished setup's transient unit is gone ("Failed to open /run/systemd/transient/..."): its lines by name.
     run "if [ $unit = setup ] && ! systemctl is-active --quiet gpu-model-setup; then
-           journalctl SYSLOG_IDENTIFIER=setup.sh -n $lines --no-pager -o short-iso 2>&1 || true
-         else journalctl -u gpu-model-$unit -n $lines --no-pager -o short-iso 2>&1 || true; fi"
+           journalctl SYSLOG_IDENTIFIER=setup.sh -n $count --no-pager -o short-iso 2>&1 || true
+         else journalctl -u gpu-model-$unit -n $count --no-pager -o short-iso 2>&1 || true; fi"
     ;;
   *) usage ;;
 esac
