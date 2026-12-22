@@ -233,9 +233,19 @@ def end_without_pr(sub):
     if (not job or job.get("status") not in ("done", "cancelled", "failed") or core.job_pr(job)
             or (core.job_result(job) and job["id"] not in sub.get("jobs", []))):
         return
+    checked = {"job": job["id"], "status": job["status"]}
+    if sub.get("no_pr_checked") == checked:
+        return
     trace_id = feed.trace_for(f"ended:{job['id']}", sub["id"])
     kept, problem, _ = turn_record.verify_sub(sub["id"], trace_id=trace_id)
-    if problem or not terminal_without_pr(kept, job):
+    if problem:
+        return  # retry next poll
+    if not terminal_without_pr(kept, job):
+        # Root can already have a PR binding even when the local record has none.
+        with core.locked() as st:
+            record = st["subs"].get(sub["id"])
+            if core.live(record) and record["bind"].get("job") == job["id"]:
+                record["no_pr_checked"] = checked
         return
     ev = {"kind": "ended", "trace_id": trace_id, "job": job["id"]}
     core.trace("matched", "ok", None, trace_id, sub=sub["id"], event="ended", pr=None)

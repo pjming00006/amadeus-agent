@@ -1054,6 +1054,33 @@ class BindingTest(Base):
             with self.assertRaisesRegex(subs.Refused, "ended without a PR"):
                 self.subscribe({"job": jid})
 
+    def test_idle_polls_check_root_once_per_job_status_when_root_has_a_pin(self):
+        job = failed_job(status="running", pr_number=7)
+        sid = self.active(bind={"job": JOB})
+        self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+        self.tamper(sid, pr=None)  # only root still knows the PR
+        job.update(status="cancelled", pr_number=None)
+        dev_jobs.save_job(job)
+        with mock.patch.object(turn_record, "verify_sub", wraps=turn_record.verify_sub) as verify:
+            for i in range(4):
+                turns.tick(self.bridge, self.now + i)
+            verify.assert_called_once_with(sid, trace_id=mock.ANY)
+            job.update(status="done", verdict="waiting for #7")
+            dev_jobs.save_job(job)
+            turns.tick(self.bridge, self.now + 4)
+            self.assertEqual(verify.call_count, 2)
+        self.assertEqual(self.record(sid)["status"], "active")
+
+    def test_idle_poll_retries_a_temporary_root_error(self):
+        failed_job(status="queued")
+        sid = self.active(bind={"job": JOB})
+        job_queue.request_cancel(JOB)
+        with mock.patch.object(turn_record, "verify_sub", return_value=(None, "offline", False)):
+            turns.tick(self.bridge, self.now)
+        self.assertEqual(self.record(sid)["status"], "active")
+        turns.tick(self.bridge, self.now + 1)
+        self.assertEqual(self.record(sid)["ended"]["reason"], "no_pr")
+
     def test_root_refusal_before_claim_reports_failure_once_then_ends(self):
         job = failed_job(status="queued")
         sid = self.active(bind={"job": JOB})
@@ -2161,6 +2188,37 @@ class JobEventTest(Base):
         self.active()
         job = self.ended()
         self.assertEqual(job_failures.why_not(job, self.now), "a PR subscription reports it in its conversation")
+
+    def assert_investigation_queued(self, sid, job):
+        self.assertTrue(subs.covers(self.record(sid), job))
+        self.assertEqual(self.events(sid), [])
+        job_failures.report(job, now=self.now)
+        job_failures.tick(self.bridge, self.now)
+        self.assertEqual([item["body"].get(job_failures.KIND) for item in self.bridge.pending.values()],
+                         [{"job": job["id"]}])
+
+    def test_missing_finish_line_leaves_the_failure_for_investigation(self):
+        sid = self.active()
+        job = failed_job(pr_number=7)
+        subs.job_ended(job)  # the worker finished but root couldn't write the finish line
+        self.assert_investigation_queued(sid, job)
+
+    def test_branch_matched_after_finish_leaves_the_failure_for_investigation(self):
+        self.gh = FakeGitHub()
+        sid = self.active(bind={"branch": pr()["head"]["ref"]})
+        job = self.ended()
+        self.gh = FakeGitHub(pr())
+        self.rescan()
+        sub = self.record(sid)
+        self.assertEqual(sub["bound_at"]["fact"], f"finish:{job['id']}")
+        self.assertNotEqual(sub["cursor"], sub["bound_at"])
+        self.assert_investigation_queued(sid, job)
+
+    def test_subscription_created_after_finish_does_not_claim_an_older_failure(self):
+        job = self.ended()
+        sid = self.active()
+        self.assertEqual(self.record(sid)["cursor"]["fact"], f"finish:{job['id']}")
+        self.assert_investigation_queued(sid, job)
 
     def test_a_job_events_prompt_has_the_prs_context(self):
         self.active()

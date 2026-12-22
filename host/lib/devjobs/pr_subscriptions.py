@@ -720,14 +720,15 @@ def job_linked(job):
 
 
 def reported(job_id):
-    """An activated subscription owns the result, including one already delivered or left silent, and one it
-    follows that it hasn't read from the log yet."""
+    """A carded subscription has taken the result or can still read its finish line from the log."""
+    from devjobs import pr_sub_feed  # lazily: it imports this module
     try:
-        subs = list(snapshot().values())
-        if any(s.get("card") and job_id in (s.get("jobs") or []) for s in subs):
+        subs = [s for s in snapshot().values() if s.get("card")]
+        if any(job_id in (s.get("jobs") or []) for s in subs):
             return True
         job = job_failures().load(job_id)
-        return bool(job and job_result(job) and any(s.get("card") and covers(s, job) for s in subs))
+        return bool(job and job_result(job) and any(
+            covers(s, job) and pr_sub_feed.unread_finish(s, job) for s in subs))
     except Exception:  # noqa: BLE001
         return False
 

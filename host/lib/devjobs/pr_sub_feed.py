@@ -106,6 +106,16 @@ def matches(sub, f, job, links, order):
     return kind == "review_completed" and bool(pr) and pr == core.bound_pr(sub)
 
 
+def unread_finish(sub, job):
+    """Can the Feed still take this job's result? Check the same log positions as advance() without moving them."""
+    facts = loop_facts.read(since_of(sub))
+    for f in after(facts, cursor_of(sub)):
+        if f["kind"] == "job_finish" and f["job"] == job["id"]:
+            order = {fact["id"]: i for i, fact in enumerate(facts)}
+            return matches(sub, f, job, {}, order)  # job links are only used for missing records
+    return False
+
+
 def pr_event(sub, group, effects, replayed=()):
     """The event a group of one observation's PR facts makes for `sub`, with its accounting (module docstring)."""
     seen = sub.setdefault("seen", {}) or {}
