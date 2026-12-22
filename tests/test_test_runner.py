@@ -9,6 +9,9 @@ import textwrap
 import unittest
 from pathlib import Path
 
+import support  # noqa: F401 (host imports)
+from devjobs import ci_results
+
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "RA_TEST_SUMMARY "
 
@@ -106,7 +109,7 @@ class TestRunnerTest(unittest.TestCase):
         timings = report.pop("durations")
         self.assertEqual(report.pop("passed_tests"), ["test_one.Cases.test_pass"])
         self.assertEqual(report.pop("v"), 2)
-        self.assertEqual(report, {k: v for k, v in summary.items() if k != "v"})
+        self.assertEqual(report, {k: v for k, v in summary.items() if k not in {"v", "budget_s", "over_budget"}})
         self.assertEqual(summary["v"], 1)
         self.assertRegex(summary["started"], r"^\d{4}-\d\d-\d\dT.+Z$")
         self.assertEqual(summary["ran"], 1)
@@ -145,13 +148,39 @@ class TestRunnerTest(unittest.TestCase):
         line = run.stdout.splitlines()[-1]
         self.assertTrue(line.startswith(PREFIX))
         summary = json.loads(line[len(PREFIX):])
-        report = json.loads(self.results.read_text())
+        report = ci_results.parse_summary(self.results.read_bytes())
         self.assertEqual(summary["budget_s"], 5)
         expected = [{"id": f"test_times.Cases.{name}", "s": 6} for name in names]
         self.assertEqual(summary["over_budget"], expected)
-        self.assertEqual(report["over_budget"], expected)
+        self.assertEqual(report["slowest"], expected[:20])
+        self.assertEqual([{"id": k, "s": v} for k, v in report["durations"].items() if v > 5], expected)
         warnings = [line for line in run.stdout.splitlines() if line.startswith("Warning: ")]
         self.assertEqual(warnings, [f"Warning: {entry['id']} took 6 s (budget 5 s)" for entry in expected])
+
+    def test_collector_accepts_rounded_ties_and_preserves_failure(self):
+        self.write_module("test_tie", """
+            import __main__
+            import types
+            import unittest
+
+            # Only the second case exceeds the budget. Both serialize as 5 seconds.
+            ticks = iter([0, 0, 5, 5, 10.0000001, 10.0000001])
+            __main__.time = types.SimpleNamespace(perf_counter=ticks.__next__)
+            class Cases(unittest.TestCase):
+                def test_first(self):
+                    pass
+                def test_second(self):
+                    self.fail()
+        """)
+        run = self.run_command(sys.executable, "-m", "scripts.test_runner")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        _, summary = self.read_report(run.stdout)
+        report = ci_results.parse_summary(self.results.read_bytes())
+        first, second = "test_tie.Cases.test_first", "test_tie.Cases.test_second"
+        self.assertEqual(report["failed"], [second])
+        self.assertEqual(report["passed_tests"], [first])
+        self.assertEqual(report["slowest"], [{"id": first, "s": 5}, {"id": second, "s": 5}])
+        self.assertEqual(summary["over_budget"], [{"id": second, "s": 5}])
 
     def test_failure_keeps_console_and_exit_status(self):
         self.write_module("test_outcomes", """

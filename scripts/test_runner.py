@@ -83,10 +83,8 @@ class ReportingRunner(unittest.TextTestRunner):
         duration_s = round(time.perf_counter() - start, 6)
         elapsed = result.durations_by_id
         durations = {name: round(seconds, 6) for name, seconds in elapsed.items()}
-        ordered = sorted(elapsed, key=elapsed.get, reverse=True)
-        over_budget = [{"id": name, "s": durations[name]} for name in ordered if elapsed[name] > TEST_BUDGET_S]
+        ordered = sorted(durations, key=durations.get, reverse=True)
         summary = {
-            "v": 1,
             "started": started,
             "duration_s": duration_s,
             "ran": result.testsRun,
@@ -98,14 +96,15 @@ class ReportingRunner(unittest.TextTestRunner):
             "unexpected_successes": len(result.unexpectedSuccesses),
             "python": platform.python_version(),
             "slowest": [{"id": name, "s": durations[name]} for name in ordered[:LIST_LIMIT]],
-            "budget_s": TEST_BUDGET_S,
-            "over_budget": over_budget,
         }
         write_json(RESULTS, {**summary, "v": 2, "durations": durations, "passed_tests": result.passed_tests},
                    indent=2, unique_temp=True)
+        # Budget warnings belong only to the console. The collector checks the exact v2 file schema.
+        over_budget = [{"id": name, "s": durations[name]} for name in ordered if elapsed[name] > TEST_BUDGET_S]
         for entry in over_budget:
             self.stream.writeln(f"Warning: {entry['id']} took {entry['s']} s (budget {TEST_BUDGET_S} s)")
-        print("\n" + summary_line(summary), flush=True)
+        console = {"v": 1, **summary, "budget_s": TEST_BUDGET_S, "over_budget": over_budget}
+        print("\n" + summary_line(console), flush=True)
         return result
 
 

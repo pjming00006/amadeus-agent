@@ -41,9 +41,9 @@ The summary line uses schema version `v: 1`. The file uses `v: 2` and adds expli
   the fixture method appended.
 - `python` gives the Python version. `slowest` contains up to 20 entries sorted by elapsed time, each
   with a test `id` and seconds `s`.
-- `budget_s` is 5 seconds. `over_budget` lists every test that took longer, with the same `id` and
-  `s` fields. Each prints a warning without changing the exit code. Explain in the PR why any
-  new or changed test needs more time.
+- Only the summary line includes `budget_s` (5 seconds) and `over_budget`. The latter lists every
+  test that took longer, with the same `id` and `s` fields. Each prints a warning without changing
+  the exit code. Explain in the PR why any new or changed test needs more time.
 - The file also has `durations`, an object mapping each executed test's ID to seconds, including
   skipped cases. Timings cover each case's setup, test, teardown, and cleanup.
 - The file's `passed_tests` lists the IDs that unittest marked successful. Skipped cases, expected
