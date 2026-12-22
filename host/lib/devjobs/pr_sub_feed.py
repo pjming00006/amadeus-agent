@@ -248,8 +248,9 @@ def event_of(sub, facts):
         return ev
     by_id = {f["id"]: f for f in facts}
     primary = by_id.get(d.get("fact"))
-    if primary is None:
-        return None
+    if primary is None or primary.get("repo") not in (None, sub.get("repo")) or (
+            primary["kind"] in PR_FACTS and primary["pr"] != core.bound_pr(sub)):
+        return None  # gone, or (the record is the agent's to write) a fact about another PR
     if primary["kind"] in PR_FACTS:
         ev.update(kind=PR_FACTS[primary["kind"]], head=by_id.get((d.get("facts") or [None])[-1], primary)["head"])
     elif primary["kind"] in PROGRESS:
@@ -283,6 +284,8 @@ def next_delivery(sid, now=None):
     if not core.live(sub) or sub.get("status") != "active":
         return None
     facts = [] if core.queued(sub) else loop_facts.read(since_of(sub))
+    if not core.queued(sub) and not sub.get("replay") and not after(facts, cursor_of(sub)):
+        return None  # nothing new in the log
     effects = []
     with core.locked() as st:
         rec = st["subs"].get(sid)

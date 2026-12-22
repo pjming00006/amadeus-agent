@@ -7,8 +7,8 @@ tick() (the bridge's main thread, after every SQS poll): a "new" subscription ge
 "active", and a card that can't go out ends it. An ended one's card gets its reason and loses Revoke. An active one
 with a fact to deliver gets one "prsub" turn queued in root's chat (not while one of its turns is queued or running).
 run() (a bridge worker, turn_core.handle): the delivery counts one try first (one still pending after a restart is
-queued again, at most pr_sub_feed.MAX_TRIES times), its event is built from the facts, root's copy is read back again (the note, grant, chat and conversation come from it; a queued turn for
-another chat is skipped), the PR is read from GitHub (its author, title, description and head now), and the
+queued again, at most pr_sub_feed.MAX_TRIES times) and its event is built from the facts; root's copy is read back
+again (the note, grant, chat and conversation come from it; a queued turn for another chat is skipped), the PR is read from GitHub (its author, title, description and head now), and the
 subscribing conversation resumes without tools. Only the bridge's separate review command gets a prsub record
 with SUB/PR/HEAD, after a verified transition and an explicit request under pr.review.
 A reply of exactly NO_UPDATE sends nothing; any other goes out labeled "📡 #N · <event>"
