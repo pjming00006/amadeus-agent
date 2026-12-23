@@ -58,8 +58,11 @@ class SiteAppTest(ModuleTest):
         scripts = self.tmp / "scripts"
         scripts.mkdir(exist_ok=True)
         shutil.copy(ROOT / "scripts/app-secret.sh", scripts)
+        shutil.copy(ROOT / "scripts/dev-python.sh", scripts)
         if not (self.tmp / "host").exists():
             (self.tmp / "host").symlink_to(ROOT / "host")
+            (self.tmp / ".venv").symlink_to(ROOT / ".venv")
+            shutil.copy(ROOT / ".python-version", self.tmp)
         ssm = scripts / "ssm-exec.sh"
         ssm.write_text('#!/bin/sh\ncase "$4" in *--transfer-key) echo "$PUBLIC" ;; *) echo "$4" >>commands ;; esac\n')
         ssm.chmod(0o700)

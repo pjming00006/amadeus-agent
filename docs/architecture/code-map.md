@@ -581,6 +581,7 @@ docs/setup/<feature>.md     setup and usage guides, indexed from README.md (keep
                             start, links); a new feature gets its own file + one README line
                             tests/test_markdown_links.py: every relative Markdown link and #anchor must resolve
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
+scripts/dev-python.sh       finds Python for setup and checks .venv and the CI runner against .python-version
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, gpu-key.sh (box -> gateway key, sealed), chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
                             command on the host

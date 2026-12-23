@@ -7,6 +7,7 @@
 # command history. Root checks the tag, the name against the manifest, size and JSON, and stores it.
 # Usage: app-secret.sh <aws-cli> <region> <instance-id> <app> <name> <file>
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 id=$3 app=$4 name=$5 file=$6
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
@@ -15,7 +16,7 @@ export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls
 [ -f "$file" ] || { echo "error: FILE '$file' doesn't exist" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 
-python3 -IB - "$here" "$aws" "$region" "$id" "$app" "$name" "$file" <<'PY'
+"$python" -IB - "$here" "$aws" "$region" "$id" "$app" "$name" "$file" <<'PY'
 import importlib.machinery, importlib.util, secrets, subprocess, sys
 
 here, aws, region, iid, app, name, file = sys.argv[1:]

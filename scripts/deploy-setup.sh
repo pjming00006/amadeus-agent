@@ -10,6 +10,7 @@
 #                       laptop: Telegram /deploy then checks from there (it refuses while main lacks last-sha)
 # Usage: deploy-setup.sh <aws-cli> <region> <ssm-prefix> key|sync|allow|mark [flag|sha...]
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 prefix=$3 cmd=${4:-} flag=${5:-}
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
@@ -26,7 +27,7 @@ deployer_tfvars=terraform/envs/deployer/terraform.tfvars
 put_secure() {
   local name=$1 tmp rc=0
   tmp=$(umask 077; mktemp)
-  python3 -c 'import json,sys; print(json.dumps({"Name": sys.argv[1], "Type": "SecureString", "Overwrite": True, "Value": sys.stdin.read()}))' \
+  "$python" -c 'import json,sys; print(json.dumps({"Name": sys.argv[1], "Type": "SecureString", "Overwrite": True, "Value": sys.stdin.read()}))' \
     "$prefix/$name" >"$tmp"
   "$aws" --region "$region" ssm put-parameter --cli-input-json "file://$tmp" >/dev/null || rc=$?
   rm -f "$tmp"

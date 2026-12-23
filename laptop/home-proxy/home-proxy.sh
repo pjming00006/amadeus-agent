@@ -13,7 +13,9 @@ label=com.remote-agent.home-proxy
 app="$HOME/Library/Application Support/remote-agent-home-proxy"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/remote-agent-home-proxy.log"
-python=${PYTHON:-/usr/bin/python3}
+case ${1:-} in
+  install|status) python=$("$here/../../scripts/dev-python.sh") ;;
+esac
 domain="gui/$(id -u)"
 
 [ "$(uname -s)" = Darwin ] || { echo "error: run this on the Mac that runs the home proxy" >&2; exit 1; }
@@ -21,8 +23,6 @@ domain="gui/$(id -u)"
 case "${1:-}" in
   install)
     [ -f "$app/config.json" ] || { echo "error: no config yet: run make home-line-setup first (README: Home line)" >&2; exit 1; }
-    "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
-      { echo "error: $python is missing or older than 3.9 (xcode-select --install, or PYTHON=/path/to/python3)" >&2; exit 1; }
     install -d -m 700 "$app"
     install -m 644 "$here/home_proxy.py" "$here/../../host/lib/sandbox_net.py" "$app/"
     install -d -m 755 "$(dirname "$plist")" "$(dirname "$log")"

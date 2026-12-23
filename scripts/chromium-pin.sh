@@ -7,8 +7,9 @@
 # both copies have the same sha256, and writes the URLs and sha256s into host/mcp/servers/browser/server.json (the
 # one place the version is pinned). Then update the date and version in its "source.verified" note and in
 # docs/MCP.md ("Browser"), run `make validate`, merge and /deploy. Nothing on the host changes until then.
-# Runs on the laptop or the agent host (needs curl and python3, no AWS).
+# Runs on the laptop or the agent host (needs curl and make dev-code, no AWS).
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 cd "$(dirname "$0")/.."
 version=${1:-}
@@ -33,7 +34,7 @@ pin() { # pin DOWNLOAD_NAME ZIP_NAME
     echo "Playwright's CDN has no copy of $zip $version (only the Chrome for Testing one is checked)."
   fi
   rm -f "$tmp/google.zip" "$tmp/playwright.zip"
-  python3 -I - "$json" "$name" "$google" "$sha" <<'EOF'
+  "$python" -I - "$json" "$name" "$google" "$sha" <<'EOF'
 import json, sys
 path, name, url, sha = sys.argv[1:]
 text = open(path).read()

@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
-"""Is the browser MCP server's Chrome Headless Shell pin behind the latest stable Chrome for Testing?
+#!/bin/sh
+# Direct execution checks .venv first. Python reads this shell block as a string.
+""":"
+exec "$(dirname "$0")/dev-python.sh" --run "$0" "$@"
+":"""
+__doc__ = """Is the browser MCP server's Chrome Headless Shell pin behind the latest stable Chrome for Testing?
 
     scripts/chrome-pin-check.py [--github-output FILE] [--issue-body FILE]
 

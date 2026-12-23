@@ -39,11 +39,14 @@ class ValidateStepTest(unittest.TestCase):
             shutil.copy2(ROOT / "Makefile", checkout)
             (checkout / "scripts").mkdir()
             shutil.copy2(ROOT / "scripts/validate-step.sh", checkout / "scripts")
+            shutil.copy2(ROOT / "scripts/dev-python.sh", checkout / "scripts")
+            shutil.copy2(ROOT / ".python-version", checkout)
             python = checkout / ".venv/bin/python"
             python.parent.mkdir(parents=True)
             python.write_text(
                 "#!/bin/sh\n"
                 'case "$*" in\n'
+                '  "-I -S -c "*) cat .python-version ;;\n'
                 '  "-m py_compile") exit 0 ;;\n'
                 '  "-m scripts.test_runner")\n'
                 "    printf '%s\\n' 'test progress' 'Ran 42 tests in 0.1s' >&2\n"

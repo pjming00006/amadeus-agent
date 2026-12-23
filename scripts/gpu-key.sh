@@ -13,13 +13,14 @@
 # history). The box must be running (sudo ra-gpu start --wait on the host, or the EC2 console).
 # Usage: gpu-key.sh <aws-cli> <region> <host-instance-id> <gpu-instance-id>
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 host_id=$3 box_id=$4
 export AWS_PAGER=""
 [[ "$box_id" =~ ^i-[0-9a-f]{8,17}$ ]] || { echo "error: not an instance id: '$box_id'" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 
-python3 -I - "$here" "$aws" "$region" "$host_id" "$box_id" <<'PY'
+"$python" -I - "$here" "$aws" "$region" "$host_id" "$box_id" <<'PY'
 import base64, re, subprocess, sys
 
 here, aws, region, host_id, box_id = sys.argv[1:]

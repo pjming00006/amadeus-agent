@@ -8,6 +8,7 @@
 # The key comes from FILE, or is asked for here (hidden) when FILE is empty.
 # Usage: gateway-secret.sh <aws-cli> <region> <instance-id> <name> [file]
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 id=$3 name=$4 file=${5:-}
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
@@ -22,7 +23,7 @@ else
 fi
 [ -n "$value" ] || { echo "error: empty key" >&2; exit 1; }
 
-GATEWAY_SECRET=$value python3 -I - "$here" "$aws" "$region" "$id" "$name" <<'PY'
+GATEWAY_SECRET=$value "$python" -I - "$here" "$aws" "$region" "$id" "$name" <<'PY'
 import os, subprocess, sys
 
 here, aws, region, iid, name = sys.argv[1:]

@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
-"""Pins for the GPU model box (laptop or agent host; stdlib, plus uv for `lock`).
+#!/bin/sh
+# Direct execution checks .venv first. Python reads this shell block as a string.
+""":"
+exec "$(dirname "$0")/../dev-python.sh" --run "$0" "$@"
+":"""
+__doc__ = """Pins for the GPU model box (laptop or agent host; stdlib, plus uv for `lock`).
 
   scripts/gpu-model/pins.py model REPO [REVISION] [--vllm-arg=ARG ...]
       Writes scripts/gpu-model/models/<org>--<name>.json: the full commit sha, every file's size and

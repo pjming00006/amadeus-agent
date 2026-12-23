@@ -35,10 +35,30 @@ cd "$(dirname "$0")/.."
 VENV=.venv
 BIN=$VENV/bin
 
-python3 -m venv "$VENV"
+if ! scripts/dev-python.sh >/dev/null 2>&1; then
+  bootstrap=$(scripts/dev-python.sh --find)
+  # A worktree can link to another checkout's environment. Never clear its contents.
+  if [ -L "$VENV" ]; then
+    rm "$VENV"
+  elif [ -d "$VENV" ]; then
+    # Remove the old interpreter, packages and generated entry points. Keep the
+    # standalone tools and the links into aws-cli/ even on a code-only rebuild.
+    rm -rf "${VENV:?}"/{lib,lib64,include,pyvenv.cfg}
+    if [ -L "$BIN" ]; then rm "$BIN"; fi
+    for entry in "$BIN"/*; do
+      case ${entry##*/} in
+        terraform|session-manager-plugin|aws|aws_completer) continue ;;
+      esac
+      rm -rf "$entry"
+    done
+  fi
+  "$bootstrap" -I -m venv "$VENV"
+fi
+python=$(scripts/dev-python.sh)
 # --code-only keeps the pip that venv bootstrapped: only the pinned requirements are fetched.
-[ "$code_only" = 1 ] || "$BIN/python" -m pip install --quiet --upgrade pip
-"$BIN/pip" install --quiet -r requirements-dev.txt
+"$python" -m pip --version >/dev/null 2>&1 || "$python" -m ensurepip
+[ "$code_only" = 1 ] || "$python" -m pip install --quiet --upgrade pip
+"$python" -m pip install --quiet -r requirements-dev.txt
 
 if [ "$code_only" = 1 ]; then
   echo
@@ -50,9 +70,9 @@ if [ "$code_only" = 1 ]; then
 fi
 
 # AWS CLI v1 came from pip before v2; remove it so its bin/aws doesn't shadow (or later delete) v2's link.
-if "$BIN/pip" show --quiet awscli >/dev/null 2>&1; then
+if "$python" -m pip show --quiet awscli >/dev/null 2>&1; then
   echo "removing pip AWS CLI v1"
-  "$BIN/pip" uninstall --quiet -y awscli
+  "$python" -m pip uninstall --quiet -y awscli
 fi
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')

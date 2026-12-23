@@ -14,7 +14,9 @@ label=com.remote-agent.agent-browser
 app="$HOME/Library/Application Support/remote-agent-agent-browser"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/remote-agent-agent-browser.log"
-python=${PYTHON:-/usr/bin/python3}
+case ${1:-} in
+  install|status) python=$("$here/../../scripts/dev-python.sh") ;;
+esac
 domain="gui/$(id -u)"
 files=(agent_browser.py home_proxy.py sandbox_net.py web_rules.py)
 
@@ -23,8 +25,6 @@ files=(agent_browser.py home_proxy.py sandbox_net.py web_rules.py)
 case "${1:-}" in
   install)
     [ -f "$app/config.json" ] || { echo "error: no config yet: run make home-line-setup first (docs/setup/laptop-browser.md)" >&2; exit 1; }
-    "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
-      { echo "error: $python is missing or older than 3.9 (xcode-select --install, or PYTHON=/path/to/python3)" >&2; exit 1; }
     [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ] ||
       echo "warning: Google Chrome isn't in /Applications; install it (the agent browser uses its own profile, not yours)"
     install -d -m 700 "$app"

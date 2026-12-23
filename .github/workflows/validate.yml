@@ -33,9 +33,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Get Python version
+      - name: Check the runner Python version
         id: python
-        run: python3 -c 'import platform; print("version=" + platform.python_version())' >> "$GITHUB_OUTPUT"
+        run: |
+          ./scripts/dev-python.sh --check-runner
+          python3 -c 'import platform; print("version=" + platform.python_version())' >> "$GITHUB_OUTPUT"
       # Own key prefix: this .venv holds only the Python packages, so it never shares a cache with a full make dev.
       - name: Cache Python dev tools (.venv)
         id: dev-tools
@@ -46,7 +48,7 @@ jobs:
           path: .venv
           key: >-
             dev-code-ubuntu-24.04-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{
-            hashFiles('Makefile', 'scripts/dev-setup.sh', 'requirements-dev.txt') }}
+            hashFiles('Makefile', 'scripts/dev-setup.sh', 'scripts/dev-python.sh', '.python-version', 'requirements-dev.txt') }}
       - name: Python dev tools (.venv)
         if: steps.dev-tools.outputs.cache-hit != 'true'
         run: make dev-code

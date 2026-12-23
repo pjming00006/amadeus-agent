@@ -1,6 +1,8 @@
 # Testing
 
-Run `make dev` once to install the pinned tools. Use `make test` for the offline Python suite.
+Run `make dev` once to install the pinned tools. The validate workflow checks the runner's
+`python3` against [`.python-version`](../../.python-version) before restoring the cached environment.
+Use `make test` for the offline Python suite.
 Without Terraform, `make dev-code` installs only the Python packages, which is enough for `make test` and
 `make validate-code`.
 To run only the tests you need while editing, pass one or more paths, modules, classes, or methods.

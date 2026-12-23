@@ -13,6 +13,7 @@
 #
 # Usage: email-approval-key.sh <aws-cli> <region> <instance-id> <wake-secrets-prefix>
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 id=$3 prefix=$4
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
@@ -21,7 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 tmp=$(umask 077; mktemp)
 trap 'rm -f "$tmp"' EXIT
-python3 -I - "$here" "$aws" "$region" "$id" "$prefix/email-approval-key" "$tmp" <<'PY'
+"$python" -I - "$here" "$aws" "$region" "$id" "$prefix/email-approval-key" "$tmp" <<'PY'
 import importlib.machinery, importlib.util, json, subprocess, sys
 
 here, aws, region, iid, name, out = sys.argv[1:]
