@@ -105,7 +105,7 @@ wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update f
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 host/rootlib/ra_common/loop_events.py  dev job and Subscription lines in the activity log: the details root writes
                                 (ra-turn note job|sub, end sub, check job) and the Feed's reading of them
-host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review), set at creation.
+host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review, loop.extend), set at creation.
                                 Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
@@ -132,6 +132,7 @@ host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conve
 host/lib/prompts/pr-subscription.md  a read-only PR Subscription Feed turn: -facts.md (note, PR, event, compare
                             range), -data.md (untrusted PR text and findings)
 host/lib/prompts/pr-subscription-review.md  the exact reply offered only for an eligible pr.review event
+host/lib/prompts/pr-subscription-extend.md  the EXTEND_LOOP choice offered only for an eligible loop.extend event
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone

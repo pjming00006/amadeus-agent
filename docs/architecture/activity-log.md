@@ -35,7 +35,9 @@ flowchart LR
     actor `system`, once per run) and the stop asked at the host's power-off;
   - `ra-turn` (root) for [Subscriptions](pr-subscriptions.md): `github subscribe` (started) and `unsubscribe`
     (cancelled or done, with the reason), `github pr_review` (started, request id the review job's id) when it signs
-    a review under the `pr.review` grant, and `github pr_event` lines the chat bridge asks for (`sudo ra-turn note
+    a review under the `pr.review` grant, `github loop_extend` (started, request id the new job's id; details
+    `sub`, `pr`, `grant`, `job` (the job it continues), `rounds`, `trace_id`) when it signs a continuation under
+    the `loop.extend` grant, and `github pr_event` lines the chat bridge asks for (`sudo ra-turn note
     sub`, the bridge's main process only): `started` when an event matches, `noop` for a push kept while a job runs,
     a silent `NO_UPDATE` or a skipped turn, `sent`, `failed`, `done` for a notice (event `subscribed`: the card went
     out); request id the Subscription's id, details fixed codes, ids and counts only (`event`, `step`, `reason`,

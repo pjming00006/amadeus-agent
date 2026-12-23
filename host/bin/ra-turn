@@ -9,8 +9,10 @@ only what that turn may ask for (ra_common/signed.py).
                                  correspondent's email); ORIGIN (peer_mail only): CHAT/CONV/ACCOUNT/AGENT of the
                                  conversation it runs in, what ra-email records for a peer draft proposed there;
                                  TASK (task, followup, checkin): the firing task's id, signed as origin_task;
-                                 SUB/PR/HEAD (prsub, the bridge's separate review command): the subscription,
-                                 PR and head SHA whose pr.review grant the turn may use (sign job: once per head).
+                                 SUB/PR/HEAD (prsub, the bridge's separate review or loop extension command):
+                                 the subscription, PR and head SHA whose pr.review grant the turn may use (sign
+                                 job: once per head), or whose loop.extend grant may continue the loop that ended
+                                 at that head (once per subscription).
                                  decision (a deploy decision turn) is recorded only so a PR subscription can't be
                                  set from it. For owner_text the bridge supplies SETTING/VALUE/DATE/ORDER
                                  for the exact display preference the owner requested.
@@ -18,7 +20,8 @@ only what that turn may ask for (ra_common/signed.py).
   sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
                                  wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
                                  followup/move in a follow-up's run
-  sudo ra-turn sign job          a new job's record -> its stamp. Owner chat, bridge taps or a granted PR review only.
+  sudo ra-turn sign job          a new job's record -> its stamp. Owner chat, bridge taps, a granted PR review or a
+                                 granted loop extension only.
                                  Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
   sudo ra-turn control job       authorize a stop or replace the remaining rounds from the owner's chat turn
   sudo ra-turn take job          the worker checks for a stop or takes a pending round change once
@@ -27,7 +30,8 @@ only what that turn may ask for (ra_common/signed.py).
   sudo ra-turn sign sub          pr-sub subscribe / agent-dev start --subscribe: a new PR subscription (JSON on stdin)
                                  -> root's signed copy, kept in SECRETS_DIR/pr-subscriptions/<id>.json (the one that
                                  counts). Only from the owner's own chat turn (no recorded kind, a quiet one
-                                 included, under a chat bridge turn)
+                                 included, under a chat bridge turn). With loop.extend, root reads the owner's
+                                 dev_review_rounds now and signs it as the grant's limit
   sudo ra-turn verify sub        the chat bridge, before a subscription's FYI card or event turn ({"id"} on stdin):
                                  root's copy while it is valid and not ended, else refused (3).
                                  With "ended": true, return only the closure and its chat for the card edit.
@@ -158,6 +162,7 @@ KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
 CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
 CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
 KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
+SETTINGS_ENV = "/etc/remote-agent/env"  # the owner's runtime settings (approval.quota_values)
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
@@ -267,7 +272,8 @@ def bridge_caller():
 
 
 def job_requester(kind, req):
-    """Who asks root to sign a new job: "grant" (a Subscription's event turn; review_grant checks every field),
+    """Who asks root to sign a new job: "grant" (a Subscription's event turn; review_grant or extend_grant checks
+    every field),
     "bridge" (its own Retry or Sync tap) or "owner" (a live owner chat turn). Refused for anything else.
     kind: turn.kind_of(quiet=True)."""
     if kind == grants.SUB_KIND:
@@ -286,8 +292,13 @@ def sub_subject(kept):
         f" in {kept.get('repo')}"
 
 
+def dev_rounds():
+    """The owner's dev_review_rounds now (loop.extend's limit, read once when the grant is signed)."""
+    return approval.quota_values(SETTINGS_ENV, "dev_review_rounds")[0]
+
+
 def cmd_sign_sub(req, kind, now):
-    out = signed.sign_sub(load_key, req, kind, now, in_bridge_turn())  # kind: kind_of(quiet=True)
+    out = signed.sign_sub(load_key, req, kind, now, in_bridge_turn(), dev_rounds)  # kind: kind_of(quiet=True)
     with approval.Lock(SUB_LOCK):
         if os.path.lexists(sub_path(out["id"])):
             raise Refused("this subscription id is taken; run the command again")
@@ -298,24 +309,62 @@ def cmd_sign_sub(req, kind, now):
     return out
 
 
-def sign_review(req, kind, now):
-    """sign job in a prsub turn: the pr.review grant (signed.review_grant) checked and its head recorded under the
-    subscription lock, so two requests from one turn can't both use it. -> the stamp."""
+def owner_controlled(jid):
+    """Whether the owner stopped job `jid` or changed its rounds, or did so on a job it continues as a handoff
+    (continuation_of: the same allocation). Root's own control records; an unreadable one counts as controlled."""
+    seen = set()
+    while isinstance(jid, str) and signed.JOB_ID(jid) and jid not in seen:
+        seen.add(jid)
+        kept, why = kept_job_file(jid)
+        if why == "unreadable":
+            return True
+        try:
+            _, control = job_control(jid)
+        except (Failed, OSError, ValueError):
+            return True
+        if control:
+            return True
+        jid = ((kept or {}).get("job") or {}).get("continuation_of")
+    return False
+
+
+def sign_granted(req, kind, now):
+    """sign job in a prsub turn: the pr.review grant (signed.review_grant: its head recorded) or the loop.extend
+    grant (signed.extend_grant: its use recorded), checked and recorded under the subscription lock, so two
+    requests from one turn can't both use it. -> the stamp."""
     sub = turn.sub_of() or {}
+    extend = "owner_continue" in req
+    grant = "loop.extend" if extend else "pr.review"
+    trace.trace(grant=grant)
     with approval.Lock(SUB_LOCK):
         kept = read_sub(sub.get("id"))
         try:
             kept = signed.check_sub(load_key(), kept) if kept else None
         except Refused:
             kept = None
-        out = signed.sign_job(load_key(), req, kind, now, dict(sub, kept=kept))
-        kept["reviewed"] = [*(kept.get("reviewed") or []), sub["head"]]
-        kept.pop("eligible", None)
+        details = dict(sub, kept=kept)
+        if extend:
+            source, _ = kept_job_file(req.get("owner_continue"))
+            details.update(source=source, controlled=bool(source) and owner_controlled(source["job"].get("id")))
+        out = signed.sign_job(load_key(), req, kind, now, details)
+        if extend:
+            kept["extended"] = {"job": req["id"], "source": req["owner_continue"], "rounds": req["max_rounds"],
+                                "trace_id": trace.current_trace_id()}
+        else:
+            kept["reviewed"] = [*(kept.get("reviewed") or []), sub["head"]]
+            kept.pop("eligible", None)
         write_sub(kept)
-    trace.trace(sub=sub["id"], grant="pr.review")
-    activity.record("github", "pr_review", "started", req["id"], "agent", f"Review of #{sub['pr']} in {kept['repo']}",
-                    {"sub": sub["id"], "pr": sub["pr"], "grant": "pr.review", "trace_id": trace.current_trace_id()},
-                    tool="ra-turn")
+    trace.trace(sub=sub["id"], **({"rounds": req["max_rounds"]} if extend else {}))
+    if extend:
+        activity.record("github", "loop_extend", "started", req["id"], "agent",
+                        f"Loop extension of #{sub['pr']} in {kept['repo']}",
+                        {"sub": sub["id"], "pr": sub["pr"], "grant": grant, "job": req["owner_continue"],
+                         "rounds": req["max_rounds"], "trace_id": trace.current_trace_id()}, tool="ra-turn")
+    else:
+        activity.record("github", "pr_review", "started", req["id"], "agent",
+                        f"Review of #{sub['pr']} in {kept['repo']}",
+                        {"sub": sub["id"], "pr": sub["pr"], "grant": grant, "trace_id": trace.current_trace_id()},
+                        tool="ra-turn")
     return out
 
 
@@ -341,15 +390,17 @@ def cmd_sign(what, stdin, now):
     else:
         trace.trace(job=job_id_of(req))
         requester = job_requester(kind, req)
-        out = sign_review(req, kind, now) if requester == "grant" else signed.sign_job(load_key(), req, kind, now)
+        out = sign_granted(req, kind, now) if requester == "grant" else signed.sign_job(load_key(), req, kind, now)
         files.ensure_dir(SECRETS_DIR)
         with approval.Lock(CHECKED_LOCK):
             prune_kept_jobs(now)
             if "owner_continue" in req:
                 source = read_kept_job(req["owner_continue"])
                 # A manual review may supply the owner's task. Never inherit a grant's fixed brief,
-                # even if expected_head was removed from the agent-owned job record.
-                if requester != "owner" or not source or source.get("expected_head") or source.get("sync"):
+                # even if expected_head was removed from the agent-owned job record. "grant": a loop
+                # extension (extend_grant already checked it continues the loop's own signed task).
+                if (requester not in ("owner", "grant") or not source or source.get("expected_head")
+                        or source.get("sync")):
                     raise Refused("cannot verify the original job. Check the PR and specify a new task")
                 prior = source.get("continues") or {}
                 target = req.get("continues") if isinstance(req.get("continues"), dict) else {}
@@ -545,7 +596,10 @@ def cmd_note_job(stdin):
         if not activity.record("job", action, outcome, jid, "system", job_subject(details), details, tool="ra-turn"):
             raise Failed("the activity log couldn't be written")  # the queued mark stays: the line is best effort
         if event != "queued" and kept:
-            files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"), json.dumps(dict(kept, finished=True)))
+            # The worker's finish snapshot: loop.extend asks whether the loop ended with all rounds used.
+            finish = {k: meta[k] for k in ("phase", "head", "verdict", "pr") if k in meta}
+            files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"),
+                                json.dumps(dict(kept, finished=True, finish=dict(finish, event=event))))
     print(json.dumps({"ok": True}))
     return 0
 

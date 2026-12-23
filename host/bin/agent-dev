@@ -3,7 +3,7 @@
 
   agent-dev start --repo NAME --task TEXT [--rounds N] [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only | --rounds N] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
-  agent-dev start ... --subscribe [--note TEXT] [--grant pr.review]
+  agent-dev start ... --subscribe [--note TEXT] [--grant pr.review] [--grant loop.extend]
   agent-dev status ID
   agent-dev status --repo NAME --pr N
   agent-dev continue LATEST_JOB_ID --rounds N [--profile NAME_OR_ID]
@@ -55,7 +55,10 @@ subscribe --job <new id>`): its pushes, ready for review, merge or close, and th
 Only in the owner's own chat turn; root signs the subscription before the job is queued (refused: nothing queued).
 The optional --note keeps the owner's words and defaults to the job title. With --grant pr.review, a new head
 or ready transition may request one review-only job per SHA. The bridge queues that job with a fixed brief and
-the verified head. The worker uses the default dev route at launch.
+the verified head. The worker uses the default dev route at launch. With --grant loop.extend, once, when the PR's
+dev loop ends with all rounds used and findings left, the event turn may have the bridge run
+`agent-dev continue <that job> --rounds n` (n up to dev_review_rounds when subscribing): the loop's own task and
+the dev routing default, nothing from the turn's text (root checks it: ra_common/signed.py extend_grant).
 
 --rounds N sets a budget of 1 to 5 rounds. Only on the owner's request in chat, use rounds ID N
 to replace the remaining count (up to five rounds total). For a running development job, prefer
@@ -131,6 +134,49 @@ def granted_review(a):
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
     action("ok", job_id=job["id"], pr=pr)
     print(f"Queued job {job['id']} to review PR #{pr}.")
+
+
+def granted_extend(a):
+    """Only the bridge's fixed continuation of the loop whose last job is a.id. Root checks every field against
+    that job, the Subscription and the event it recorded (signed.extend_grant)."""
+    trace_id = tracing.current_trace_id()
+
+    def action(outcome, reason=None, **meta):
+        tracing.write_action("pr_sub", "pr_sub.action", outcome, reason, trace_id, grant="loop.extend", **meta)
+
+    if a.profile is not None or not signed.JOB_ID(a.id or ""):
+        action("refused", "extend_options")
+        refuse_start("extend_options", "a subscription can only extend a loop by job ID and rounds")
+    jobs = dj.list_jobs()
+    try:
+        target = loop_status.resolve(jobs, a.id, write=True)
+        target.continuation(jobs)
+        candidates = route_dispatch.plan("dev", host_config.default_agent(), root=dj.RA_ROOT,
+                                         profiles=named_profiles.load())
+    except ValueError:
+        action("refused", "extend_target")
+        raise
+    except (job_routes.RouteError, named_profiles.Failed):
+        job_routes.record(None, "error", "rules_unreadable", tool="agent-dev")
+        action("error", "rules_unreadable")
+        raise ValueError("the routing rules can't be read; nothing queued") from None
+    sel, *remaining = candidates
+    request = signed.extend_request(target.job, target.pr, a.rounds, os.environ.get("RA_PR_REPO"))
+    job = dj.new_job(target.job["repo"], request["task"], request["title"], sel.agent, sel.account,
+                     os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(), continues=request["continues"],
+                     keep_hold=request.get("keep_hold"), max_rounds=a.rounds, route_id=sel.candidate.id,
+                     route_mode=sel.mode, route_remaining=[candidate.candidate.id for candidate in remaining])
+    try:
+        loop_status.queue_continuation(target, job)
+    except ValueError:
+        action("refused", "root_refused")
+        raise
+    except OSError:
+        action("error", "queue_write_failed")
+        raise ValueError("couldn't save the job") from None
+    dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
+    action("ok", job_id=job["id"], pr=target.pr, rounds=a.rounds)
+    print(f"Queued job {job['id']} to continue PR #{target.pr} for {a.rounds} round{'s' if a.rounds != 1 else ''}.")
 
 
 @contextmanager
@@ -335,7 +381,7 @@ def main():
     s.add_argument("--subscribe", action="store_true",
                    help="this conversation follows the new job's PR (pr-sub subscribe --job <id>)")
     s.add_argument("--note", help="with --subscribe: the owner's words for the event turns (default: the title)")
-    s.add_argument("--grant", action="append", metavar="NAME", help="with --subscribe: pr.review")
+    s.add_argument("--grant", action="append", metavar="NAME", help="with --subscribe: pr.review, loop.extend")
     s.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
     status = sub.add_parser("status", help="follow a loop or job ID, or --repo NAME --pr N", allow_abbrev=False)
     status.add_argument("id", nargs="?", help="loop ID or any linked job ID")
@@ -369,9 +415,11 @@ def main():
         s.error("--agent and --account were removed. Use --profile NAME_OR_ID.")
     # A PR subscription's event turn may ask for one review-only job on its PR; root decides (pr.review grant).
     mutation = a.cmd in ("start", "cancel", "stop", "rounds")
-    kind = turn_record.current(quiet=True) if mutation else None
+    kind = turn_record.current(quiet=True) if mutation or a.cmd == "continue" else None
     review_grant = (a.cmd == "start" and a.review_only and bool(a.continue_ref) and not a.subscribe
                     and kind == subs.KIND)
+    # Its loop.extend grant: one continuation of the loop that ended (root decides).
+    extend_grant = a.cmd == "continue" and kind == subs.KIND
     if mutation and not review_grant and (kind is not None or os.environ.get("RA_TASK_KIND") in ("jobfail", subs.KIND)):
         if a.cmd in ("cancel", "stop"):
             dj.trace_cancel_refusal(a.id)
@@ -390,6 +438,8 @@ def main():
                 jobs = dj.list_jobs()
                 target = loop_status.resolve(jobs, a.id, repo=a.repo, pr=a.pr)
                 print(loop_status.status(target, jobs))
+        elif a.cmd == "continue" and extend_grant:
+            granted_extend(a)
         elif a.cmd == "continue":
             with command_trace("continue"):
                 cmd_continue(a)

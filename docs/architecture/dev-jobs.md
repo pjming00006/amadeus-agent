@@ -649,7 +649,7 @@ a matching message. Root still decides every request.
 | Scheduled, follow-up, check-in | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Decision, mail, peer mail | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Failed-job investigation | ✗ | ✗ | ✗ | ✗ | ✓ |
-| Subscription event | review only | ✗ | ✗ | ✗ | — |
+| Subscription event | review only | loop.extend, once | ✗ | ✗ | — |
 | Bridge tap | Retry, Sync | ✗ | stop | ✗ | — |
 | Jobs worker | ✗ | handoff | ✗ | ✗ | — |
 | Outside a chat turn | ✗ | ✗ | ✗ | ✗ | ✓ |
@@ -661,7 +661,11 @@ a matching message. Root still decides every request.
   correspondent mail, failed-job investigations): no job action, even when the task holds a grant.
 - **Subscription event:** only the fixed review-only request for the bound PR and the eligible head, once per
   head, under the verified `pr.review` grant (`signed.review_grant`). It never supplies a task for a
-  continuation.
+  continuation. Under the verified `loop.extend` grant (`signed.extend_grant`), once per Subscription: the fixed
+  continuation (`agent-dev continue JOB --rounds n`, run by the bridge) of the loop on the bound PR whose last
+  job ended with all rounds used and findings left at the recorded head, with n up to the limit root signed
+  into the Subscription. It carries that job's own signed task, the dev routing default and nothing from the
+  turn. An owner stop or rounds change on that job (or the job it handed off from) refuses it.
 - **Bridge tap:** the bridge's own main process, not a turn, acting on the owner's Retry or Sync button or stop
   command. It can sign a Retry (`retry_of`, rebuilt from root's copy after `verify job`) or a Sync (`sync`), and
   request a plain stop. Nothing else.
@@ -679,7 +683,8 @@ user, so nothing the bridge writes is safe from the agent either. For the kinds 
 record:
 
 - **PR Subscription Feed events** (`prsub`) run with provider tools disabled. Only the bridge can
-  request a review-only job for the verified head under the `pr.review` grant ([Subscriptions](pr-subscriptions.md#read-only-and-the-prreview-grant)).
+  request a review-only job for the verified head under the `pr.review` grant, or the one continuation of an
+  exhausted loop under the `loop.extend` grant ([Subscriptions](pr-subscriptions.md#read-only-and-the-grants)).
 - **Record.** `accounts.start_chat` starts `provider_chat` with its stdin still empty, then runs
   `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail`, `followup` and `peer_mail` turns,
   and for `mail` (the owner's own, forwarded or Bcc'd email) and `task` (scheduled) turns, which root records only so
