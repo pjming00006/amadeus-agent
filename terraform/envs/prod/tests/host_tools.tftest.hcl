@@ -23,6 +23,10 @@ run "mixed_settings" {
   variables {
     agent_settings = { name = "test", capacity = 4, host_tools = ["latex", "pdf"] }
   }
+  assert {
+    condition     = module.agent_host.host_tools == ["latex", "pdf"]
+    error_message = "Both bundles from agent_settings.host_tools must reach the host configuration."
+  }
 }
 
 run "unknown_bundle" {

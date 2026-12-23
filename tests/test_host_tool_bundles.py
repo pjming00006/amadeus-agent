@@ -68,7 +68,7 @@ apt-get() {
         env = dict(os.environ, RA_TRACE_ID="t_0123456789abcdef", PRESENT=" ".join(present),
                    APT_RC=str(apt_rc), PURGE_RC=str(purge_rc))
         result = subprocess.run(["bash", "-euo", "pipefail", "-c", self.script, "_", str(self.root)],
-                                env=env, text=True, capture_output=True)
+                                env=env, text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, int(fail), result.stderr)
         if fail:
             self.assertIn("error:", result.stderr)
