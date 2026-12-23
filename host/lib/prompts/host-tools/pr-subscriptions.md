@@ -12,6 +12,9 @@ other unattended turns cannot authorize Subscriptions or grants.
   nothing. Use the owner's words in the note. For a new job it defaults to the title.
 - Add `--grant pr.review` to either command only if the owner asks for automatic reviews. A new head or
   ready transition may then request a review-only job once per SHA.
+- Add `--grant loop.extend` only if the owner asks to let the dev loop continue on its own. Once, when the
+  PR's dev loop ends with all rounds used and findings left, the event turn may extend it by up to the owner's
+  current dev review rounds, or decline and say why.
 - `pr-sub list` shows Subscriptions. `pr-sub cancel ID` ends one.
 
 If you subscribe by branch or job before the PR exists, a PR that opens ready sends one ready event

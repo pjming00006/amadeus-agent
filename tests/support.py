@@ -277,7 +277,7 @@ ROOT_RUNS = []  # root_activity: (ra-turn argv after the tool name, the request)
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
 SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
-ROOT_NOTES = []  # the activity lines root writes for PR subscriptions (ra-turn note sub, sign_review)
+ROOT_NOTES = []  # the activity lines root writes for PR subscriptions (ra-turn note sub, sign_granted)
 ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under test asked root for
 _real_sign, _real_check_job, _real_verify_job = turn_record.sign, turn_record.check_job, turn_record.verify_job
 
@@ -298,16 +298,25 @@ def _sign(what, obj, run=None, trace_id=None):
             return (ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time(), task=ra_common.turn.task_of()),
                     None, False)
         if what == "sub":
-            out = ra_common.signed.sign_sub(lambda: SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn())
+            out = ra_common.signed.sign_sub(lambda: SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn(),
+                                            lambda: _quota_approval.quota_values(None, "dev_review_rounds")[0])
             SIGNED_SUBS[out["id"]] = dict(out)
             return out, None, False
         sub = None
-        if kind == "prsub":  # ra-turn sign_review: the grant checked and the head recorded under one lock
+        if kind == "prsub":  # ra-turn sign_granted: the grant checked and its use recorded under one lock
             rec = ra_common.turn.sub_of() or {}
             kept = SIGNED_SUBS.get(rec.get("id"))
             sub = dict(rec, kept=kept if kept and not kept.get("ended") else None)
+            if "owner_continue" in obj:  # a loop extension: root's kept file of the job it continues
+                sub.update(source=SIGNED_COPIES.get(obj["owner_continue"]), controlled=False)
         stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time(), sub)
-        if sub:
+        if sub and "owner_continue" in obj:
+            SIGNED_SUBS[rec["id"]]["extended"] = {"job": obj["id"], "source": obj["owner_continue"],
+                                                  "rounds": obj["max_rounds"]}
+            SIGNED_SUBS[rec["id"]].setdefault("extend_decided", []).append(rec["head"])
+            SIGNED_SUBS[rec["id"]].pop("eligible", None)
+            ROOT_NOTES.append({"action": "loop_extend", "job": obj["id"], "sub": rec["id"], "pr": rec["pr"]})
+        elif sub:
             SIGNED_SUBS[rec["id"]]["reviewed"] = SIGNED_SUBS[rec["id"]].get("reviewed", []) + [rec["head"]]
             ROOT_NOTES.append({"action": "pr_review", "job": obj["id"], "sub": rec["id"], "pr": rec["pr"]})
         keep_signed(obj, stamp["iat"])
@@ -392,6 +401,18 @@ def _note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
         return None, "root has no copy of this subscription", True
     ROOT_NOTES.append({"action": "pr_event", "sub": sub_id, "event": event, "step": step, "trace_id": trace_id,
                        **{k: v for k, v in meta.items() if v is not None}})
+    kept = SIGNED_SUBS[sub_id]  # as ra-turn cmd_note_sub: activation and loop.extend eligibility
+    if event == "subscribed" or step == "delivered":
+        kept["active"] = True
+    claim = kept.get("eligible") or {}
+    if step != "matched" and trace_id and claim.get("event") == "job" and claim.get("trace_id") == trace_id:
+        kept.pop("eligible")
+        if step in ("delivered", "silent") and claim["head"] not in kept.setdefault("extend_decided", []):
+            kept["extend_decided"].append(claim["head"])  # a decline, recorded for that head
+    elif step == "matched" and event == "job" and meta.get("job") and "loop.extend" in (kept.get("grants") or []):
+        claim = ra_common.signed.eligible_job(kept, SIGNED_COPIES.get(meta["job"]), meta["job"], trace_id)
+        if claim:
+            kept["eligible"] = claim
     return {"ok": True}, None, False
 
 
@@ -404,6 +425,12 @@ def _note_job(job_id, event, run=None, trace_id=None, **meta):
         return None, "root has no signed copy of this job", True
     JOB_NOTES.append({"job": job_id, "event": event, "trace_id": trace_id,
                       **{k: v for k, v in meta.items() if v is not None}})
+    if event in ("done", "failed") and job_id in SIGNED_COPIES:  # root keeps the worker's finish snapshot
+        import time
+        finish = {k: meta[k] for k in ("phase", "head", "verdict", "pr") if meta.get(k) is not None}
+        SIGNED_COPIES[job_id] = dict(SIGNED_COPIES[job_id], finished=True,
+                                     # a second later than anything this fake root signed in the same second
+                                     finish=dict(finish, event=event, at=int(time.time()) + 1))
     if event in ("done", "failed"):  # the `job finish` line Subscriptions read (root's, from its kept copy)
         from ra_common import activity as ra_activity
         from ra_common import activity_event, loop_events

@@ -9,8 +9,10 @@ with a fact to deliver gets one "prsub" turn queued in root's chat (not while on
 run() (a bridge worker, turn_core.handle): the delivery counts one try first (one still pending after a restart is
 queued again, at most pr_sub_feed.MAX_TRIES times) and its event is built from the facts; root's copy is read back
 again (the note, grant, chat and conversation come from it; a queued turn for another chat is skipped), the PR is read from GitHub (its author, title, description and head now), and the
-subscribing conversation resumes without tools. Only the bridge's separate review command gets a prsub record
-with SUB/PR/HEAD, after a verified transition and an explicit request under pr.review.
+subscribing conversation resumes without tools. Only the bridge's separate review or extension command gets a
+prsub record with SUB/PR/HEAD: after a verified transition and an explicit REQUEST_PR_REVIEW under pr.review, or
+after a loop that ended with all rounds used and findings left and a first reply line "EXTEND_LOOP n" under
+loop.extend (the rest of that reply goes to the owner).
 A reply of exactly NO_UPDATE sends nothing; any other goes out labeled "📡 #N · <event>"
 (a failed job's "🛠 Job <id> failed · 📡 #N", with Retry, as the wake bot checks it) and is indexed in that
 conversation. If the session is gone, gone() sends a notice and ends the subscription. For a usage limit or a
@@ -88,7 +90,7 @@ def card_text(sub, kept):
             f"#{kept['bind']['pr']}" if "pr" in kept["bind"] else next(iter(kept["bind"].values())))
     return notice(f"📡 PR subscription {kept['id']}", ("Repo", kept["repo"]), what,
                   ("PR", f"#{ra_signed.bound_pr(kept)}" if ra_signed.bound_pr(kept) and "pr" not in kept["bind"] else None),
-                  ("Grant", grants.describe(kept.get("grants") or [])), ("Note", kept["note"]),
+                  ("Grant", grants.describe(kept.get("grants") or [], kept)), ("Note", kept["note"]),
                   "This conversation gets PR updates, dev job progress and final results.",
                   "Revoke waits up to 24 hours without waking the host.",
                   "Only a closed card confirms cancellation. If it stays open, tap Revoke again.")
@@ -377,33 +379,97 @@ def may_use_review(kept, ev, pr):
                 and (ev["kind"] != "ready" or not pr.get("draft")))
 
 
+def owner_controlled(job):
+    """The owner stopped the job or changed its rounds while it ran (job_queue.apply_control marks the job), or did
+    so on a job it continues as a lease handoff (continuation_of). Root refuses an extension then too
+    (extend_owner_control), so the choice isn't offered."""
+    seen = set()
+    while isinstance(job, dict) and job.get("id") not in seen:
+        if job.get("owner_control") or job.get("stop_after_round"):
+            return True
+        seen.add(job.get("id"))
+        parent = job.get("continuation_of")
+        job = core.job_failures().load(parent) if ra_signed.JOB_ID(str(parent or "")) else None
+    return False
+
+
+def may_extend(kept, ev, pr, job):
+    """The event may use loop.extend: the final result of the internal dev loop on the PR root knows, ended with
+    all rounds used and findings left (not approved, stopped, failed or review-only), no owner stop or rounds
+    change on it, the grant held and not used, root's eligibility for this event (recorded when it was matched),
+    and GitHub shows the PR open with the head the loop ended at. Root checks it again (ra_common/signed.py
+    extend_grant)."""
+    limit = kept.get(grants.EXTEND_ROUNDS)
+    number = ra_signed.bound_pr(kept)
+    return bool(ev["kind"] == "job" and ev.get("result") == "findings" and ev.get("phase") == "exhausted"
+                and job and job.get("id") == ev.get("job") and ra_signed.JOB_ID(str(ev.get("job") or ""))
+                and not job.get("review_only") and not job.get("sync") and not owner_controlled(job)
+                and "loop.extend" in grants.grants_of(kept, grants.SUBSCRIPTION)
+                and not kept.get("extended") and not kept.get("terminal") and type(limit) is int and limit >= 1
+                and ev.get("head") not in (kept.get("extend_decided") or [])
+                and pr and pr.get("number") == number and (kept.get("pin") or {}).get("pr") == number
+                and core.job_pr(job) == number and pr.get("state") == "open" and not pr.get("merged")
+                and SHA.fullmatch(str(ev.get("head") or "")) and (pr.get("head") or {}).get("sha") == ev["head"]
+                and ra_signed.extend_eligible(kept, ev["job"], ev["head"], ev.get("trace_id")))
+
+
+EXTEND_LINE = re.compile(r"EXTEND_LOOP ([0-9]{1,2})")
+
+
+def extension_ask(reply, kept):
+    """reply: the provider's final text before display cleanup (run_agent final_out). -> (n, the rest of the reply)
+    when its first line, as it came (only a CRLF ending allowed), is exactly "EXTEND_LOOP n" with 1 <= n <= the
+    grant's limit; (None, None) for any other reply (a normal message); ("malformed", None) when the reply starts
+    with EXTEND_LOOP but isn't such a request (still sent as it is)."""
+    first, newline, rest = (reply or "").partition("\n")
+    match = EXTEND_LINE.fullmatch(first.removesuffix("\r") if newline else first)
+    limit = kept.get(grants.EXTEND_ROUNDS)
+    if match and type(limit) is int and 1 <= int(match[1]) <= limit:
+        return int(match[1]), rest.strip()
+    return ("malformed" if (reply or "").lstrip().startswith("EXTEND_LOOP") else None), None
+
+
 def request_review(kept, ev):
     """Only the bridge can run this fixed command. Register the child before releasing it to execute agent-dev."""
+    number = ra_signed.bound_pr(kept)
+    return granted_command(kept, ev, "pr.review", ["start", "--repo", kept["repo"], "--continue", str(number),
+                                                   "--review-only"], r"Queued job ([a-z0-9]{6}) to review PR #\d+\.")
+
+
+def request_extend(kept, ev, rounds):
+    """The fixed continuation of the loop whose last job is ev["job"], with `rounds` more rounds: its signed task,
+    the dev routing default. -> the queued job's id, or None."""
+    return granted_command(kept, ev, "loop.extend", ["continue", ev["job"], "--rounds", str(rounds)],
+                           r"Queued job ([a-z0-9]{6}) to continue PR #\d+ for \d rounds?\.")
+
+
+def granted_command(kept, ev, grant, args, answer):
+    """Run agent-dev `args` under a prsub record SUB/PR/HEAD (root reads it: turn.sub_of()) with the subscription's
+    chat and conversation; no PR or model text is a command, stdin or option. -> the job id `answer` names, or None."""
     trace_id, number = ev["trace_id"], ra_signed.bound_pr(kept)
     origin = kept["origin"]
     env = dict(os.environ, RA_TASK_KIND=KIND, RA_TASK_ID=f"{kept['id']}/{number}/{ev['head']}",
                RA_CHAT_ID=origin["chat_id"], RA_CONV_ID=origin["conv_id"], RA_AGENT=origin.get("agent", ""),
                RA_ACCOUNT=origin.get("account", ""), RA_PR_HEAD=ev["head"], RA_PR_REPO=kept["full_name"],
                RA_TRACE_ID=trace_id)
-    cmd = [sys.executable, str(PROMPTS.parents[1] / "bin/agent-dev"), "start", "--repo", kept["repo"],
-           "--continue", str(number), "--review-only"]
+    cmd = [sys.executable, str(PROMPTS.parents[1] / "bin/agent-dev"), *args]
     try:
         # No PR or model text is interpreted as a command, stdin or option.
         with subprocess.Popen(["/bin/sh", "-c", 'read -r ok && exec "$@"', "review", *cmd],
                               env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, start_new_session=True) as child:
             if turn_record.started(child, KIND, env=env):
-                core.trace("action", "refused", "record_failed", trace_id, grant="pr.review", pr=number)
+                core.trace("action", "refused", "record_failed", trace_id, grant=grant, pr=number)
                 return None
             try:
                 out, _ = child.communicate("go\n", timeout=60)
             except subprocess.TimeoutExpired:
                 child.kill()
                 raise
-            match = re.fullmatch(r"Queued job ([a-z0-9]{6}) to review PR #\d+\.", out.strip())
+            match = re.fullmatch(answer, out.strip())
             return match[1] if child.returncode == 0 and match else None
     except (OSError, subprocess.TimeoutExpired):
-        core.trace("action", "error", "launch_failed", trace_id, grant="pr.review", pr=number)
+        core.trace("action", "error", "launch_failed", trace_id, grant=grant, pr=number)
         return None
 
 
@@ -527,13 +593,16 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
         return
     cid, dest, session, options, profile_id = origin
     may_review = may_use_review(kept, ev, pr)
+    extendable = may_extend(kept, ev, pr, job)
     number = (pr or {}).get("number") or core.bound_pr(sub)
-    text, counts = prompt(kept, sub, ev, may_review, pr, job)
+    text, counts = prompt(kept, sub, ev, may_review, pr, job, may_extend=extendable)
     trace_turn = {"trace_id": trace_id, "entry": core.KIND, "task_id": task_id(sub["id"]), "attachments": 0}
-    core.trace("turn", "ok", "started", trace_id, sub=sub["id"], event=ev["kind"], grant=may_review, **counts)
+    core.trace("turn", "ok", "started", trace_id, sub=sub["id"], event=ev["kind"], grant=may_review,
+               extend=extendable, **counts)
+    final = {}  # the provider's own final text: EXTEND_LOOP is matched there, before display cleanup
     new_session, reply, limit = tb.run_agent(dest.agent, session, text, chat_id, owner, account=dest.account,
                                              trace=trace_turn, task_kind=core.KIND, conv_id=cid, model=dest.alias,
-                                             **options)
+                                             final_out=final, **options)
 
     def record(outcome=None, sent=None, conv_id=cid):
         unattended_turn.record_result(notices, chat_id, core.KIND, trace_turn, text, agent=dest.agent,
@@ -552,6 +621,7 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
         core.note(sub, ev, "silent", "no_update")
         outcome = "delivered"
     else:
+        rounds, rest = extension_ask(final.get("text"), kept)
         if (reply or "").strip() == "REQUEST_PR_REVIEW":
             if may_review:
                 job_id = request_review(kept, ev)
@@ -559,6 +629,23 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
             else:
                 core.trace("action", "refused", "not_eligible", trace_id, grant="pr.review", pr=number)
                 reply = "This event doesn’t allow a review job."
+        elif rounds == "malformed":
+            core.trace("action", "refused", "extend_malformed", trace_id, grant="loop.extend", pr=number)
+        elif rounds:
+            # The decision is bound to the head it was made on: GitHub must still show it when the bridge runs it.
+            live = current_pr(sub, kept, dict(ev), job)[1] if extendable else None
+            if extendable and (live or {}).get("head", {}).get("sha") != ev["head"]:
+                core.trace("action", "refused", "head_changed", trace_id, grant="loop.extend", pr=number)
+                head = "The PR changed after the loop ended, so the loop wasn’t extended."
+            elif extendable:
+                job_id = request_extend(kept, ev, rounds)
+                head = (f"Queued job {job_id} to continue the loop for {rounds} more "
+                        f"round{'s' if rounds != 1 else ''}." if job_id
+                        else "Couldn’t confirm the loop extension. Check /jobs.")
+            else:
+                core.trace("action", "refused", "not_eligible", trace_id, grant="loop.extend", pr=number)
+                head = "This event doesn’t allow extending the loop."
+            reply = f"{head}\n\n{rest}" if rest else head
         heading = label(ev, number)
         buttons = retry(ev)
         sent = unattended_turn.send(tb, notices, chat_id, heading, None, dest.agent, reply, dest.account, buttons,

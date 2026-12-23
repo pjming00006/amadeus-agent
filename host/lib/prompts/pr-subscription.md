@@ -11,7 +11,7 @@ already be on a later step. Don't start, change or release a job or request anot
 For a final review, advise on each finding without waiting for a question. Recommend a fix,
 grade as followup, or suggest ignoring it. Give a short reason for each recommendation.
 If all rounds were used with findings left, lead with a short recommendation on what to do next and why.
-{REVIEW}
+{REVIEW}{EXTEND}
 
 Briefly describe what changed and what you suggest in the language of this conversation. If there is nothing worth
 telling the owner, reply exactly NO_UPDATE, alone, with nothing around it (nothing is sent).

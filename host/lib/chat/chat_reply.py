@@ -185,6 +185,17 @@ def capped_process(texts, limit=PROCESS_CAP):
     return tail.strip("\n"), True
 
 
+def final_text(stdout):
+    """The provider's final text exactly as its last JSON line has it (before parse_reply's display cleanup, such as
+    dropping echoed metadata lines), or None. For replies whose first line is a protocol (pr_sub_turns EXTEND_LOOP)."""
+    lines = [ln for ln in (stdout or "").strip().splitlines() if ln.startswith("{")]
+    try:
+        out = json.loads(lines[-1]) if lines else None
+    except (TypeError, ValueError):
+        return None
+    return out.get("text") if isinstance(out, dict) and isinstance(out.get("text"), str) else None
+
+
 def parse_reply(agent, returncode, stdout, stderr):
     lines = [ln for ln in stdout.strip().splitlines() if ln.startswith("{")]
     raw = "\n".join(part for part in (stdout, stderr) if part)

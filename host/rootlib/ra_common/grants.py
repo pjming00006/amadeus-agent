@@ -9,7 +9,7 @@ own chat turn, and nothing changes it later:
     lib/devjobs/pr_subscriptions.py): shows on its FYI card; root keeps the subscription as it signed it.
 
 One module for both, read where each check is made: the wake-bot Lambda (tasks.py: checkin.create; Terraform zips
-this file as grants.py) and root (ra-turn, ra_common/signed.py sign_job: pr.review). Stdlib only.
+this file as grants.py) and root (ra-turn, ra_common/signed.py sign_job: pr.review, loop.extend). Stdlib only.
 
 Callers never read a grant list themselves. They ask this module:
   grants_of(holder, known)  the known grants a stored task (or subscription) holds
@@ -17,7 +17,7 @@ Callers never read a grant list themselves. They ask this module:
   child_grants(parent, known)  the grants a holder created by run `parent` may carry
   requested(names, parent, known)  the grants a create request asked for, checked against child_grants (ValueError)
   created_by(run)        the {"kind", "id"} a new task records when a scheduled run created it
-  describe(names)        the grants as the Confirm (or FYI) card shows them
+  describe(names, holder)  the grants as the Confirm (or FYI) card shows them (holder: a subscription's limits)
 
 A run (Run) is the origin of a signed request: root's recorded turn kind (origin_kind: None for the owner's chat
 turn) and, for a scheduled run, the firing task's id (origin_task) with that task as stored now (run_of); for a PR
@@ -28,6 +28,10 @@ Known grants (GRANTS: name -> (holder, what the card says)):
   checkin.create   task: the task's runs may set check-ins (`agent-tasks checkin`), with every check-in limit as usual.
   pr.review        subscription: its event turns may queue `agent-dev start --continue <that PR> --review-only`
                    through the bridge once per eligible head (ra_common/signed.py sign_job).
+  loop.extend      subscription: once, when the PR's internal dev loop ends with all rounds used and findings left,
+                   its event turn may have the bridge continue that loop with up to N more rounds (N: the owner's
+                   dev_review_rounds when the grant was attached, kept in root's copy as EXTEND_ROUNDS;
+                   ra_common/signed.py extend_grant).
 """
 
 from dataclasses import dataclass, field
@@ -36,6 +40,7 @@ import re
 GRANTS = {
     "checkin.create": ("task", "its runs may set check-ins"),
     "pr.review": ("subscription", "one review-only job per eligible head on this PR"),
+    "loop.extend": ("subscription", "once, up to {rounds} rounds"),
 }
 KNOWN = tuple(n for n, (holder, _) in GRANTS.items() if holder == "task")  # a task's grants (agent-tasks --grant)
 SUBSCRIPTION = tuple(n for n, (holder, _) in GRANTS.items() if holder == "subscription")  # a PR subscription's
@@ -45,6 +50,7 @@ SCHEDULED = ("task", "followup", "checkin")  # runs a stored schedule started (r
 SUB_KIND = "prsub"  # a PR subscription's event turn (ra_common/turn.py records it)
 OWNER = (None, "mail")  # the owner's chat turn and the owner's own forwarded email: no grant needed
 MAX_NAMES = 8
+EXTEND_ROUNDS = "extend_rounds"  # root's copy of a subscription with loop.extend: N, fixed when it was signed
 
 
 class Refused(ValueError):
@@ -116,9 +122,12 @@ def requested(names, parent, known=KNOWN):
     return out
 
 
-def describe(names):
-    """A card's line value for grants: "checkin.create (its runs may set check-ins)", "" for none."""
-    return "; ".join(f"{n} ({SHOWN[n]})" for n in names if n in GRANTS)
+def describe(names, holder=None):
+    """A card's line value for grants: "checkin.create (its runs may set check-ins)", "" for none. holder: the
+    stored subscription, for loop.extend's limit ("loop.extend (once, up to 3 rounds)")."""
+    rounds = (holder or {}).get(EXTEND_ROUNDS) if isinstance(holder, dict) else None
+    return "; ".join(f"{n} ({SHOWN[n].format(rounds=rounds if type(rounds) is int else '?')})"
+                     for n in names if n in GRANTS)
 
 
 def created_by(run):

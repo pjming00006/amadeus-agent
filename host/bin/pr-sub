@@ -2,9 +2,12 @@
 """pr-sub: follow a PR from this conversation: its events come back here (lib/devjobs/pr_subscriptions.py). JSON out.
 
   pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) [--note TEXT] [--grant pr.review]
+                   [--grant loop.extend]
       NAME is a clone under ~/workspace on the GitHub webhook allowlist. Follow a PR by number, the PR a dev
       job opens or continues, or the unique open PR with the exact agent/* branch. The optional note keeps the
       owner's words. With pr.review, a new head or ready transition may request one review-only job per SHA.
+      With loop.extend, once, when the PR's dev loop ends with all rounds used and findings left, the event turn
+      may continue that loop with up to N more rounds (N: dev_review_rounds now, fixed for this subscription).
       Events start when the owner gets the card with Revoke.
   pr-sub list
       Every subscription: {"ok", "subscriptions": [{"id", "repo", "bind", "pr", "status", "note", "grants", ...}]}.
@@ -51,7 +54,8 @@ def parser():
     which.add_argument("--job", metavar="ID")
     which.add_argument("--branch", metavar="agent/...")
     s.add_argument("--note", help="the owner's words about what they want to hear or have done")
-    s.add_argument("--grant", action="append", choices=["pr.review"], metavar="NAME", help="pr.review (repeatable)")
+    s.add_argument("--grant", action="append", choices=["pr.review", "loop.extend"], metavar="NAME",
+                   help="pr.review or loop.extend (repeatable)")
     sub.add_parser("list", help="every subscription")
     c = sub.add_parser("cancel", help="end one")
     c.add_argument("id", metavar="ID")

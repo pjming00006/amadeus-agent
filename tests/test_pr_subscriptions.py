@@ -2725,9 +2725,9 @@ class ReviewGrantTest(Base):
         command(rt.cmd_note_sub, event="push", pr=7, step="matched", trace_id=tid)
         rec = {"id": sid, "pr": 7, "head": HEAD_B, "turn": "100-1"}
         with mock.patch.object(rt.turn, "sub_of", return_value=rec):
-            self.assertEqual(rt.sign_review(self.review_job(), "prsub", 0)["v"], 2)
+            self.assertEqual(rt.sign_granted(self.review_job(), "prsub", 0)["v"], 2)
             with self.assertRaises(Refused):
-                rt.sign_review(dict(self.review_job(), id="abc124"), "prsub", 0)
+                rt.sign_granted(dict(self.review_job(), id="abc124"), "prsub", 0)
         command(rt.cmd_note_sub, event="push", pr=7, step="delivered", trace_id=tid)
         self.assertEqual(rt.read_sub(sid)["reviewed"], [HEAD_B])
         events = self.activities()

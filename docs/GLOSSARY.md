@@ -39,6 +39,15 @@ job ID, profile and round limit. From any owner chat, `agent-dev status ID` foll
 Controls name the exact job. The loop runs independently of Subscriptions and the Open loops board.
 See [owner controls](architecture/dev-jobs.md#background-dev-jobs).
 
+## Subscription grants
+
+What a Subscription's event turns may ask for beyond reporting, set only from the owner's chat turn and shown
+on its card ([`grants.py`](../host/rootlib/ra_common/grants.py)). `pr.review`: one review-only job per eligible
+head. `loop.extend`: once, when the internal development loop on the PR ends with all rounds used and findings
+left, continue that loop with up to N more rounds (N: the owner's dev review rounds when the grant was attached).
+Root checks both ([`signed.py`](../host/rootlib/ra_common/signed.py)). See
+[the grants](architecture/pr-subscriptions.md#read-only-and-the-grants).
+
 ## Loop events
 
 The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed

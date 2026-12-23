@@ -9,6 +9,7 @@ from devjobs.dev_job_cards import result_words, review_rounds, short_head
 from devjobs import loop_content
 from devjobs.dev_job_pr import format_review_reports, format_reviews
 from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA
+from ra_common import grants
 from ra_common import signed as ra_signed
 
 PROMPTS = pathlib.Path(__file__).resolve().parent.parent / "prompts"
@@ -163,8 +164,11 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
     return facts, data, counts
 
 
-def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None):
-    """The event turn's prompt (lib/prompts/pr-subscription.md, with context())."""
+def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None, *, may_extend=False):
+    """The event turn's prompt (lib/prompts/pr-subscription.md, with context()). may_review: the pr.review choice
+    (pr-subscription-review.md); may_extend: the loop.extend choice (pr-subscription-extend.md, with its limit)."""
     facts, data, counts = context(kept, sub, ev, pr, job, tag)
     review = (PROMPTS / "pr-subscription-review.md").read_text() if may_review else ""
-    return fill(PROMPT, {"FACTS": facts, "DATA": data, "REVIEW": review}), counts
+    extend = fill(PROMPTS / "pr-subscription-extend.md", {"ROUNDS": str(kept.get(grants.EXTEND_ROUNDS))}) \
+        if may_extend else ""
+    return fill(PROMPT, {"FACTS": facts, "DATA": data, "REVIEW": review, "EXTEND": extend}), counts

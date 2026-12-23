@@ -79,6 +79,9 @@ def trace_ext(name):
 
 
 def trace_reason(error):
+    code = getattr(error, "trace_code", None)  # a refusal with its own fixed code (signed.ExtendRefused)
+    if isinstance(code, str) and re.fullmatch(r"[a-z][a-z_]{0,39}", code):
+        return code
     text = TRACE_BLANK.sub(" ", str(error)).lower()
     return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
 

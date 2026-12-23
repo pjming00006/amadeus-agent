@@ -6,9 +6,10 @@ See [adding a repo](../setup/pr-subscriptions.md) for setup.
 
 ## Setting one up
 
-- Run `pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) [--note TEXT] [--grant pr.review]`.
+- Run `pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) [--note TEXT] [--grant pr.review]
+  [--grant loop.extend]`.
   The note keeps the owner's instructions for later events.
-- `agent-dev start ... --subscribe [--note TEXT] [--grant pr.review]` follows the new job's PR. The note defaults
+- `agent-dev start ... --subscribe [--note TEXT] [--grant NAME]` follows the new job's PR. The note defaults
   to the job title. The Subscription is signed and saved before queueing. A refusal queues nothing. If queueing
   fails, the CLI cancels the Subscription or leaves it inactive and gives the owner its ID to retry cancellation.
 - `pr-sub list` reads a snapshot without rewriting state. `pr-sub cancel ID` asks root to end the Subscription.
@@ -16,6 +17,8 @@ See [adding a repo](../setup/pr-subscriptions.md) for setup.
   Root checks ancestry and recorded turn kinds before signing or accepting a cancellation. Deploy decisions
   have a quiet turn kind for this check (`ra_common/turn.py`, `kind_of(quiet=True)`).
 - Root keeps the signed repository, binding, note, grants and origin (chat, conversation, agent and account).
+  With `loop.extend` it also signs N, the owner's `dev_review_rounds` when the grant is attached. A later
+  settings change doesn't affect an existing Subscription. The card shows `loop.extend (once, up to N rounds)`.
   The bridge verifies that copy and sends an FYI card with **Revoke** to the recorded chat. Delivery starts
   once the card is out. There is no confirmation step.
 - The wake bot verifies the owner and the Revoke button and queues the tap without waking the host. The bridge
@@ -145,7 +148,7 @@ offering a review. Before the first pin, the signed branch and verified job suff
 notice with **Retry**. It omits unverified PR details.
 A binding mismatch or a refused pin still blocks the event turn.
 
-## Read-only and the pr.review grant
+## Read-only and the grants
 
 Event turns run as [read-only](dev-jobs.md#read-only-turns) `prsub` turns.
 The bridge requires the provider's no-tools launch mode. If unavailable, the assessment fails closed. The
@@ -162,6 +165,35 @@ then registers a separate child with `SUB/PR/HEAD` and runs only
 `agent-dev start --repo NAME --continue N --review-only`. Under the Subscription lock root checks the pin,
 grant, trace and fixed job fields and consumes the head once. The brief is fixed. Event text cannot supply
 risk decisions, dependencies or lease options. Finishing an event clears unused eligibility.
+
+With `loop.extend`, the final result of the internal dev loop on the bound PR can extend that loop once. The
+event is eligible only when the loop's last job ended with all rounds used and findings left (finish phase
+`exhausted`), not after an approval, an owner stop, a failure, a merge or close, or a review-only job. The
+grant must be unused and the PR open. The prompt then explains the choice. A reply whose first line is exactly
+`EXTEND_LOOP n` (1 <= n <= N) extends the loop, and the rest of the reply goes to the owner. Any other reply is
+a normal message. The bridge registers a separate child with `SUB/PR/HEAD` (HEAD: the job's finish head) and
+runs only `agent-dev continue JOB --rounds n`. It uses the loop's own signed task and the same checkout. The
+request carries no routing fields: like a granted review, the worker resolves the dev routing default and
+fallback at the first turn, so a retired first profile falls back to the next. It also carries the finish head
+as `start_head`, the way a review carries `expected_head`: before it starts, the worker checks that the PR, origin
+and the local branch are still at that head, and fails without any work if anyone pushed after the loop ended.
+Later fixes in the extension move the branch as usual, and a lease handoff or the owner's Retry of a failed
+extension continues from the current head. Eligibility reuses `pr.review`'s protected slot: when the
+bridge notes the matched job event (`ra-turn note sub`, step `matched`) root records it for that job, head and
+event trace if the Subscription is active and root's kept finish of that job is exhausted, on the bound PR and
+later than the Subscription was signed. Any later step under that trace (delivered, silent, failed, skipped)
+retires it, so the request can't be replayed after the event ended. Each decision is bound to its head, once per
+head like `pr.review`'s `reviewed`: an extension, or a turn that answered without extending (delivered or
+silent), records the head in root's `extend_decided`, and root refuses (`extend_decided`) or records no
+eligibility for that head again. A failed or skipped delivery decided nothing. Right before it runs the command
+the bridge reads GitHub again and extends only if the PR head is still the finish head (one writer per branch is
+assumed); the child's `SUB/PR/HEAD` carries that head. Under the Subscription lock root checks every
+condition in one place (`signed.extend_grant`). It checks the grant, that the Subscription hasn't ended, the same
+PR and loop, the first use and n <= N. It checks the finish snapshot root kept from the worker's `note job done`,
+owner controls (`ra-turn control job` on that job or the job it handed off from) and this event's eligibility.
+The request must have exactly the expected fields. Root then records the use. Refusals write a trace and an
+Activity line with fixed `extend_*` codes. The bridge reads the command from the provider's own final text,
+before display cleanup drops echoed metadata lines; only a CRLF line ending is stripped.
 
 The signed job and deferred continuations carry the expected GitHub repository and SHA. The worker checks
 the PR and checkout before commenting, reviewing and publishing. Stale work fails without claiming approval
@@ -185,10 +217,18 @@ lets the CLI run outside the sandbox.
 
 ## Accepted risks
 
+An owner decision on 2026-12-22 grades `loop.extend` attached in an owner chat turn without an Approve tap
+(FYI card with Revoke only) as a followup.
 Owner decisions on 2026-12-19 leave three followups. Restarts, crashes and lost webhooks can lose or repeat
 events. A missing session gets no recovery beyond the notice. An event skipped for a usage limit or provider
-error is not retried. Comments and reviews do not trigger events. Subscriptions never start fixes or make
-decisions.
+error is not retried. Comments and reviews do not trigger events. Without `loop.extend`, Subscriptions never
+start fixes or make decisions. With it, an event turn may decide once to continue an exhausted dev loop, which
+then makes fixes on the PR.
+Follow-ups from review rounds 2 and 3 (owner decisions 2026-12-22): root records the `loop.extend` use when it
+signs, so a failed queue write after signing uses the grant up without an extension (the owner continues by hand).
+Root stamps a finish when it receives the worker's note, so a finish note first lost and then resent by
+`loop_recovery.repair` after the Subscription began counts as newer than it. Jobs that finished before this deploy
+have no finish snapshot in root's copy and can't be extended.
 An owner decision on 2026-12-21 accepts a one-time gap for Subscriptions and queued events that exist at the
 deploy that moved Subscriptions onto facts. Facts that are lost are not rebuilt from GitHub or job files, and a
 PR fact keeps its id when the same head becomes ready or closes twice (the second time is not a new fact).
