@@ -85,6 +85,7 @@ AWS SSM Session Manager, with no SSH keys.
   - [Instance switches](docs/architecture/instance-switches.md)
   - [Slack mention pilot](docs/setup/slack-pilot.md)
   - [Login accounts](docs/setup/accounts.md#login-accounts)
+  - [Optional host tools](docs/setup/host-tools.md)
   - [Job routing (/routes)](docs/setup/routing.md#job-routing-routes)
     - [Smoke test after deploy](docs/setup/routing.md#smoke-test-after-deploy)
   - [Named agent profiles](docs/setup/agent-profiles.md)

@@ -1,0 +1,4 @@
+{
+  "latex": ["texlive-latex-extra", "texlive-fonts-recommended", "python3-pikepdf"],
+  "pdf": ["poppler-utils"]
+}

@@ -58,6 +58,7 @@ agent_settings = {
   capacity = "4"
   workdir  = "workspace"
   # chat_fallback = "codex"
+  # host_tools = ["latex", "pdf"]  # Optional command-line tools, about 0.5 GB together.
   # Optional apps have their own settings examples under host/modules/.
 }
 

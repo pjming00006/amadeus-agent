@@ -492,7 +492,7 @@ ROOT_TOOLS=(ra-github)
 SLACK_SWITCH=null
 UNIT=remote-agent.service
 for name in need_root remove_disabled_channels remove_disabled_memory_backup ensure_needrestart_conf refresh_config refresh_owner_timezone set_hostname \
-            dpkg ensure_bwrap ensure_sandbox ensure_swap ensure_no_sshd ensure_user ensure_apps prune_traces \
+            dpkg ensure_bwrap ensure_sandbox ensure_swap ensure_host_tools ensure_no_sshd ensure_user ensure_apps prune_traces \
             ensure_shared_memory ensure_skills ensure_git_hooks refresh_extra_accounts install_unit ensure_mcp \
             ensure_gateway remove_browser_experiment ensure_home_line ensure_analytics log deploy_note; do
   eval "$name() { :; }"

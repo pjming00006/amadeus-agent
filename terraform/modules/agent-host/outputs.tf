@@ -21,6 +21,12 @@ output "host_artifact" {
   value       = "s3://${aws_s3_bucket.artifacts.id}/${aws_s3_object.host.key}"
 }
 
+output "host_tools" {
+  description = "Tool bundles listed in the host configuration."
+  value       = try(jsondecode(aws_ssm_parameter.config.value).settings.host_tools, [])
+  sensitive   = true
+}
+
 output "data_snapshot_policy_id" {
   description = "DLM policy that snapshots the data volume daily (null when data_snapshot_keep = 0)."
   value       = one(aws_dlm_lifecycle_policy.data[*].id)
