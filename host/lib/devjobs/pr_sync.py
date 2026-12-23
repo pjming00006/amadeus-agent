@@ -1,16 +1,13 @@
 """Open agent/* PRs that stop merging cleanly while they wait for the owner: one card at a time, Sync on a tap.
 
 Full scans (no timer, nothing that wakes the host or counts as activity for idle stop, lib/idle_stop.py):
-  - GitHub says something changed: the repo's webhook -> the wake-bot Lambda (src/github_webhook.py: signature,
-    allowlist, push to the default branch or an agent PR opened / reopened / ready_for_review / closed /
-    synchronize / converted_to_draft) -> {"command": "pr_rescan", "repo": "owner/name", "trace_id"} on the chat
-    queue, delayed a little -> the bridge -> request_rescan(): the repo must be a clone in ~/workspace; requests
-    for a repo already waiting are coalesced, one scan runs at a time on one thread. While the host is off, the
-    message waits in SQS (up to a day);
-    A submitted PR review comes the same way, with its PR, id and commit under "review" (kept in STATE before the
-    message is acknowledged, like an unmerged close). The scan then takes it (take_reviews, lib/devjobs/outside_review.py);
-  - the chat bridge starts, e.g. after a host wake (telegram_bridge.main -> scan_all(): every repo a job ran on):
-    the safety net for missed webhooks and for repos without one (make github-webhook);
+  - src/github_webhook.py verifies GitHub events and queues pr_rescan for default-branch pushes, agent PR
+    changes and submitted reviews. SQS holds messages for up to a day while the host is off. For clones in
+    ~/workspace, request_rescan() coalesces pending requests per repo and runs one scan at a time.
+    The bridge saves reviews in STATE with their trace IDs before acknowledging them. take_reviews() passes
+    them to outside_review.take() during the scan.
+  - At bridge startup, scan_all() covers repos with jobs, live subscriptions or waiting reviews, even if a
+    webhook was missed or never configured.
   - the owner taps Ignore on a card (the next PR's card follows).
 The card goes to the dev chat when the owner set one (/devchat, lib/chat/dev_chat.py route() + deliver(): a migrated
 group is followed, a gone one falls back to the owner's chat with a "↪️ Sent here" line, and so does a dev chat the
@@ -56,7 +53,7 @@ Taps (the wake-bot Lambda's chat callbacks: owner check, activity record; the br
   chat:syncignore:<card>    -> {"command": "sync_ignore", "token": "<card>"} (doesn't wake the host) -> ignore():
                                that PR is skipped at this main commit, then a rescan shows the next one
 State: STATE under a file lock: "repos": {repo: {"live": card id, "done": {PR: base SHA}, "ready": {PR: time},
-"reviews": {review id: {"number", "commit"}} (submitted, not taken yet)}}, "cards": {id: {..., "status": open | queued |
+"reviews": {review id: {"number", "commit", optional "trace_id"}}}}, "cards": {id: {..., "status": open | queued |
 busy | failed | ignored | outdated}}. Cards from before one-card-at-a-time (no "status") are out of date.
 Pre-merge checks: after each scan its snapshot (SHAs, which PRs are clean, drafts, busy) goes to
 lib/devjobs/pr_validate.py, which runs `make validate` on main + each clean PR on its own thread and keeps one
@@ -110,6 +107,14 @@ def dev_jobs():
 
 # --- State -------------------------------------------------------------------------------------------------
 
+def read_state():
+    """Read a snapshot. Writers replace STATE atomically under locked_state()."""
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 class locked_state:
     """`with locked_state() as state:` the state, written back on exit (an exclusive lock meanwhile)."""
 
@@ -117,10 +122,7 @@ class locked_state:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         self.lockf = STATE.with_suffix(".lock").open("a")
         fcntl.flock(self.lockf, fcntl.LOCK_EX)
-        try:
-            self.state = json.loads(STATE.read_text())
-        except (OSError, ValueError):
-            self.state = {}
+        self.state = read_state()
         self.state.pop("notified", None)  # from before one-card-at-a-time
         self.state.setdefault("repos", {})
         self.state.setdefault("cards", {})
@@ -500,11 +502,11 @@ def card_message(repo, base, base_sha, pr, card, waiting=0):
 
 
 def scan_all(notices, chat_id):
-    """Bridge start: scan every repo a dev job ran on or a live PR subscription follows (cards to the dev chat when
-    one is set). Never raises."""
+    """Bridge start: scan repos with jobs, live PR subscriptions or waiting reviews. Never raises."""
     try:
         chat, note = notices.dev_route(chat_id, chat_id) if notices else (chat_id, None)
         repos = {j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")}
+        repos.update(repo for repo, rs in read_state().get("repos", {}).items() if rs.get("reviews"))
         try:
             repos.update(pr_subscriptions.startup_repos())
         except (OSError, ValueError):
@@ -543,14 +545,19 @@ def record_webhook_close(full_name, closure, trace_id):
         dev_job_gates.record_unmerged_close(repo, closure["number"], closure["at"], trace_id)
 
 
-def record_webhook_review(full_name, review):
+def record_webhook_review(full_name, review, trace_id=None):
     """Keep the verified event before the bridge acknowledges it or coalesces the rescan."""
     if repo := local_repo(full_name):
+        entry = {"number": review["number"], "commit": review["commit"]}
+        if valid_id := tracing.valid_trace_id(trace_id):
+            entry["trace_id"] = valid_id
         with locked_state() as state:
             waiting = repo_state(state, repo).setdefault("reviews", {})
-            waiting[str(review["id"])] = {"number": review["number"], "commit": review["commit"]}
-            for old in sorted(waiting, key=int)[:-REVIEWS_KEPT]:
-                del waiting[old]
+            waiting[str(review["id"])] = entry
+            dropped = [waiting.pop(old) for old in sorted(waiting, key=int)[:-REVIEWS_KEPT]]
+        for old in dropped:
+            tracing.write_action("pr_sync", "pr_sync.review", "refused", "queue_full",
+                                 old.get("trace_id") or tracing.new_trace_id(), pr=old["number"])
 
 
 def take_reviews(repo, repo_dir, gh, trace_id):
@@ -561,15 +568,17 @@ def take_reviews(repo, repo_dir, gh, trace_id):
             with locked_state() as state:
                 waiting = dict(repo_state(state, repo).get("reviews") or {})
             for rid in sorted(waiting, key=int):
-                pr = waiting[rid]["number"]
+                review = waiting[rid]
+                pr = review["number"]
+                review_trace = tracing.valid_trace_id(review.get("trace_id")) or trace_id
                 try:
-                    outcome, reason, meta = outside_review.take(repo, repo_dir, gh, pr, int(rid), waiting[rid]["commit"],
-                                                                trace_id)
+                    outcome, reason, meta = outside_review.take(repo, repo_dir, gh, pr, int(rid), review["commit"],
+                                                                review_trace)
                 except Exception as e:  # noqa: BLE001
                     log(f"PR review on {repo} #{pr}: {e!r}")
-                    tracing.write_action("pr_sync", "pr_sync.review", "error", type(e).__name__, trace_id, pr=pr)
+                    tracing.write_action("pr_sync", "pr_sync.review", "error", type(e).__name__, review_trace, pr=pr)
                     continue
-                tracing.write_action("pr_sync", "pr_sync.review", outcome, reason, trace_id, pr=pr, **meta)
+                tracing.write_action("pr_sync", "pr_sync.review", outcome, reason, review_trace, pr=pr, **meta)
                 with locked_state() as state:
                     repo_state(state, repo).get("reviews", {}).pop(rid, None)
         except Exception as e:  # noqa: BLE001  (never fails the scan)

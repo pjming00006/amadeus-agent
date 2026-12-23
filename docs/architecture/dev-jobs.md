@@ -699,10 +699,15 @@ own claim. Tests: `tests/test_review_override.py`.
 An agent outside this host can review an `agent/*` PR, whoever wrote it, by leaving a GitHub PR review (AGENTS.md has
 the format). The host records it and uses it like a published review of its own jobs (`outside_review.py`).
 
-- **Path.** GitHub's webhook for a submitted review becomes the same `pr_rescan` message as everything else, with the
-  verified PR number, review id and commit added, like an unmerged closure. The bridge keeps them in `pr-sync.json`
-  before it acknowledges the message, and the scan hands them to `outside_review.take()` after it logged the PR's
-  push facts. A review that GitHub, git or root couldn't answer for waits for the next scan.
+- **Queue.** Before acknowledging a submitted review's `pr_rescan` message, the bridge saves the verified PR number,
+  review id, commit and any valid webhook trace id in `pr-sync.json`. It keeps up to 50 waiting reviews per repo.
+  It drops the oldest first. Each drop logs one `pr_sync.review` action under the saved trace id or a new one.
+  The outcome is `refused`, the reason is `queue_full` and the only metadata is the PR number.
+  The host checks the marker later, when it fetches the review.
+- **Scan.** After logging the PR's push facts, the scan passes each waiting review to `outside_review.take()`.
+  The call and its `pr_sync.review` action use the saved trace id or, if absent, the scan's. If GitHub, git or root
+  is unavailable, the review waits for the next scan. At startup the bridge scans repos with waiting reviews
+  even if they have no jobs or live PR subscriptions.
 - **What counts.** A `COMMENTED` review whose body starts with the line `[outside-review]`, on the commit that is the
   open PR's head at that moment, with a readable verdict block. The PR must target the default branch, and that branch
   must have a machine-readable review policy. Anything else is only an action event: `pr_sync.review` `noop`
