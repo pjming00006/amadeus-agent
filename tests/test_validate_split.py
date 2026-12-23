@@ -89,16 +89,24 @@ class WorkflowsTest(unittest.TestCase):
                 self.assertEqual(wf["permissions"], {"actions": "read", "contents": "read"})
                 self.assertEqual(list(wf["jobs"]), [name])
                 job = wf["jobs"][name]
+                self.assertNotIn("if", job)
                 self.assertTrue(job["timeout-minutes"])
                 checkout, changes, *checks = job["steps"]
+                self.assertNotIn("if", checkout)
                 self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
                 self.assertEqual(checkout["with"], {"persist-credentials": False, "fetch-depth": 0})
                 self.assertEqual(changes["id"], "changes")
                 self.assertEqual(changes["if"], "github.event_name == 'schedule'")
                 self.assertEqual(changes["env"], {"GH_TOKEN": "${{ github.token }}"})
                 self.assertEqual(changes["run"], f"python3 -I scripts/ci-changes.py {name}")
+                run_checks = "steps.changes.outputs.skip != 'true'"
                 for step in checks:
-                    self.assertIn("steps.changes.outputs.skip != 'true'", step["if"])
+                    expected = run_checks
+                    if step.get("run") == "make dev-code":
+                        expected += " && steps.dev-tools.outputs.cache-hit != 'true'"
+                    elif step.get("uses", "").startswith("actions/upload-artifact@"):
+                        expected = "${{ !cancelled() && steps.changes.outputs.skip != 'true' }}"
+                    self.assertEqual(step.get("if"), expected, step["name"])
 
     def test_validate_yml_runs_the_code_half_without_terraform(self):
         wf = self.load("validate.yml")
@@ -117,8 +125,8 @@ class WorkflowsTest(unittest.TestCase):
         self.assertEqual(upload["with"]["name"], "ra-test-results-${{ github.run_attempt }}")
         self.assertEqual(upload["with"]["path"], ".build/test-results.json")
         self.assertIs(upload["with"]["include-hidden-files"], True)  # .build/ is a hidden directory
-        self.assertEqual(upload["if"], "${{ !cancelled() && steps.changes.outputs.skip != 'true' }}")
         cache = next(s for s in wf["jobs"]["validate"]["steps"] if s.get("uses", "").startswith("actions/cache@"))
+        self.assertEqual(cache["id"], "dev-tools")
         self.assertTrue(cache["with"]["key"].startswith("dev-code-"), cache["with"]["key"])
 
     def test_terraform_yml_runs_the_terraform_half_read_only(self):
