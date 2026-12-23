@@ -231,9 +231,9 @@ class ContinueSteps:
 
     def starts_at(self):
         """A loop extension's signed start_head (ra_common/signed.py extend_request): the PR, origin and checkout
-        must be at it before the continuation starts. A lease handoff of the extension (continuation_of) resumes
-        later work, so it isn't held to it; nor are later fixes in the extension."""
-        return None if self.job.get("continuation_of") else self.job.get("start_head")
+        must be at it before the continuation starts. A lease handoff (continuation_of) or the owner's Retry tap
+        (retry_of) resumes later work, so it isn't held to it; nor are later fixes in the extension."""
+        return None if self.job.get("continuation_of") or self.job.get("retry_of") else self.job.get("start_head")
 
     def checkout_continued(self, repo_dir, gh, base, dev_dir, cont):
         """Check out an existing branch on origin. Return the branch and its open PR, if named."""

@@ -177,7 +177,8 @@ request carries no routing fields: like a granted review, the worker resolves th
 fallback at the first turn, so a retired first profile falls back to the next. It also carries the finish head
 as `start_head`, the way a review carries `expected_head`: before it starts, the worker checks that the PR, origin
 and the local branch are still at that head, and fails without any work if anyone pushed after the loop ended.
-Later fixes in the extension move the branch as usual. Eligibility reuses `pr.review`'s protected slot: when the
+Later fixes in the extension move the branch as usual, and a lease handoff or the owner's Retry of a failed
+extension continues from the current head. Eligibility reuses `pr.review`'s protected slot: when the
 bridge notes the matched job event (`ra-turn note sub`, step `matched`) root records it for that job, head and
 event trace if the Subscription is active and root's kept finish of that job is exhausted, on the bound PR and
 later than the Subscription was signed. Any later step under that trace (delivered, silent, failed, skipped)
@@ -223,7 +224,7 @@ events. A missing session gets no recovery beyond the notice. An event skipped f
 error is not retried. Comments and reviews do not trigger events. Without `loop.extend`, Subscriptions never
 start fixes or make decisions. With it, an event turn may decide once to continue an exhausted dev loop, which
 then makes fixes on the PR.
-Follow-ups from review rounds 2 and 3 (owner decisions 2026-12-23): root records the `loop.extend` use when it
+Follow-ups from review rounds 2 and 3 (owner decisions 2026-12-22): root records the `loop.extend` use when it
 signs, so a failed queue write after signing uses the grant up without an extension (the owner continues by hand).
 Root stamps a finish when it receives the worker's note, so a finish note first lost and then resent by
 `loop_recovery.repair` after the Subscription began counts as newer than it. Jobs that finished before this deploy

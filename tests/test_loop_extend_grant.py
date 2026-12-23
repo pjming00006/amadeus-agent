@@ -662,14 +662,28 @@ class WorkerTest(ReviewOnlyRepo):
         self.assertEqual(job["initial_head"], self.tip)
         self.assertEqual(job.get("run_profile_id"), "claude-main")
 
-    def test_push_after_queueing_stops_it_before_any_work(self):
+    def push_to_branch(self, text):
         self.sh(self.clone, "fetch", "--quiet", "origin", BRANCH)
-        self.sh(self.clone, "switch", "--quiet", "-c", "pushed", f"origin/{BRANCH}")
-        (self.clone / "f.txt").write_text("someone else's push\n")
-        self.sh(self.clone, "commit", "--quiet", "-am", "pushed after the loop ended")
+        self.sh(self.clone, "switch", "--quiet", "-C", "pushed", f"origin/{BRANCH}")
+        (self.clone / "f.txt").write_text(text)
+        self.sh(self.clone, "commit", "--quiet", "-am", text.strip())
         self.sh(self.clone, "push", "--quiet", "origin", f"pushed:{BRANCH}")
         self.sh(self.clone, "switch", "--quiet", "main")
+        return self.sh(self.origin, "rev-parse", BRANCH)
+
+    def test_push_after_queueing_stops_it_before_any_work(self):
+        self.push_to_branch("someone else's push\n")
         self.assert_not_started(self.extend())
+
+    def test_retry_of_a_failed_extension_continues_from_the_current_head(self):
+        """The extension pushed a round-1 fix, then failed (say, a usage limit): the owner's Retry tap carries the
+        signed start_head (job_failures.retry) but continues from where the extension left the branch."""
+        fixed = self.push_to_branch("the extension's round-1 fix\n")
+        self.assertNotEqual(fixed, self.tip)
+        job = self.extend(retry_of="abc999")
+        self.assertEqual(job["status"], "done", job.get("error"))
+        self.assertEqual(job["initial_head"], fixed)
+        self.assertEqual(job.get("run_profile_id"), "claude-main")
 
     def test_github_head_moved_stops_it_before_any_work(self):
         with mock.patch.object(support.FakeGitHub, "head_sha", return_value="c" * 40):
