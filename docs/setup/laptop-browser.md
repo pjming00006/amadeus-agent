@@ -29,8 +29,9 @@ capture, no taking over your mouse or keyboard). **Off by default: you switch it
 ### One-time setup (after this change is deployed; on the Mac, from this checkout)
 
 Needs the [browser home line](home-line.md) pairing (Tailscale on the Mac and the host). Google Chrome must be
-in `/Applications`. The launch agent uses this checkout's `.venv/bin/python`
-([`.python-version`](../../.python-version)). If you move the checkout, rerun `make dev` and
+in `/Applications`. Installation copies the launcher and daemon. On each start, the launcher checks
+this checkout's `.venv/bin/python` against [`.python-version`](../../.python-version).
+If you move the checkout, rerun `make dev` and
 `make agent-browser-install` from its new location.
 
 1. **Tailscale ACL**: also let the host reach the agent browser's port. Next to the home-line rule, add

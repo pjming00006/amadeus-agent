@@ -9,7 +9,6 @@ import unittest
 from pathlib import Path
 
 import yaml
-
 from support import ROOT
 
 
@@ -41,7 +40,7 @@ class DevPythonTest(unittest.TestCase):
         path.chmod(0o755)
 
     def command(self, *args, cwd=None):
-        return subprocess.run(args, cwd=cwd or self.root, env=self.env, stdin=subprocess.DEVNULL,
+        return subprocess.run(args, check=False, cwd=cwd or self.root, env=self.env, stdin=subprocess.DEVNULL,
                               text=True, capture_output=True, timeout=20)
 
     def test_validate_checks_runner_even_with_a_matching_venv(self):
@@ -86,20 +85,35 @@ class DevPythonTest(unittest.TestCase):
         self.copy("laptop/agent-browser/agent_browser.py")
         for name in ("home-proxy", "agent-browser"):
             with self.subTest(name=name):
+                self.copy("scripts/dev-python.sh")
+                self.copy(".python-version")
+                python.unlink(missing_ok=True)
                 python.symlink_to(sys.executable)
                 app = self.root / "Library/Application Support" / f"remote-agent-{name}"
                 app.mkdir(parents=True)
                 (app / "config.json").write_text("{}")
-                result = self.command(self.copy(f"laptop/{name}/{name}.sh"), "install")
+                installer = self.copy(f"laptop/{name}/{name}.sh")
+                result = self.command(installer, "install")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 plist = self.root / "Library/LaunchAgents" / f"com.remote-agent.{name}.plist"
                 args = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+                # Changing branches must not replace the code launchd runs at login.
+                self.script(self.helper, "exit 97")
+                self.assertEqual(Path(args[0]), app / "dev-python.sh")
+                result = self.command(*args[:-1], "--help", cwd=self.tools)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout)
                 # Run exactly what launchd will run, without starting a real service.
                 daemon = app / (name.replace("-", "_") + ".py")
-                daemon.write_text("import sys\nprint(sys.flags.isolated, *sys.argv[1:])\n")
+                daemon.write_text("import sys\nprint(sys.flags.isolated, sys.flags.no_site, *sys.argv[1:])\n")
                 result = self.command(*args, cwd=self.tools)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "1 serve\n")
+                self.assertEqual(result.stdout, "1 1 serve\n")
+                (self.root / ".python-version").write_text("3.99\n")
+                result = self.command(*args, cwd=self.tools)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("3.99", result.stderr)
+                self.copy(".python-version")
                 python.unlink()
                 for state in ("missing", "old"):
                     with self.subTest(state=state):
@@ -110,6 +124,9 @@ class DevPythonTest(unittest.TestCase):
                         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
                         self.assertIn("make dev-code", result.stderr)
                 python.unlink(missing_ok=True)
+                result = self.command(installer, "uninstall")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((app / "dev-python.sh").exists())
 
     def test_invalid_venv_stops_before_cache_terraform_or_file_check(self):
         self.script(self.bin / "terraform", "touch called")

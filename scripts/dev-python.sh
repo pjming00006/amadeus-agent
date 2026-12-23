@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Print the checked interpreter for laptop scripts, even when called outside make.
 set -euo pipefail
-root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+if [ "${1:-}" = --run-agent ]; then
+  # launchd runs the installed copy. Only the pin and venv live in the checkout.
+  root=$2
+else
+  root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+fi
 pin=$(<"$root/.python-version")
 python="$root/.venv/bin/python"
 
@@ -48,8 +53,20 @@ if [ ! -x "$python" ] || [ "$(minor "$python")" != "$pin" ]; then
   echo "dev-python: .venv needs Python $pin. Run 'make dev-code' or 'make dev'." >&2
   exit 1
 fi
-if [ "${1:-}" = --run ]; then
-  shift
-  exec "$python" -I "$@"
-fi
-printf '%s\n' "$python"
+case ${1:-} in
+  --install-agent)
+    # Keep the launcher with the daemon. Return the checkout path for the plist.
+    install -m 755 "$0" "$2/dev-python.sh"
+    "$python" -IS -c 'import html, sys; print(html.escape(sys.argv[1]))' "$root"
+    ;;
+  --run-agent)
+    shift 2
+    # Both daemons use only the standard library and their installed modules.
+    exec "$python" -IS "$@"
+    ;;
+  --run)
+    shift
+    exec "$python" -I "$@"
+    ;;
+  *) printf '%s\n' "$python" ;;
+esac

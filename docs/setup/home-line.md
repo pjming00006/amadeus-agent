@@ -49,8 +49,9 @@ logins, forms, typing or buying. Off by default. How it works and its limits:
 5. **Start the proxy**: `make home-proxy-install` (a launchd agent that starts at login, from
    `~/Library/Application Support/remote-agent-home-proxy`; macOS may ask once whether Python may accept
    incoming connections: allow it). `make home-proxy-status` shows it; its log is
-   `~/Library/Logs/remote-agent-home-proxy.log`. The agent uses this checkout's `.venv/bin/python`
-   ([`.python-version`](../../.python-version)). If you move the checkout, rerun `make dev` and
+   `~/Library/Logs/remote-agent-home-proxy.log`. Installation copies the launcher and proxy.
+   On each start, the launcher checks this checkout's `.venv/bin/python` against
+   [`.python-version`](../../.python-version). If you move the checkout, rerun `make dev` and
    `make home-proxy-install` from its new location.
 6. **Switch on**: `/homeline on` in Telegram, then `/homeline status` (`Mac proxy: reachable`).
 7. **Check**: ask the agent "open https://www.reddit.com/search/?q=backpacking+tent with the browser". The
