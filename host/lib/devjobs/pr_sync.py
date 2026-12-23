@@ -1,16 +1,13 @@
 """Open agent/* PRs that stop merging cleanly while they wait for the owner: one card at a time, Sync on a tap.
 
 Full scans (no timer, nothing that wakes the host or counts as activity for idle stop, lib/idle_stop.py):
-  - GitHub says something changed: the repo's webhook -> the wake-bot Lambda (src/github_webhook.py: signature,
-    allowlist, push to the default branch or an agent PR opened / reopened / ready_for_review / closed /
-    synchronize / converted_to_draft) -> {"command": "pr_rescan", "repo": "owner/name", "trace_id"} on the chat
-    queue, delayed a little -> the bridge -> request_rescan(): the repo must be a clone in ~/workspace; requests
-    for a repo already waiting are coalesced, one scan runs at a time on one thread. While the host is off, the
-    message waits in SQS (up to a day);
-    A submitted PR review comes the same way, with its PR, id and commit under "review" (kept in STATE before the
-    message is acknowledged, like an unmerged close). The scan then takes it (take_reviews, lib/devjobs/outside_review.py);
-  - the chat bridge starts, e.g. after a host wake (scan_all(): repos with jobs, live subscriptions or waiting reviews):
-    the safety net for missed webhooks and for repos without one (make github-webhook);
+  - src/github_webhook.py verifies GitHub events and queues pr_rescan for default-branch pushes, agent PR
+    changes and submitted reviews. SQS holds messages for up to a day while the host is off. For clones in
+    ~/workspace, request_rescan() coalesces pending requests per repo and runs one scan at a time.
+    The bridge saves reviews in STATE with their trace IDs before acknowledging them. take_reviews() passes
+    them to outside_review.take() during the scan.
+  - At bridge startup, scan_all() covers repos with jobs, live subscriptions or waiting reviews, even if a
+    webhook was missed or never configured.
   - the owner taps Ignore on a card (the next PR's card follows).
 The card goes to the dev chat when the owner set one (/devchat, lib/chat/dev_chat.py route() + deliver(): a migrated
 group is followed, a gone one falls back to the owner's chat with a "↪️ Sent here" line, and so does a dev chat the
