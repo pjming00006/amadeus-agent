@@ -98,7 +98,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - A to-do for the owner, something THEY must do ("remind me to call…"), `agent-tasks create --todo`: tasks.md, then todos.md
 - A one-time check-back for yourself, `agent-tasks followup`: followups.md
 - A one-time question about the owner's plan, `agent-tasks checkin`: checkins.md
-- Background coding jobs that open a PR, `agent-dev`: dev-jobs.md
+- Background coding jobs, PR progress and owner controls in any chat, `agent-dev`: dev-jobs.md
 - Sending email, `sudo ra-email` (drafts to anyone off the allowlist wait for the owner): email.md
 - Email the owner forwards or sends to the bot, `~/mail/archive/` and `sudo ra-mail`: mail.md
 - The bot's Google Drive, `sudo ra-drive` (shares and links wait for the owner): drive.md
@@ -119,7 +119,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 
 - Recent events in other chats → Feed, included in owner chat turns when enabled and there are updates.
 - Unfinished, waiting or off limits → Open loops in owner turns. For all items use `loops list`. Read loops.md
-- PR status → PR Subscription Feed, only in the conversation with a Subscription. For `pr-sub` read pr-subscriptions.md
+- PR status → `agent-dev status` in any owner chat. For the PR Subscription Feed (`pr-sub`) read pr-subscriptions.md
 - Earlier chat → `recall` for 90 days of owner messages and delivered replies, no tool output. Read recall.md
 - Approvals and actions → `activity`, a source for the Feed. Read activity.md
 - Decisions and preferences to keep → agent memory, shared across sessions.

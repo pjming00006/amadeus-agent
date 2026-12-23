@@ -79,6 +79,7 @@ class RaTurnSignTest(unittest.TestCase):
 
     def setUp(self):
         self.rt = support.load_tool("ra-turn")
+        self.enterContext(mock.patch.object(self.rt, "in_bridge_turn", return_value=True))
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         pathlib.Path(self.tmp, "approval.key").write_text(KEY.hex() + "\n")
@@ -222,10 +223,26 @@ class RaTurnSignTest(unittest.TestCase):
             self.assertEqual(self.ra_turn(["check", "job"], child, cgroup=self.rt.JOBS_CGROUP)[0], 0)
             self.assertEqual(self.ra_turn(["check", "job"], child, cgroup=self.rt.JOBS_CGROUP)[0], 3)
 
+    def test_job_starts_outside_owner_turns_require_bridge_taps(self):
+        job = dj.new_job("r", "A change", "", "claude", "main")
+        with mock.patch.object(self.rt, "in_bridge_turn", return_value=False), \
+                mock.patch.object(turn, "bridge_main_pid", return_value=1234), \
+                mock.patch.object(turn, "sudo_caller", return_value=4321) as caller:
+            retry = dict(job, retry_of="first1")
+            for request in (job, retry):
+                self.assertEqual(self.ra_turn(["sign", "job"], request)[0], 3)
+            caller.return_value = 1234
+            self.assertEqual(self.ra_turn(["sign", "job"], retry)[0], 0)
+
     def test_sync_continuation_cannot_drop_sync_mode(self):
         target = {"branch": "agent/branch", "pr": 49}
         parent = dj.new_job("r", "Sync", "", "claude", "main", continues=target, sync=True)
-        _, stamp, _ = self.ra_turn(["sign", "job"], parent)
+        # The bridge queues the Sync tap. The jobs worker continues it later.
+        with mock.patch.object(self.rt, "in_bridge_turn", return_value=False), \
+                mock.patch.object(turn, "bridge_main_pid", return_value=1234), \
+                mock.patch.object(turn, "sudo_caller", return_value=1234):
+            code, stamp, err = self.ra_turn(["sign", "job"], parent)
+        self.assertEqual(code, 0, err)
         parent["signed"] = json.loads(stamp)
         child = dj.new_job("r", "Sync", "", "claude", "main", continues=target, sync=True,
                            after=["hold01"], continuation_of=parent["id"])

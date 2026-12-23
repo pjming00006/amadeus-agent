@@ -11,6 +11,7 @@ from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
 from chat.notice_format import Detailed, compact_duration, notice, shorten
 from ra_common.text import one_line
+from ra_common import signed
 
 MAX_ROUNDS = REGISTRY["dev_review_rounds"].default  # jobs admitted before per-job budgets
 
@@ -41,7 +42,139 @@ JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌
 UNVERIFIED = "needs attention · outcome not verified"
 UNVERIFIED_CHECK = "Check: the saved worktree, the PR and its reviews before a continuation"
 VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly",
-                 "accepted": "accepted with follow-ups"}
+                 "accepted": "accepted with follow-ups", "needs attention": "needs attention",
+                 "failed": "failed", "pr wait": "waiting for a PR"}
+STEPS = {"dev": ("development", "developer"), "fix": ("fix", "developer"),
+         "review": ("review", "reviewer"), "merge_review": ("merge review", "reviewer"),
+         "review_only": ("review only", "reviewer"), "sync": ("sync", "worker"),
+         "continue": ("checking the PR", "worker"), "resume": ("resuming", "worker"),
+         "final_check": ("final merge check", "worker"), "finish": ("finishing", "worker")}
+STAGES = {"starting": "starting", "push_pending": "checking push", "edit_pending": "updating PR",
+          "pushed": "changes published", "publication_pending": "publishing review",
+          "published": "checking review", "stale": "head changed", "settled": "finishing"}
+
+
+def result_words(event):
+    """Use only the codes and commits recorded with this event."""
+    if event.get("phase") == "unpublished":
+        return "review unpublished"
+    if event.get("phase") == "stopped":
+        return "stopped with findings"
+    if event.get("phase") == "exhausted":
+        return "round limit reached"
+    verdict = str(event.get("outcome") or "").replace("_", " ")
+    if verdict == "approve" and event.get("reviewed_head") and event.get("head") != event["reviewed_head"]:
+        return "earlier review approved"
+    return VERDICT_WORDS.get(verdict, event.get("word", "job ended"))
+
+
+def short_head(head):
+    return head[:7] if isinstance(head, str) and signed.GIT_OID(head) else "unknown"
+
+
+def job_head(job):
+    saved = job.get("loop_state") or {}
+    steps = job.get("step_reports") or []
+    if job.get("facts_unverified"):
+        return None
+    state = saved.get("state") or {}
+    # The worker may have confirmed a push without advancing the controller.
+    published = steps[-1].get("head") if steps else None
+    if job.get("finished_head"):
+        return job["finished_head"]
+    if published and (saved.get("stage") in ("push_pending", "pushed")
+                      or (job.get("verdict") == "needs attention" and state.get("head") == job.get("review_commit"))):
+        return published
+    return (state.get("head") or published or job.get("review_commit")
+            or job.get("initial_head") or job.get("expected_head"))
+
+
+def finish_fields(job):
+    """Snapshot the outcome once, before any later PR change or Feed delivery."""
+    phase = "ended"
+    if job.get("status") == "done":
+        if job.get("verdict") == "changes" and not job.get("review_only") and not job.get("sync"):
+            if job.get("stop_after_round"):
+                phase = "stopped"
+            elif job.get("round") == review_rounds(job):
+                phase = "exhausted"
+        if job.get("review_published") is False and job.get("verdict") == "approve":
+            phase = "unpublished"
+    fields = {"phase": phase}
+    for name, value in (("head", job_head(job)), ("reviewed_head", job.get("review_commit"))):
+        if isinstance(value, str) and signed.GIT_OID(value):
+            fields[name] = value
+    return fields
+
+
+def last_review(job):
+    reports = job.get("review_reports") or []
+    state = (job.get("loop_state") or {}).get("state") or {}
+    report = reports[-1] if reports else {}
+    verdict = report.get("verdict") or state.get("verdict") or job.get("verdict")
+    head = report.get("head") or state.get("reviewed_head") or job.get("review_commit")
+    if verdict in ("approve", "changes", "needs attention") and (head or verdict != "needs attention"):
+        return VERDICT_WORDS[verdict], head, report.get("unpublished") or job.get("review_published") is False
+    return None
+
+
+def round_label(job):
+    limit = 1 if job.get("sync") else review_rounds(job)
+    rnd = job.get("round") or job.get("completed_rounds", 0)
+    if job["status"] == "running":
+        step = (job.get("loop_state") or {}).get("step") or {}
+        if step.get("action") in ("dev", "fix", "review", "review_only", "sync"):
+            rnd = max(rnd, job.get("completed_rounds", 0) + 1)
+    return f"{min(limit, rnd)}/{limit}"
+
+
+def pending_control(job):
+    if job.get("stopping") == "now":
+        return "Immediate stop requested"
+    if job.get("stopping"):
+        return "Stopping after this step"
+    if job.get("stop_after_round"):
+        return "Stop requested after this round"
+    if job.get("requested_rounds"):
+        return f"Rounds requested: {job['requested_rounds']} at the next step"
+    return None
+
+
+def progress(job):
+    """A saved step says what the worker is doing, never that a future step succeeded."""
+    status = job["status"]
+    if status == "queued":
+        return "queued", "worker"
+    if status == "running":
+        if job.get("finishing"):
+            return "finishing", "worker"
+        if wait := job.get("waiting"):
+            holder = str(wait.get("for") or "")
+            return "paused", f"waiting for job {holder}" if signed.JOB_ID(holder) else "waiting for files"
+        saved = job.get("loop_state") or {}
+        if stage := STAGES.get(saved.get("stage")):
+            return stage, "worker"
+        return STEPS.get((saved.get("step") or {}).get("action"), ("running", "worker"))
+    verdict = job.get("verdict")
+    if job.get("facts_unverified") or verdict == "needs attention":
+        return (UNVERIFIED if job.get("facts_unverified") else "needs attention",
+                "owner checks the worktree, PR and reviews")
+    if status == "failed":
+        return "failed", "owner checks the failure before retrying"
+    if status == "cancelled":
+        return "cancelled", "no further steps"
+    if job.get("continuation_id"):
+        return "waiting for a PR", "worker after merge"
+    if verdict == "changes":
+        stage = result_words(dict(finish_fields(job), outcome=verdict))
+        return stage, "author fixes findings" if job.get("review_only") else "owner reviews findings"
+    if verdict == "approve":
+        if job.get("review_published") is False:
+            return "review unpublished", "owner checks the review"
+        if not job.get("pr_number"):
+            return "review complete", "owner checks the branch"
+        return result_words(dict(finish_fields(job), outcome=verdict)), "owner checks the head before merge"
+    return VERDICT_WORDS.get(verdict, "done"), "owner checks the result"
 
 
 def job_account(job):
@@ -77,6 +210,9 @@ def job_state(job, now, position=None):
         so_far = compact_duration((now - started).total_seconds()) if started else None
         word = "paused" if job.get("waiting") else "running"
         state = f"{word} {so_far}" if so_far else word
+        if job.get("loop_state"):
+            stage, actor = progress(job)
+            return f"{state} · {stage} {round_label(job)} · {actor}"
         if job.get("round"):
             state += f" · review {job['round']}/{review_rounds(job)}"
         return state
@@ -97,6 +233,8 @@ def job_state(job, now, position=None):
         if rnd := stopped_round(job):
             state += f" · stopped after round {rnd}"
         verdict = job.get("verdict")
+        if job.get("loop_state") and verdict in ("approve", "changes") and not stopped_round(job):
+            return f"{state} · {progress(job)[0]}"
         return f"{state} · {VERDICT_WORDS.get(verdict, verdict)}" if verdict else state
     if status in ("failed", "cancelled"):
         return f"{status} · ran {ran}" if ran else status
@@ -193,16 +331,14 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
     if job.get("finishing") and job.get("status") == "running":
         lines.append("  Finishing")
     elif job.get("status") in ("queued", "running"):
-        if job.get("stopping") == "now":
-            lines.append("  Immediate stop requested")
-        elif job.get("stopping"):
-            lines.append("  Stopping after this step")
-        elif job.get("stop_after_round"):
-            lines.append("  Stop requested after this round")
-        elif job.get("requested_rounds"):
-            lines.append(f"  Rounds requested: {job['requested_rounds']} at the next step")
+        if pending := pending_control(job):
+            lines.append(f"  {pending}")
         elif not job.get("sync") and (job.get("max_rounds") or job.get("review_rounds")):
             lines.append(f"  Rounds left: {remaining(job)}")
+    if job.get("loop_id"):
+        lines.append(f"  Loop: {job['loop_id']}")
+        if job.get("status") in ("done", "failed", "cancelled"):
+            lines.append(f"  Next: {progress(job)[1]}")
     if job.get("facts_unverified"):
         lines.append(f"  {UNVERIFIED_CHECK}")
     if held:

@@ -968,12 +968,14 @@ class ContinueCliTest(unittest.TestCase):
         (self.tmp / "jobs").mkdir()
         (self.tmp / "workspace/r/.git").mkdir(parents=True)
         self.agent_dev = support.load_tool("agent-dev")
+        self.enterContext(mock.patch.object(dev_jobs.dev_job_git, "git", return_value="git@github.com:example/r.git"))
         p = mock.patch.object(self.agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True)
         p.start()
         self.addCleanup(p.stop)
         dev_jobs.save_job({"id": "old123", "repo": "r", "task": "The original task.", "title": "Original title",
                            "branch": "agent/original-old123", "pr_number": 49, "status": "failed",
-                           "created": "2026-11-29T10:00:00Z"})
+                           "github_repo": "example/r", "trace_id": "t_0000000012345678",
+                           "created": "2026-11-29T10:00:00Z", "finished": "2026-11-29T11:00:00Z"})
 
     def start(self, *extra):
         argv = ["agent-dev", "start", "--repo", "r", "--profile", "claude-main", *extra]
@@ -994,6 +996,7 @@ class ContinueCliTest(unittest.TestCase):
             self.assertEqual(job["max_rounds"], n)
         job, _ = self.start("--continue", "49", "--rounds", "1", "--task", "Handle zero.")
         self.assertEqual((job["max_rounds"], job["task"]), (1, "Handle zero."))
+        dev_jobs.job_path(job["id"]).unlink()  # test the default with no competing run
         with mock.patch.object(dev_jobs.host_config, "operational_limit", return_value=9):
             self.assertEqual(self.start("--continue", "49")[0]["max_rounds"], 5)
         for bad in ("0", "-1", "6", "1.5"):
@@ -1019,6 +1022,7 @@ class ContinueCliTest(unittest.TestCase):
                     self.assertNotIn("reasoning_effort", default)
                     self.assertNotIn("reasoning_effort", support.SIGNED_COPIES[default["id"]]["job"])
                     self.assertNotIn("Requested effort", out)
+                    dev_jobs.job_path(default["id"]).unlink()
                     job, out = self.start(*args, "--effort", "high")
                     self.assertIn(f"Queued job {job['id']}", out)
                     self.assertIn("First profile: claude-main. Requested effort: high.", out)
@@ -1059,7 +1063,8 @@ class ContinueCliTest(unittest.TestCase):
 
     def test_branch_and_explicit_task(self):
         job, _ = self.start("--continue", "agent/original-old123", "--task", "Finish the fix round.")
-        self.assertEqual(job["continues"], {"branch": "agent/original-old123"})
+        self.assertEqual(job["continues"], {"pr": 49, "branch": "agent/original-old123"})
+        self.assertEqual(job["target_repo"], "example/r")
         self.assertEqual(job["task"], "Finish the fix round.")
 
     def test_task_required_without_an_earlier_job(self):
@@ -1067,6 +1072,7 @@ class ContinueCliTest(unittest.TestCase):
         self.assertIn("pass --task", self.fails("--continue", "agent/other-abc123"))
         job, _ = self.start("--continue", "50", "--task", "Do it.")
         self.assertEqual(job["continues"], {"pr": 50})
+        self.assertEqual(job["target_repo"], "example/r")
 
     def test_refuses_non_agent_branches(self):
         for ref in ("main", "feature/x", "agent/../main", "agent/x y"):

@@ -79,6 +79,11 @@ class ReviewSteps:
             if not full:
                 self.loop = self.loop.synced(commit)
             step = loop_controller.Step(self.job["id"], "review" if full else "merge_review", self.phase[1], commit)
+            # A sync can move the checkout after the last saved step. Record the new
+            # head for status without arming another review on restart.
+            saved = (self.job.get("loop_state") or {}).get("state") or {}
+            if self.loop.head == commit and saved.get("head") != commit:
+                loop_recovery.save(self, "reviewing")
         # A sibling of the checkout keeps git status clean and stays readable by the reviewing user.
         directory = TemporaryDirectory(prefix=f"review-{rnd}-", dir=self.review_dir.parent) if full else nullcontext()
         with directory as path:

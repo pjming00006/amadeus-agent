@@ -238,6 +238,9 @@ class ContinueSteps:
                 self.fail(f"can't look up PR #{cont['pr']} without a GitHub identity; "
                           "continue it by branch name instead")
             pr = gh.get_pr(cont["pr"])
+            if self.job.get("target_repo") and (pr.get("number") != cont["pr"]
+                                                or (branch and branch != pr["head"]["ref"])):
+                self.fail("The selected PR or branch changed.", reason="pr_head_changed")
             if self.job.get("expected_head") and (pr.get("number") != cont["pr"]
                                                   or pr.get("head", {}).get("sha") != self.job["expected_head"]):
                 self.fail(f"PR #{cont['pr']} changed before the review started.", reason="pr_head_changed")

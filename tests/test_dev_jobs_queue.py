@@ -436,8 +436,7 @@ class QueueTraceTest(unittest.TestCase):
         running = job("can010", "queued", "")
         dev_jobs.claim(running)
         for timing in ("now", "after-round"):
-            with (mock.patch.object(agent_dev.turn_record, "read_only", return_value=True),
-                  mock.patch.object(agent_dev.turn_record, "current", return_value=agent_dev.subs.KIND),
+            with (support.live_turn(agent_dev.subs.KIND),
                   mock.patch.object(agent_dev.turn_record, "control_job") as control,
                   mock.patch.object(sys, "argv", ["agent-dev", "stop", "can010", timing]),
                   self.assertRaises(SystemExit)):
@@ -461,7 +460,7 @@ class QueueTraceTest(unittest.TestCase):
         dev_jobs.save_job(queued)
         agent_dev = support.load_tool("agent-dev")
         with (
-            mock.patch.object(agent_dev.turn_record, "read_only", return_value=True),
+            support.live_turn("jobfail"),
             mock.patch.object(sys, "argv", ["agent-dev", "cancel", "can002"]),
             self.assertRaises(SystemExit),
         ):

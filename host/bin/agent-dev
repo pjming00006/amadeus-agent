@@ -4,6 +4,9 @@
   agent-dev start --repo NAME --task TEXT [--rounds N] [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only | --rounds N] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
   agent-dev start ... --subscribe [--note TEXT] [--grant pr.review]
+  agent-dev status ID
+  agent-dev status --repo NAME --pr N
+  agent-dev continue LATEST_JOB_ID --rounds N [--profile NAME_OR_ID]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
@@ -11,7 +14,10 @@
   agent-dev stop ID after-round
   agent-dev rounds ID N
 
-NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
+Status follows a loop or linked job ID across conversations. Use the active job ID for stop and
+rounds. Use the latest finished development job ID for continue. No Subscription is needed.
+
+NAME is the exact name of a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
 opens a PR, and a reviewer agent reviews it (3 rounds by default). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
@@ -27,7 +33,10 @@ job waits.
 
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
 timed out. The job fixes open findings first when they match the current head. Otherwise it reviews first. --task
-defaults to the task of the earlier job on that PR/branch (required when there's none).
+defaults to the earlier development task, or the owner's manual review task if that's all
+there is. Supply --task if root no longer has the signed job. A branch linked to a PR gets
+the same checks as its number. A branch without a PR is bound to the clone's repository and
+its earlier job. Wait for the current run to finish before continuing it.
 
 --review-only (with --continue only): review the PR once and stop. The job runs the repo check once, has the
 reviewer review the branch tip with that result, posts the review on the PR and ends. No dev, fix or sync turn
@@ -67,13 +76,14 @@ the runner runs only jobs whose signature root checks (`ra-turn check job`, once
 """
 
 import argparse
+from contextlib import contextmanager
 import os
 import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 from devjobs import dev_jobs as dj  # noqa: E402
-from devjobs import dev_job_cards, job_queue  # noqa: E402
+from devjobs import dev_job_cards, job_queue, loop_status  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_job_routing  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
@@ -123,7 +133,36 @@ def granted_review(a):
     print(f"Queued job {job['id']} to review PR #{pr}.")
 
 
-def cmd_start(a, review_grant=False):
+@contextmanager
+def command_trace(action):
+    """Trace on the requesting turn even when the selected job has its own trace."""
+    try:
+        yield
+    except (ValueError, SystemExit):
+        dj.job_action({}, action, "refused", "request_refused")
+        raise
+    except OSError:
+        dj.job_action({}, action, "error", "job_io")
+        raise
+    else:
+        dj.job_action({}, action, "ok")
+
+
+def cmd_continue(a):
+    kind = turn_record.current(quiet=True)
+    if kind == "unknown" and turn_record.sandboxed():
+        raise ValueError(turn_record.SANDBOXED.format(cmd="agent-dev"))
+    if kind is not None or not turn_record.in_bridge_turn():
+        raise ValueError("only the owner's chat turn can continue a job. Ask the owner in chat.")
+    jobs = dj.list_jobs()
+    target = loop_status.resolve(jobs, a.id, write=True)
+    target.continuation(jobs)
+    a.repo = target.job["repo"]
+    a.continue_ref = str(target.pr)
+    cmd_start(a, target=target)
+
+
+def cmd_start(a, review_grant=False, *, target=None):
     if review_grant:
         return granted_review(a)
     if (a.note or a.grant) and not a.subscribe:
@@ -138,6 +177,8 @@ def cmd_start(a, review_grant=False):
     if a.review_only and not a.continue_ref:
         refuse_start("review_only_needs_continue",
                      "--review-only needs --continue PR_OR_BRANCH: it reviews an existing PR once")
+    if not signed.REPO_NAME(a.repo or ""):  # before any job lookup or clone access
+        refuse_start("invalid_repo", "use the exact clone name under ~/workspace, e.g. remote-agent")
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
         refuse_start("clone_missing", f"no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
@@ -160,16 +201,32 @@ def cmd_start(a, review_grant=False):
     if why := dev_job_routing.effort_problem(sel, a.effort, a.review_only):
         refuse_start("unsupported_effort", why)
     task, title, cont, keep_hold = (a.task or "").strip(), (a.title or "").strip(), None, a.keep_hold
-    if a.continue_ref:
+    new_task = bool(task)
+    requested_branch = None
+    if a.continue_ref is not None:
         try:
             cont = dj.parse_continue_ref(a.continue_ref)
         except ValueError as e:
             refuse_start("invalid_continue", str(e))
-        earlier = dj.find_earlier_job(dj.list_jobs(), a.repo, cont)
+        jobs = dj.list_jobs()
+        if not a.review_only:
+            requested_branch = cont.get("branch")
+            try:
+                if target is None:  # `continue` already resolved its PR target
+                    target = loop_status.continuation_target(jobs, a.repo, cont, new_task=new_task)
+            except ValueError as e:
+                refuse_start("invalid_continue", str(e))
+        if not a.review_only:
+            earlier = target.job if target else None
+        else:
+            earlier = dj.find_earlier_job(jobs, a.repo, cont)
         if earlier:
             # A PR number known from an earlier job: check its branch now rather than in the worker.
-            if cont.get("pr") and earlier.get("branch"):
-                cont["branch"] = earlier["branch"]
+            branch = earlier.get("branch") or (earlier.get("continues") or {}).get("branch")
+            if cont.get("pr") and branch:
+                if requested_branch and requested_branch != branch:
+                    refuse_start("invalid_continue", loop_status.STALE)
+                cont["branch"] = branch
             task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
             if keep_hold is None:
                 keep_hold = earlier.get("keep_hold")
@@ -199,12 +256,22 @@ def cmd_start(a, review_grant=False):
         except subs.Refused as e:
             refuse_start(e.reason, f"nothing queued: {e}")
     try:
-        dj.queue_job(job)  # root signs it before it is saved
+        if cont and not a.review_only:
+            if target and not new_task:
+                if (a.title or "").strip():
+                    job["override_title"] = True
+                if a.keep_hold is not None:
+                    job["override_keep_hold"] = True
+            loop_status.queue_continuation(target, job, new_task=new_task, branch=requested_branch)
+        else:
+            dj.queue_job(job)  # root signs it before it is saved
     except (ValueError, OSError) as e:
         if sub:
             subs.discard(sub["id"], tracing.current_trace_id())
         if isinstance(e, OSError):
             raise ValueError("couldn't save the job") from None
+        if cont and not a.review_only and a.cmd == "start":
+            refuse_start("invalid_continue", str(e))
         raise
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
     if after:
@@ -229,18 +296,33 @@ def cmd_start(a, review_grant=False):
         print(f"Subscription {sub['id']}: this conversation follows the PR of job {job_id} once the owner's card "
               "(with Revoke) is out.")
 
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"specify {option_string} only once")
+        setattr(namespace, self.dest, values)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if len(sys.argv) > 1 and sys.argv[1] in ("status", "continue", "start", "stop", "rounds"):
+            dj.job_action({}, sys.argv[1], "refused", "usage")
+        super().error(message)
+
+
 def main():
-    ap = argparse.ArgumentParser(prog="agent-dev", description=__doc__.split("\n")[0])
+    ap = Parser(prog="agent-dev", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start", help="queue a dev job", allow_abbrev=False)
-    s.add_argument("--repo", required=True, help="clone name under ~/workspace")
+    s.add_argument("--repo", required=True, action=Once, help="clone name under ~/workspace")
     s.add_argument("--task", help="self-contained description of the change (with --continue: default "
                                    "the earlier job's task)")
-    s.add_argument("--continue", dest="continue_ref", metavar="PR_OR_BRANCH",
+    s.add_argument("--continue", dest="continue_ref", action=Once, metavar="PR_OR_BRANCH",
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
     s.add_argument("--review-only", action="store_true",
                    help="with --continue: review the PR once, post the findings and stop (no fixes, no pushes)")
-    s.add_argument("--rounds", metavar="N", help="development and review rounds")
+    s.add_argument("--rounds", action=Once, metavar="N", help="development and review rounds")
     s.add_argument("--scope", action="append", metavar="GLOB",
                    help="files the job expects to change (repeatable; default: held lease or whole repo)")
     s.add_argument("--after", action="append", metavar="JOB_ID",
@@ -248,13 +330,23 @@ def main():
     s.add_argument("--keep-hold", action=argparse.BooleanOptionalAction, default=None,
                    help="never auto-release this PR's held lease (default: off; a continuation inherits it)")
     s.add_argument("--title", help="short PR title")
-    s.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
+    s.add_argument("--profile", action=Once, metavar="NAME_OR_ID", help="pin a profile")
     s.add_argument("--effort", metavar="LEVEL", help="request this reasoning effort for this job's dev and review turns")
     s.add_argument("--subscribe", action="store_true",
                    help="this conversation follows the new job's PR (pr-sub subscribe --job <id>)")
     s.add_argument("--note", help="with --subscribe: the owner's words for the event turns (default: the title)")
     s.add_argument("--grant", action="append", metavar="NAME", help="with --subscribe: pr.review")
     s.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
+    status = sub.add_parser("status", help="follow a loop or job ID, or --repo NAME --pr N", allow_abbrev=False)
+    status.add_argument("id", nargs="?", help="loop ID or any linked job ID")
+    status.add_argument("--repo", action=Once, help="exact clone name under ~/workspace")
+    status.add_argument("--pr", action=Once, type=int, metavar="N", help="PR number in that clone")
+    follow = sub.add_parser("continue", help="continue the latest development job on its PR", allow_abbrev=False)
+    follow.add_argument("id", help="latest finished job ID from status")
+    follow.add_argument("--rounds", action=Once, required=True, metavar="N", help="1 to 5 new rounds")
+    follow.add_argument("--profile", action=Once, metavar="NAME_OR_ID", help="pin only the new job")
+    follow.set_defaults(note=None, grant=None, subscribe=False, review_only=False, task=None, title=None,
+                        scope=None, after=None, keep_hold=None, effort=None)
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")
@@ -276,21 +368,32 @@ def main():
     if getattr(a, "old_route", None) is not None:
         s.error("--agent and --account were removed. Use --profile NAME_OR_ID.")
     # A PR subscription's event turn may ask for one review-only job on its PR; root decides (pr.review grant).
+    mutation = a.cmd in ("start", "cancel", "stop", "rounds")
+    kind = turn_record.current(quiet=True) if mutation else None
     review_grant = (a.cmd == "start" and a.review_only and bool(a.continue_ref) and not a.subscribe
-                    and turn_record.current() == subs.KIND)
-    if a.cmd in ("start", "cancel", "stop", "rounds") and not review_grant and (
-            turn_record.read_only() or os.environ.get("RA_TASK_KIND") in ("jobfail", subs.KIND)):
+                    and kind == subs.KIND)
+    if mutation and not review_grant and (kind is not None or os.environ.get("RA_TASK_KIND") in ("jobfail", subs.KIND)):
         if a.cmd in ("cancel", "stop"):
             dj.trace_cancel_refusal(a.id)
         elif a.cmd == "rounds":
             dj.job_action({"id": a.id}, "rounds", "refused", "read_only")
         else:
             dj.job_action({}, "start", "refused", "read_only")
-        if turn_record.current() == "unknown" and turn_record.sandboxed():
+        if kind == "unknown" and turn_record.sandboxed():
             sys.exit("error: " + turn_record.SANDBOXED.format(cmd="agent-dev"))
+        if kind in ("task", "followup", "decision", "checkin", "mail", "peer_mail"):
+            sys.exit("agent-dev: refused: only the owner's chat turn can change jobs. Ask the owner in chat.")
         sys.exit(NO_JOBFAIL)
     try:
-        if a.cmd == "start":
+        if a.cmd == "status":
+            with command_trace("status"):
+                jobs = dj.list_jobs()
+                target = loop_status.resolve(jobs, a.id, repo=a.repo, pr=a.pr)
+                print(loop_status.status(target, jobs))
+        elif a.cmd == "continue":
+            with command_trace("continue"):
+                cmd_continue(a)
+        elif a.cmd == "start":
             cmd_start(a, review_grant)
         elif a.cmd == "list":
             print(dj.jobs_summary(dj.local_tz_name()))
@@ -303,6 +406,9 @@ def main():
                 sys.exit(f"agent-dev: refused: {problem}")
             print(message)
     except (ValueError, OSError) as e:
+        if a.cmd in ("status", "continue", "rounds", "stop", "cancel"):
+            problem = e if isinstance(e, ValueError) else "cannot read the job. Check agent-dev list."
+            sys.exit(f"agent-dev: refused: {problem}")
         sys.exit(f"error: {e if isinstance(e, ValueError) else 'no such job'}")
 
 

@@ -331,6 +331,31 @@ class SharedContextTest(Base):
         for private in ("private note", "secret", "Fix the loop", "PR body text", "Review completed"):
             self.assertNotIn(private, json.dumps([actions, line, item, self.digest, logged]))
 
+    def test_continuation_in_another_chat_reports_the_same_earlier_approval(self):
+        sid = self.active()
+        self.gh.prs[7] = pr(head=HEAD_B)
+        report = {"round": 1, "head": HEAD_A, "verdict": "approve", "findings": ["private follow-up"]}
+        job = failed_job(status="done", pr_number=7, continues={"pr": 7}, chat_id="-123",
+                         origin={"conv_id": "bbbb0002"}, trace_id=tracing.new_trace_id(),
+                         review_rounds=2, round=1, verdict="approve", review_commit=HEAD_A,
+                         finished_head=HEAD_B, review_reports=[report])
+        self.end_job(job)
+        self.assertEqual(self.events(sid)[0]["reviewed_head"], HEAD_A)
+        self.deliver("Check the new head.")
+        for word in ("earlier review approved", "Earlier head: aaaaaaa", "Current PR head: bbbbbbb", "private follow-up"):
+            self.assertIn(word, self.calls[-1]["text"])
+        delivered, = [e for e in self.activities() if e["action"] == "pr_event" and e["outcome"] == "sent"]
+        self.assertEqual(len(delivered["details"]), 12)
+        self.assertEqual(delivered["details"]["finish"], [HEAD_B, HEAD_A, "ended"])
+        with mock.patch.object(dev_jobs, "list_jobs", side_effect=AssertionError), \
+                mock.patch.object(dev_jobs, "load_job", side_effect=AssertionError):
+            origin = self.feed("bbbb0002", "-123")[0]
+            subscriber = self.feed(CONV, OWNER)[0]
+        self.assertIn("review round 1: 1 finding, earlier review approved at aaaaaaa", origin)
+        self.assertNotIn(f"job {JOB}", origin)
+        self.assertIn(f"job {JOB} earlier review approved at aaaaaaa", subscriber)
+        self.assertNotIn("private follow-up", json.dumps([origin, subscriber, self.activities()]))
+
     def test_sync_results_are_not_review_verdicts(self):
         self.active()
         for jid, verdict, words in (("abc123", "clean", "merges cleanly"),
@@ -1946,6 +1971,24 @@ class ProgressTest(Base):
         self.assertEqual(self.events(sid)[0]["result"], "findings")
         self.deliver()
         self.assertIn("All review rounds used", self.calls[-1]["text"])
+        self.assertEqual(self.events(sid), [])
+
+    def test_finish_uses_event_budget_and_head_with_full_findings(self):
+        sid = self.active()
+        report = {"round": 1, "head": HEAD_A, "verdict": "changes", "findings": ["full private finding"]}
+        job = failed_job(status="done", pr_number=7, round=1, review_rounds=1, verdict="changes",
+                         review_reports=[report], review_commit=HEAD_A, finished_head=HEAD_A)
+        self.end_job(job)
+        dev_jobs.save_job(dict(job, review_rounds=4, finished_head=HEAD_B))
+        self.gh.prs[7] = pr(head=HEAD_B)
+        event, = self.events(sid)
+        self.assertEqual((event["phase"], event["head"]), ("exhausted", HEAD_A))
+        self.deliver("Check the remaining finding.")
+        text = self.calls[-1]["text"]
+        for word in ("All review rounds used", "full private finding", f"Earlier head: {HEAD_A[:7]}",
+                     f"Current PR head: {HEAD_B[:7]}"):
+            self.assertIn(word, text)
+        self.assertNotIn("full private finding", json.dumps(self.activities()))
         self.assertEqual(self.events(sid), [])
 
     def test_revocation_drops_queued_progress_and_ignores_later_steps(self):

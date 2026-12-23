@@ -69,7 +69,7 @@ JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "sta
 # signed, and the new job is built from root's copy of them.
 JOB_ROUTE_FIELDS = ("profile_id", "route_id", "route_mode", "route_remaining", "reasoning_effort")
 RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues", "after",
-                "keep_hold", "review_only", "expected_head", "expected_repo", "max_rounds", *JOB_ROUTE_FIELDS)
+                "keep_hold", "review_only", "expected_head", "expected_repo", "target_repo", "max_rounds", *JOB_ROUTE_FIELDS)
 NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "
             "(no chains). Suggest it to the owner instead")
 
@@ -179,7 +179,7 @@ def check_rounds(job):
 def check_continuation(source, child, *, allocation=None):
     """A worker may continue the same task and checkout after one other job."""
     fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection", "sync",
-              "keep_hold", "review_only", "expected_head", "expected_repo", *JOB_ROUTE_FIELDS)
+              "keep_hold", "review_only", "expected_head", "expected_repo", "target_repo", *JOB_ROUTE_FIELDS)
     check_rounds(child)
     limit = allocation or source.get("max_rounds", MAX_DEV_ROUNDS)
     if (child.get("max_rounds", MAX_DEV_ROUNDS) > limit or
@@ -254,6 +254,12 @@ def check_job(key, job, now, checked):
         raise Refused("this job already ran (a signature runs once)")
     check_rounds(job)
     return jid
+
+
+def matches_job_repo(job, full_name):
+    """A Subscription and an owner continuation can each pin a job to a GitHub repository."""
+    return all(not job.get(key) or job[key].lower() == (full_name or "").lower()
+               for key in ("expected_repo", "target_repo"))
 
 
 def bound_pr(kept):
@@ -377,7 +383,7 @@ def pin_sub(kept, pr, branch, job=None):
     else:
         cont = (job or {}).get("continues") if isinstance((job or {}).get("continues"), dict) else {}
         ok = (isinstance(job, dict) and job.get("id") == bind.get("job") and job.get("repo") == kept.get("repo")
-              and (job.get("expected_repo") or kept["full_name"]).lower() == kept["full_name"].lower()
+              and matches_job_repo(job, kept["full_name"])
               and (cont.get("pr") == pr if cont.get("pr") else branch == (cont.get("branch") or job_branch(job))))
     if not ok:
         raise Refused("that PR isn't the one this subscription was set for")

@@ -49,6 +49,34 @@ The active job has its own ID, signed request, trace and review budget.
   the job record and writes metadata to [Activity](activity-log.md#loop-events) for both Feeds.
   Progress never waits for a Subscription, a chat reply or a successful activity write.
 
+**Status from any owner chat.** Run `agent-dev status ab12cd` with a loop or linked job ID,
+or `agent-dev status --repo example --pr 42` for a development PR. The lookup uses job records,
+the saved controller step, queue waits and the host's last PR observation. It works before a PR
+exists and after the original conversation ends. It makes no GitHub call. If the running checkout
+and the last PR observation disagree, status shows both commits. A different head needs
+its own review. Only an observed merge confirms a merge.
+
+- A queued continuation already identifies its loop and PR. A signed PR number and repository
+  keep that link even if the job ends before checkout. Multiple matching loops or conflicting jobs require
+  inspection with `agent-dev list`. An older job ID follows the loop for reads only.
+- Stop and round requests name the active job. For a finished PR, use the latest job ID,
+  for example `agent-dev continue ef34gh --rounds 2 --profile main`. The new job uses the normal
+  dev route unless the owner pins a profile. It inherits the task and hold choice. The requesting
+  chat becomes the new job's origin. Dev chat routing and existing Subscriptions still apply.
+- `--repo` must be the exact clone name. Other spellings are refused before any lookup.
+- Both continuation commands recheck the development PR under the claim lock. A known branch
+  goes through the same checks. A reused branch needs a PR number. Branch recovery still works
+  before a PR exists. Its newest earlier job is the source, and the queue rechecks it under the lock.
+  With no development history, `start --continue` can inherit a manual
+  review task. Automatic Subscription reviews never supply a task or authorize fixes.
+  Root requires the owner's interactive turn
+  and checks the inherited fields and branch against its signed copy. If that copy has expired, check the PR
+  and supply the owner's task with `start --repo NAME --continue PR_OR_BRANCH --task TEXT`.
+  Every development continuation, with or without a PR, is signed with the clone's verified
+  repository. It must match the repository earlier jobs recorded. The worker checks
+  that repository and any PR before checkout and all push destinations again under the Git lock.
+  Neither Feed issues controls.
+
 **Worker restart.** The worker saves `loop_state` in the atomic job record. It includes the
 controller phase, step, round, head and remaining work. A local review is marked unpublished
 before the GitHub call. Only a successful response lets the worker save a published review.
@@ -651,7 +679,7 @@ record:
 - **What's refused** in a `jobfail` turn: `ra-email` sending (and every other non-read mode), `ra-drive`
   put/mkdir/mv/copy/trash/share/link/--discard, `ra-calendar` add/move/delete/--discard, `ra-repo`
   request/--discard, `ra-app` everything but `--list`, `--list-pending`, `--status`, `--history` and an app's
-  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|cancel|rounds`; `agent-tasks` except
+  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|continue|cancel|stop|rounds`; `agent-tasks` except
   `list` and `chats`; root's signatures below. Still allowed: the read commands, and `--approval` /
   `ra-repo --created` (the owner's signed taps). Refusals exit 3 with "this turn investigates a failed dev job
   and is read-only: …", trace reason `read_only_turn`.
@@ -666,8 +694,9 @@ record:
     min ahead and a fresh nonce, and signs the canonical JSON (`ra-tasks-request/v1`). The Lambda
     (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
     task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
-  - `sudo ra-turn sign job` (`dev_jobs.queue_job`: `agent-dev start`, the bridge's Retry and Sync taps):
-    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v2`). Before the runner
+  - `sudo ra-turn sign job` (`dev_jobs.queue_job`, including owner continuations and the bridge's Retry and Sync taps):
+    Root signs the whole new job record (`ra-dev-job/v2`) only for an interactive owner chat,
+    the bridge itself or the narrow `pr.review` grant. Scheduled tasks cannot start jobs. Before the runner
     starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
     valid stamp, unchanged record (except `status`), and an ID root hasn't checked before. New stamps remain
     valid through long queue waits. Legacy v1 stamps still expire after 14 days. Root keeps checked IDs in

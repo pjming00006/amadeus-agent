@@ -285,7 +285,7 @@ def current_pr(sub, kept, ev, job=None):
             return invalid
     elif ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS:
         if (not job or job.get("id") != ev.get("job") or job.get("repo") != kept["repo"]
-                or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()):
+                or not ra_signed.matches_job_repo(job, kept["full_name"])):
             return invalid
         if ev["kind"] in core.PROGRESS_EVENTS:
             if waiting_branch(kept) and not sub.get("pr"):
@@ -299,7 +299,8 @@ def current_pr(sub, kept, ev, job=None):
         else:
             if ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job):
                 return invalid
-            ev.update(loop_content.summary(job))  # includes events queued before summaries were stored
+            if not ev.get("phase"):  # older activity lines have no finish snapshot
+                ev.update(loop_content.summary(job))
             if terminal_without_pr(kept, job):
                 if sub.get("pr"):
                     return invalid

@@ -194,7 +194,15 @@ def text_of(item, chat_key, tz, now):
     rid = chat_decisions.plain(item.get("rid"), 64)
     ident = f"deploy {rid[:7]}" if src == "deploy" and rid else f"{NOUNS.get(src, src)} {rid}".strip()
     pr = f" (PR #{item['pr']})" if isinstance(item.get("pr"), int) else ""
-    return (f"{chat_reactions.when(item.get('at'), tz, now)} {ident} {chat_decisions.plain(item.get('word'), 20)}"
+    word = chat_decisions.plain(item.get("word"), 20)
+    if src == "job":
+        from devjobs import dev_job_cards as cards
+        word = chat_decisions.plain(cards.result_words(item), 40)
+        if item.get("reviewed_head") and item.get("outcome") in ("approve", "changes"):
+            word += f" at {cards.short_head(item['reviewed_head'])}"
+        if pr and (repo := loop_events.repo_of(item)):
+            pr = f" ({repo} #{item['pr']})"
+    return (f"{chat_reactions.when(item.get('at'), tz, now)} {ident} {word}"
             f"{pr}{where(item, chat_key)}")
 
 

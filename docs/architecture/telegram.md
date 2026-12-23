@@ -333,7 +333,7 @@ through `board_share.feed_kind`. Telegram uses `feed_private` for private chats 
 groups. Both default to `on`. Platforms without an adapter get no Feed.
 
 ```
-[Feed since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
+[Feed since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 review approved at abc1234 (example #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
 ```
 
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /

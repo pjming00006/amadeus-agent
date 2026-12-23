@@ -5,7 +5,7 @@ import re
 import secrets
 
 from devjobs import pr_subscriptions as core
-from devjobs.dev_job_cards import review_rounds
+from devjobs.dev_job_cards import result_words, review_rounds, short_head
 from devjobs import loop_content
 from devjobs.dev_job_pr import format_review_reports, format_reviews
 from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA
@@ -24,6 +24,13 @@ MISSING = "The review's findings are not available on this host."  # a job recor
 MISSING_STEP = "The step's summary is not available on this host."
 
 
+def job_words(ev):
+    if ev.get("outcome"):
+        words = result_words(ev)
+        return "approved" if words == "review approved" else words
+    return JOB_WORDS.get(ev.get("result"), "ended")
+
+
 def event_words(ev):
     if ev["kind"] == "dev_completed":
         rnd = ev.get("round")
@@ -33,14 +40,10 @@ def event_words(ev):
     if ev["kind"] == "review_completed":
         return f"review {ev['round']} completed" if type(ev.get("round")) is int else "review completed"
     if ev["kind"] == "job":
-        return f"dev job {ev['job']} {JOB_WORDS.get(ev.get('result'), 'ended')}"
+        return f"dev job {ev['job']} {job_words(ev)}"
     if ev["kind"] == "ended":
         return "its job ended without a PR"
     return ", ".join(EVENT_WORDS[c] for c in ev.get("changes") or [ev["kind"]])
-
-
-def short_head(head):
-    return head[:7] if SHA.fullmatch(str(head or "")) else "?"
 
 
 def push_line(p):
@@ -119,14 +122,16 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
             if step and step.get("check_fix"):
                 body += f"\nCheck fix: {step['check_fix']}"
         else:
+            job_line += f"Review: {result_words(ev)} at {short_head(ev.get('head'))}\n"
             # The full findings stay in the job's record. The event points at them (job, round, reviewed head).
             report = loop_content.report(ev["job"], ev.get("round"), ev.get("head"), trace_id=ev.get("trace_id"),
                                          job=job)
             body, counts = format_reviews([report], {}) if report else (MISSING, {})
     elif ev["kind"] == "job":
-        words = JOB_WORDS.get(ev.get("result"), "ended")
+        words = job_words(ev)
         job_line = f"Job: {ev['job']} ({words})\n"
-        if (job and ev["result"] == "findings" and not job.get("review_only")
+        if ev.get("phase") == "exhausted" or (not ev.get("phase") and job and ev["result"] == "findings"
+                and not job.get("review_only")
                 and not job.get("sync") and job.get("round") == review_rounds(job)
                 and job.get("verdict") == "changes"):
             job_line += "All review rounds used. Findings remain.\n"
@@ -138,6 +143,13 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
                 body += f"Job {ev['job']} review:\n{review}\n\n"
                 if pr.get("body"):
                     body += "PR description:\n"
+    if ev["kind"] in (*core.PROGRESS_EVENTS, "job"):
+        reviewed = ev.get("reviewed_head") or ev.get("head")
+        current = (pr.get("head") or {}).get("sha")
+        if reviewed and current and reviewed != current:
+            job_line += f"Earlier head: {short_head(reviewed)}. Current PR head: {short_head(current)}.\n"
+        if ev.get("outcome") == "approve":
+            job_line += "Review approval alone does not confirm a merge.\n"
     # A later fix may already have replaced the PR description.
     if ev["kind"] not in core.PROGRESS_EVENTS:
         body += str(pr.get("body") or "")[:BODY_CHARS]

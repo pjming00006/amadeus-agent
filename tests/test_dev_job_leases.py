@@ -1032,6 +1032,7 @@ class AgentDevScopeTest(JobsDirTest):
         agent_dev = support.load_tool("agent-dev")
         argv = ["agent-dev", "start", "--repo", "ra", "--profile", "claude-main", "--task", "A change.", *extra]
         with mock.patch.object(agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True), \
+                mock.patch.object(dev_jobs.dev_job_git, "git", return_value="git@github.com:example/ra.git"), \
                 mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out:
             agent_dev.main()
         return out.call_args[0][0], dev_jobs.list_jobs()[-1]
@@ -1068,7 +1069,8 @@ class AgentDevScopeTest(JobsDirTest):
         self.assertEqual(leases.scope_of(j), ["**"])
 
     def test_plain_continuation_uses_held_lease_and_explicit_whole_repo_waits(self):
-        dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"]))
+        dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"],
+                              github_repo="example/ra"))
         dev_jobs.save_job(job("hold02", "done", verdict="changes", pr_number=194, scope=["docs/**"]))
         line, continuation = self.start("--continue", "193")
         self.assertIn("starts within seconds", line)
@@ -1298,9 +1300,11 @@ class AutoReleaseTest(JobsDirTest):
         self.assertTrue(first["keep_hold"])
         self.assertTrue(turn_record.check_job(dict(first))[0])
         self.assertFalse(turn_record.check_job(dict(first, keep_hold=False))[0])
-        dev_jobs.save_job(dict(first, status="done", verdict="changes", pr_number=229, finished="2026-12-05T00:48:00Z"))
+        dev_jobs.save_job(dict(first, status="done", verdict="changes", pr_number=229, github_repo="example/ra",
+                               finished="2026-12-05T00:48:00Z"))
         _, cont = start("--continue", "229")
         self.assertTrue(cont["keep_hold"])
+        dev_jobs.job_path(cont["id"]).unlink()
         _, cont2 = start("--continue", "229", "--no-keep-hold")
         self.assertNotIn("keep_hold", cont2)
         _, plain = start()
