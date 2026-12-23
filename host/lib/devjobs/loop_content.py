@@ -5,11 +5,16 @@ log (ra_common/loop_events.py) carries the job id, round and counts; this reads 
 reviews(job)               the latest full review and any merge review after it (what a job's result reports);
                            older jobs: their last digest (review_history / decision.history), legacy=True
 report(job_id, rnd, head)  one round's full report ({"round", "head", "verdict", "findings", ...}), or None
+rounds(job)                the review rounds a job's record holds (1, 2, ..., "merge"), each once, in order
 step(job_id, rnd, head)    one published step ({"round", "stage", "head", "summary", "check", "check_fix"}) from
                            job["step_reports"] (add_step keeps every published step), or None
 overrides(repo, pr)        the PR's owner overrides from root's record (ra_common/overrides.py): the one reader of
                            their text, for the jobs' prompts, event turns, the PR comment and agent-dev
 summary(job)               {"outcome", "round", "findings"} of a job's result (codes and counts only)
+
+Push summary, pull detail: the Feed and the activity log carry one line per event; `agent-dev findings ID
+[--round N|merge]` prints the full report behind it (reviews() or report(), plus overrides()) in any conversation,
+read only, no Subscription needed.
 
 A job keeps every round's report (a review never drops an earlier round), so a delivery that comes after the
 next round still finds its own. Missing content never blocks anything: report() logs and traces it
@@ -34,6 +39,13 @@ def reviews(job):
     stored = [r for r in stored if isinstance(r, dict)]
     last = max((i for i, r in enumerate(stored) if r.get("round") != "merge"), default=0)
     return stored[last:], False
+
+
+def rounds(job):
+    """The review rounds job["review_reports"] holds, each once, in order ([] for jobs older than review_reports)."""
+    stored = job.get("review_reports") or []
+    return list(dict.fromkeys(r.get("round") for r in stored if isinstance(r, dict)
+                              and (type(r.get("round")) is int or r.get("round") == "merge")))
 
 
 def summary(job):
