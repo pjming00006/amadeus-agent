@@ -7,7 +7,7 @@ from chat import chat_selection
 import accounts  # same directory
 import host_config  # same directory
 from ra_common.user_settings import MAX_DEV_ROUNDS, REGISTRY
-from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
+from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease, takes_lease
 from devjobs.dev_job_recovery import continues_label
 from chat.notice_format import Detailed, compact_duration, notice, shorten
 from ra_common.text import one_line
@@ -320,7 +320,8 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
         line += " · review only"
     lines = [line, f"  {job_title(job)}"]
     if job.get("status") == "running":
-        lines.append(f"  Lease: {short_lease(lease_of(job))}")
+        if takes_lease(job):
+            lines.append(f"  Lease: {short_lease(lease_of(job))}")
         if job.get("waiting"):
             lines.append(f"  Paused: waits for {job['waiting'].get('for')}: {job['waiting'].get('reason')}")
     elif job.get("status") == "queued":

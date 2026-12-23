@@ -124,6 +124,25 @@ class ScheduleTest(unittest.TestCase):
         _, waits = self.schedule([job("q1", repo="c")], running)
         self.assertEqual(waits["q1"], "2 jobs running (limit 2)")
 
+    def test_review_only_starts_beside_an_overlapping_dev_job(self):
+        run = job("run001", "running", lease=["host/lib/**"], pr_number=193, branch="agent/x")
+        held = [job("hold01", "done", lease=["**"], pr_number=190)]
+        review = job("rev001", review_only=True, pr_number=193, continues={"pr": 193})
+        start, waits = leases.schedule([review], [run], 2, 4000, 1200, held=held)
+        self.assertEqual((ids(start), waits), (["rev001"], {}))
+
+    def test_dev_job_starts_beside_a_running_review_only_job(self):
+        review = job("rev001", "running", review_only=True, pr_number=193, branch="agent/x")
+        start, waits = self.schedule([job("q1", continues={"pr": 193})], [review])
+        self.assertEqual((ids(start), waits), (["q1"], {}))
+
+    def test_limit_still_counts_review_only_jobs(self):
+        running = [job("rev001", "running", review_only=True), job("rev002", "running", review_only=True)]
+        _, waits = self.schedule([job("q1", repo="other"), job("rev003", review_only=True)], running)
+        self.assertEqual(waits, {"q1": "2 jobs running (limit 2)", "rev003": "2 jobs running (limit 2)"})
+        _, waits = self.schedule([job("rev003", review_only=True)], running[:1], mem=800)
+        self.assertEqual(waits["rev003"], "memory (800 MB free, needs 1200 MB)")
+
     def test_parallel_1_is_one_at_a_time(self):
         queued = dev_jobs.queue_order([job("n1", created="1"), job("s1", created="2", sync=True),
                                        job("o1", created="3", repo="other")])
@@ -576,6 +595,25 @@ class RunJobLeaseTest(JobsDirTest):
         dev_jobs.claim(j)  # idempotent
         self.assertEqual(dev_jobs.load_job("aaaaaa")["started"], saved["started"])
 
+    def test_review_only_job_takes_no_lease_and_leaves_no_hold(self):
+        j = job("rev001", review_only=True, pr_number=193, branch="agent/x", continues={"pr": 193})
+        dev_jobs.claim(j)
+        self.assertNotIn("lease", dev_jobs.load_job("rev001"))
+        review = {"summary": "Findings remain.", "findings": []}
+        with mock.patch.object(dev_jobs.Runner, "run", return_value=("changes", review)), \
+                mock.patch.object(dev_jobs, "remove_checkouts"), \
+                mock.patch.object(dev_jobs.Runner, "lease_check") as lease_check:
+            dev_jobs.run_job(j, None, 42)
+        saved = dev_jobs.load_job("rev001")
+        self.assertEqual((saved["status"], saved.get("verdict")), ("done", "changes"))
+        self.assertNotIn("lease", saved)
+        lease_check.assert_not_called()
+        self.assertEqual([e for e in lease_events() if e["meta"].get("job_id") == "rev001"], [])
+        jobs = dev_jobs.list_jobs()
+        self.assertEqual(dev_job_gates.held_leases(jobs, dev_job_gates.load()), [])
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        self.assertEqual(ids(dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000, limit=3)[0]), ["next01"])
+
     def test_run_job_releases_its_marker(self):
         j = job("aaaaaa", scope=["docs/**"])
         (self.tmp / "jobs/aaaaaa.cancel").touch()
@@ -680,8 +718,6 @@ class PRGateTest(JobsDirTest):
         cases = (("att001", "needs attention", "⚠️", ("Reason", "Check failed"), {"verdict": "needs attention"}),
                  ("app001", "done", "✅", ("Review", "approved"), {"verdict": "approve"}),
                  ("can001", "cancelled", "🚫", ("Branch", "agent/x"), {"verdict": "changes"}),
-                 ("rvw001", "review has findings", "⚠️", ("Review", "1 round, review only"),
-                  {"verdict": "changes", "review_only": True}),
                  ("wai001", "waiting for #200", "⏳", ("Continuation", "cont01"),
                   {"verdict": "waiting for #200", "continuation_id": "cont01"}))
         for index, (jid, title, emoji, line, record) in enumerate(cases):
