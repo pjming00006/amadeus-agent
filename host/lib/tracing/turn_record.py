@@ -235,6 +235,11 @@ def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
     return _json_answer(*_root(["note", "sub"], req, run, trace_id))
 
 
+def note_brief():
+    """Ask root to record a brief save on the current chat trace."""
+    return _json_answer(*_root(["note", "brief"], {}))
+
+
 def note_job(job_id, event, run=None, trace_id=None, **meta):
     """Root writes one activity line for a dev job's lifecycle (ra_common/loop_events.py): "queued" (only the id),
     "done" or "failed" (the dev-job worker only; pr, round, verdict, findings). -> (dict, problem, refused)."""

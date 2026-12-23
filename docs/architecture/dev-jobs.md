@@ -375,7 +375,9 @@ Root keeps only the latest digest per PR. It covers the job, repository, PR, bra
 round and blocking findings. A continuation verifies it and checks both the checkout and live PR head.
 Matching findings go to a fresh fix turn before the first review. If evidence changed or the review
 has no digest, the job starts with a fresh review. Sync still runs before review if needed.
-`--task` defaults to the newest job's task for the PR or branch. The worker keeps the signed `continues` request intact for Retry and records the resolved branch
+`--task` defaults to the newest job's task for the PR or branch.
+If neither supplies a task, a development continuation uses the brief the owner stored for that clone and branch with `agent-dev brief`.
+The worker keeps the signed `continues` request intact for Retry and records the resolved branch
 and PR separately.
 
 **Staying mergeable** (`lib/devjobs/dev_job_sync.py`, a Runner mixin). Motivation: job fjwzoj (2026-12-01) fetched

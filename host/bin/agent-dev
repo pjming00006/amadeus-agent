@@ -4,6 +4,7 @@
   agent-dev start --repo NAME --task TEXT [--rounds N] [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only | --rounds N] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
   agent-dev start ... --subscribe [--note TEXT] [--grant pr.review] [--grant loop.extend]
+  agent-dev brief --repo NAME --branch agent/SLUG [--file PATH]
   agent-dev status ID
   agent-dev status --repo NAME --pr N
   agent-dev continue LATEST_JOB_ID --rounds N [--profile NAME_OR_ID]
@@ -35,7 +36,8 @@ job waits.
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
 timed out. The job fixes open findings first when they match the current head. Otherwise it reviews first. --task
 defaults to the earlier development task, or the owner's manual review task if that's all
-there is. Supply --task if root no longer has the signed job. A branch linked to a PR gets
+there is. With neither, a development job can use a stored branch brief. Supply --task
+if root no longer has the signed job. A branch linked to a PR gets
 the same checks as its number. A branch without a PR is bound to the clone's repository and
 its earlier job. Wait for the current run to finish before continuing it.
 
@@ -207,6 +209,25 @@ def owner_only(what):
         raise ValueError(f"only the owner's chat turn can {what}. Ask the owner in chat.")
 
 
+def cmd_brief(a):
+    path = dj.brief_path(a.repo, a.branch)
+    if not (dj.WORKSPACE / a.repo / ".git").exists():
+        raise ValueError("use the exact clone name under ~/workspace")
+    if a.file is None:
+        task = dj.load_brief(a.repo, a.branch)
+        if not task:
+            print(f"No brief stored for {a.branch}.")
+            return
+    else:
+        owner_only("store a brief")
+        task = dj.save_brief(path, a.file)
+        _, problem, refused = turn_record.note_brief()
+        if problem:
+            dj.job_action({}, "activity", "refused" if refused else "error",
+                          "root_refused" if refused else "root_unavailable")
+    print(f"Stored brief for {a.branch} ({len(task.encode())} bytes) · {task.splitlines()[0]}")
+
+
 def cmd_override(a):
     if not signed.REPO_NAME(a.repo) or not (dj.WORKSPACE / a.repo / ".git").exists() or a.pr <= 0:
         raise ValueError("use the exact clone name under ~/workspace and a PR number")
@@ -276,6 +297,7 @@ def cmd_start(a, review_grant=False, *, target=None):
         refuse_start("unsupported_effort", why)
     task, title, cont, keep_hold = (a.task or "").strip(), (a.title or "").strip(), None, a.keep_hold
     new_task = bool(task)
+    brief_repo = None
     requested_branch = None
     if a.continue_ref is not None:
         try:
@@ -287,7 +309,10 @@ def cmd_start(a, review_grant=False, *, target=None):
             requested_branch = cont.get("branch")
             try:
                 if target is None:  # `continue` already resolved its PR target
-                    target = loop_status.continuation_target(jobs, a.repo, cont, new_task=new_task)
+                    # Resolve first. A stored brief, like --task, needs no inherited task identity.
+                    target = loop_status.continuation_target(jobs, a.repo, cont, new_task=True)
+                    if target and not new_task and target.job.get("task"):
+                        target.check_inheritance()
             except ValueError as e:
                 refuse_start("invalid_continue", str(e))
         if not a.review_only:
@@ -304,8 +329,17 @@ def cmd_start(a, review_grant=False, *, target=None):
             task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
             if keep_hold is None:
                 keep_hold = earlier.get("keep_hold")
+        if not task and not a.review_only and a.cmd == "start":
+            try:
+                task, brief_repo = loop_status.continuation_brief(a.repo, cont)
+            except (ValueError, OSError) as e:
+                refuse_start("brief_lookup", str(e) if isinstance(e, ValueError) else "couldn't read the stored brief")
+            new_task = bool(task)
         if not task:
-            refuse_start("missing_task", f"no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
+            message = f"no earlier job on {dj.continues_label(cont)} to take the task from; pass --task"
+            if not a.review_only:
+                message += " or store a branch brief with agent-dev brief"
+            refuse_start("missing_task", message)
     elif not task:
         refuse_start("missing_task", "--task is required (or --continue an existing PR or branch)")
     try:
@@ -315,7 +349,7 @@ def cmd_start(a, review_grant=False, *, target=None):
     if scope and leases.WHOLE_REPO in scope:
         scope = [leases.WHOLE_REPO]
     job = dj.new_job(a.repo, task, title, sel.agent, sel.account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
-                     continues=cont, scope=scope, after=after, keep_hold=bool(keep_hold),  # signed with the rest
+                     continues=cont, target_repo=brief_repo, scope=scope, after=after, keep_hold=bool(keep_hold),
                      max_rounds=None if a.review_only else a.rounds or dev_job_cards.default_rounds(),
                      review_only=a.review_only, reasoning_effort=a.effort,  # never inherited from the earlier job
                      profile_id=pin, route_id=sel.candidate.id, route_mode=sel.mode,
@@ -380,7 +414,7 @@ class Once(argparse.Action):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        if len(sys.argv) > 1 and sys.argv[1] in ("status", "continue", "start", "stop", "rounds", "override"):
+        if len(sys.argv) > 1 and sys.argv[1] in ("status", "continue", "start", "stop", "rounds", "override", "brief"):
             dj.job_action({}, sys.argv[1], "refused", "usage")
         super().error(message)
 
@@ -391,7 +425,7 @@ def main():
     s = sub.add_parser("start", help="queue a dev job", allow_abbrev=False)
     s.add_argument("--repo", required=True, action=Once, help="clone name under ~/workspace")
     s.add_argument("--task", help="self-contained description of the change (with --continue: default "
-                                   "the earlier job's task)")
+                                   "the earlier job's task, then the branch brief for development)")
     s.add_argument("--continue", dest="continue_ref", action=Once, metavar="PR_OR_BRANCH",
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
     s.add_argument("--review-only", action="store_true",
@@ -411,6 +445,11 @@ def main():
     s.add_argument("--note", help="with --subscribe: the owner's words for the event turns (default: the title)")
     s.add_argument("--grant", action="append", metavar="NAME", help="with --subscribe: pr.review, loop.extend")
     s.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
+    brief = sub.add_parser("brief", help="store or show a branch brief", allow_abbrev=False)
+    brief.add_argument("--repo", action=Once, required=True, help="exact clone name under ~/workspace")
+    brief.add_argument("--branch", action=Once, required=True, metavar="agent/SLUG")
+    brief.add_argument("--file", action=Once, type=pathlib.Path, metavar="PATH",
+                       help="store or replace the brief from a text file (omit to show the summary)")
     status = sub.add_parser("status", help="follow a loop or job ID, or --repo NAME --pr N", allow_abbrev=False)
     status.add_argument("id", nargs="?", help="loop ID or any linked job ID")
     status.add_argument("--repo", action=Once, help="exact clone name under ~/workspace")
@@ -480,6 +519,9 @@ def main():
         elif a.cmd == "continue":
             with command_trace("continue"):
                 cmd_continue(a)
+        elif a.cmd == "brief":
+            with command_trace("brief"):
+                cmd_brief(a)
         elif a.cmd == "override":
             with command_trace("override"):
                 cmd_override(a)
@@ -496,6 +538,11 @@ def main():
                 sys.exit(f"agent-dev: refused: {problem}")
             print(message)
     except (ValueError, OSError) as e:
+        if a.cmd == "brief":
+            if isinstance(e, OSError):
+                sys.exit("agent-dev: error: couldn't read or save the brief")
+            print(f"agent-dev: refused: {e}", file=sys.stderr)
+            sys.exit(3)
         if a.cmd in ("status", "continue", "rounds", "stop", "cancel", "override"):
             problem = e if isinstance(e, ValueError) else "cannot read the job. Check agent-dev list."
             sys.exit(f"agent-dev: refused: {problem}")
