@@ -89,6 +89,9 @@ From any owner conversation, check the internal loop before acting. No Subscript
 
 - `agent-dev status ab12cd` takes the first job ID (the loop ID) or any linked job ID, even before a PR.
 - `agent-dev status --repo example --pr 42` takes the exact clone name and PR number. Never guess the repo.
+- `agent-dev findings ID [--round N|merge]` (or `--repo --pr`) prints a job's full stored review findings and
+  the PR's owner overrides. Use it when the owner asks for the detail behind a review event or a review
+  delivered to another conversation.
 - Report the stage, round and limit, last known head, review and next action. A review applies only to
   its head. Approval alone does not confirm a merge. For **needs attention**, inspect the saved worktree,
   PR and reviews before suggesting a continuation.

@@ -300,7 +300,7 @@ host/lib/devjobs/loop_facts.py        the loop facts' producers (PR push / ready
 host/lib/devjobs/pr_sub_context.py    Subscription wording for the Feed and host-managed Open loops items
 host/lib/devjobs/loop_content.py      the content under the activity log's job and Subscription events: full review
                             findings by job, round and head from the job's review_reports, a step's summary and
-                            check from its step_reports; a result's summary
+                            check from its step_reports; a result's summary; read by `agent-dev findings`
 host/lib/devjobs/pr_overrides.py      records owner overrides (agent-dev override), posts the PR comment, renders the one text
                             the comment and every prompt use
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
@@ -384,7 +384,8 @@ host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, cr
 host/lib/sandbox_net.py     egress proxy shared by sandboxed tools
 host/lib/sandbox_relay.py   relays sandbox TCP connections to the proxy's Unix socket
 host/lib/sandbox_review.py  builds the static review checklist for fetched code
-host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch; set remaining rounds or stop);
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch; set remaining rounds or stop;
+                            findings prints a job's stored review findings);
                             lib/devjobs/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
                             session per fix round; generic job rules in lib/prompts/dev-job-rules.md + lib/prompts/review-rules.md,
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client

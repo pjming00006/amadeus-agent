@@ -7,6 +7,8 @@
   agent-dev brief --repo NAME --branch agent/SLUG [--file PATH]
   agent-dev status ID
   agent-dev status --repo NAME --pr N
+  agent-dev findings ID [--round N|merge [--head SHA]] [--json]
+  agent-dev findings --repo NAME --pr N [--round N|merge [--head SHA]] [--json]
   agent-dev continue LATEST_JOB_ID --rounds N [--profile NAME_OR_ID]
   agent-dev list
   agent-dev show ID
@@ -15,6 +17,11 @@
   agent-dev stop ID after-round
   agent-dev rounds ID N
   agent-dev override --repo NAME --pr N [--fix TEXT] [--followup TEXT] [--ignore TEXT] [--note TEXT]
+
+findings prints a job's full stored review findings (read only, any conversation, no Subscription): the detail
+behind a one-line Feed or activity event. Without --round: the latest full round and the merge reviews after it.
+A linked job ID names that job; a loop ID or --repo/--pr picks the latest job with stored reviews. The PR's owner
+overrides follow the findings. --json prints the raw reports.
 
 Status follows a loop or linked job ID across conversations. Use the active job ID for stop and
 rounds. Use the latest finished development job ID for continue. No Subscription is needed.
@@ -90,8 +97,10 @@ the runner runs only jobs whose signature root checks (`ra-turn check job`, once
 
 import argparse
 from contextlib import contextmanager
+import json
 import os
 import pathlib
+import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
@@ -101,6 +110,7 @@ from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_job_routing  # noqa: E402
 from devjobs import loop_content, pr_overrides  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
+from devjobs.pr_sub_binding import job_pr  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
@@ -245,6 +255,162 @@ def cmd_override(a):
         raise ValueError(f"nothing recorded: {e}") from None
     print(f"Recorded owner overrides {record['id']} for PR #{a.pr} in {a.repo}. "
           f"{problem or 'Posted on the PR.'} Current list:\n{pr_overrides.text(record)}")
+
+
+def has_reviews(job):
+    if job.get("review_reports") is None:  # older jobs: their last digest (loop_content.reviews)
+        return bool(job.get("review_history") or (job.get("decision") or {}).get("history"))
+    return bool(loop_content.rounds(job))
+
+
+def findings_job(jobs, a):
+    """The job whose stored reviews `findings` prints. A linked job ID names that job. A loop ID, or --repo/--pr
+    (resolved like status, plus the PR's review-only and sync jobs: loops of their own), picks the latest one
+    with stored reviews."""
+    if a.id is not None:
+        target = loop_status.resolve(jobs, a.id)
+        named = [j for j in target.history if j["id"] == a.id]
+        if a.id != target.loop and named:
+            if not has_reviews(named[0]):
+                raise ValueError(f"job {a.id} has no stored review yet. Rounds: none.")
+            return named[0]
+        candidates = target.history
+    else:
+        try:
+            candidates = loop_status.resolve(jobs, repo=a.repo, pr=a.pr).history
+        except ValueError as e:
+            if str(e) != loop_status.NO_MATCH:
+                raise
+            candidates = []
+        known = {j["id"] for j in candidates}
+        candidates += [j for j in jobs if j["id"] not in known and j.get("repo") == a.repo and job_pr(j) == a.pr]
+        if not candidates:
+            raise ValueError(loop_status.NO_MATCH)
+    reviewed = [j for j in candidates if has_reviews(j)]
+    if not reviewed:
+        raise ValueError(f"no stored review yet in loop {candidates[0].get('loop_id') or candidates[0]['id']}. "
+                         "Check agent-dev status.")
+    return max(reviewed, key=lambda j: (j.get("status") in loop_status.ACTIVE, j.get("finished") or "",
+                                        j.get("created") or "", j["id"]))
+
+
+def round_label(rnd):
+    return "merge review" if rnd == "merge" else f"round {rnd}"
+
+
+def field_text(value):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text.replace("\n", "\n      ")
+
+
+def finding_block(number, finding):
+    """One numbered finding with every stored field. Stored findings are the PR's text (already numbered)."""
+    if not isinstance(finding, dict):
+        text = finding if isinstance(finding, str) else json.dumps(finding, ensure_ascii=False)
+        return text if re.match(r"\d+\. ", text) else f"{number}. {text}"
+    rest = dict(finding)
+    tags = [str(rest.pop(key)) for key in ("severity", "grade", "rule") if key in rest]
+    path, line = rest.pop("file", None), rest.pop("line", None)
+    where = f"{path}:{line}" if path and line is not None else path or (f"line {line}" if line is not None else "")
+    text = next((field_text(rest.pop(key)) for key in ("summary", "issue") if key in rest), "")
+    lines = [f"{number}. " + (f"[{' · '.join(tags)}] " if tags else "") + (f"{where}: " if where else "") + text]
+    lines += [f"   {key}: {field_text(value)}" for key, value in rest.items()]
+    return "\n".join(lines)
+
+
+def report_text(job, review, legacy):
+    rnd = review.get("round", job.get("round", "?"))
+    parts = [f"Job {job['id']}", f"{job.get('repo')} PR #{job_pr(job)}" if job_pr(job) else job.get("repo"),
+             round_label(rnd)]
+    if review.get("head"):
+        parts.append(f"reviewed head {str(review['head'])[:7]}")
+    parts.append(f"legacy digest · job verdict: {job.get('verdict') or 'unknown'}" if legacy
+                 else f"verdict: {review.get('verdict') or 'unknown'}")
+    if review.get("unpublished"):
+        parts.append("not published to GitHub")
+    findings = review.get("findings") or []
+    lines = [" · ".join(map(str, parts)), f"Findings ({len(findings)}):" if findings else "Findings: none"]
+    lines += [finding_block(i, f) for i, f in enumerate(findings, 1)]
+    aside = review.get("set_aside") or []
+    lines += [a if isinstance(a, str) else finding_block(i, a) for i, a in enumerate(aside, 1)]
+    lines += [f"{key}: {field_text(value)}" for key, value in review.items()
+              if key not in ("round", "head", "verdict", "findings", "set_aside", "unpublished")]
+    return "\n".join(lines)
+
+
+def pick_report(job, a):
+    """The one report --round (and --head) name, or ValueError listing what the job has."""
+    have = loop_content.rounds(job)
+    listed = ", ".join(map(str, have)) or "none"
+    if a.round not in have:
+        legacy = " (older job: only its last digest; run without --round)" if job.get("review_reports") is None else ""
+        raise ValueError(f"job {job['id']} has no review {round_label(a.round)}. Rounds: {listed}{legacy}.")
+    head = None
+    if a.head:
+        heads = list(dict.fromkeys(r.get("head") for r in job["review_reports"] if isinstance(r, dict)
+                                   and r.get("round") == a.round and isinstance(r.get("head"), str)))
+        matches = [h for h in heads if h.startswith(a.head.lower())]
+        if len(matches) != 1:
+            shown = ", ".join(h[:7] for h in heads) or "none"
+            raise ValueError(f"job {job['id']} has {'more than one' if matches else 'no'} {round_label(a.round)} "
+                             f"of head {a.head}. Reviewed heads: {shown}.")
+        head = matches[0]
+    found = loop_content.report(job["id"], a.round, head, trace_id=tracing.current_trace_id(), job=job)
+    if found is None:
+        raise ValueError(f"job {job['id']} has no review {round_label(a.round)}. Rounds: {listed}.")
+    return found
+
+
+def cmd_findings(a):
+    """Read only: no job record writes, no GitHub, no activity. One trace action (dev_job.findings, metadata only)."""
+    seen = {"reason": "usage"}
+    rnd = "latest" if a.round is None else str(a.round)
+    try:
+        if a.head and a.round is None:
+            raise ValueError("--head goes with --round.")
+        seen["reason"] = "no_job"
+        job = seen["job"] = findings_job(dj.list_jobs(), a)
+        seen["reason"] = "no_round"
+        if a.round is None:
+            reports, legacy = loop_content.reviews(job)
+        else:
+            reports, legacy = [pick_report(job, a)], False
+        pr = job_pr(job)
+        record, problem = loop_content.overrides(job["repo"], pr, trace_id=tracing.current_trace_id()) if pr \
+            else (None, None)
+    except ValueError:
+        dj.job_action(seen.get("job", {}), "findings", "refused", seen["reason"], round=rnd)
+        raise
+    except OSError:
+        dj.job_action(seen.get("job", {}), "findings", "error", "job_io", round=rnd)
+        raise
+    if a.json:
+        print(json.dumps({"job": job["id"], "repo": job.get("repo"), "pr": pr, "legacy": legacy, "reports": reports,
+                          "overrides": record and {key: record.get(key) for key in ("id", "findings", "note")},
+                          "overrides_problem": problem}, indent=1, ensure_ascii=False))
+    else:
+        parts = [report_text(job, review, legacy) for review in reports]
+        if record:
+            parts.append(f"Owner decisions (owner overrides {record['id']} on PR #{pr}, not reviewer findings):\n"
+                         f"{pr_overrides.text(record)}")
+        elif problem:
+            parts.append(f"Owner decisions on PR #{pr}: not readable ({problem}).")
+        print("\n\n".join(parts))
+    dj.job_action({"id": job["id"]}, "findings", "ok", round=rnd, reports=len(reports))
+
+
+def round_arg(value):
+    if value == "merge":
+        return value
+    if value.isascii() and value.isdecimal() and 0 < len(value) < 4 and int(value) > 0:
+        return int(value)
+    raise argparse.ArgumentTypeError("use a round number or merge")
+
+
+def head_arg(value):
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", value):
+        raise argparse.ArgumentTypeError("use a commit SHA (4 to 40 hex characters)")
+    return value
 
 
 def cmd_continue(a):
@@ -414,7 +580,7 @@ class Once(argparse.Action):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        if len(sys.argv) > 1 and sys.argv[1] in ("status", "continue", "start", "stop", "rounds", "override", "brief"):
+        if len(sys.argv) > 1 and sys.argv[1] in ("status", "findings", "continue", "start", "stop", "rounds", "override", "brief"):
             dj.job_action({}, sys.argv[1], "refused", "usage")
         super().error(message)
 
@@ -454,6 +620,15 @@ def main():
     status.add_argument("id", nargs="?", help="loop ID or any linked job ID")
     status.add_argument("--repo", action=Once, help="exact clone name under ~/workspace")
     status.add_argument("--pr", action=Once, type=int, metavar="N", help="PR number in that clone")
+    fnd = sub.add_parser("findings", help="print a job's full stored review findings (read only)",
+                         allow_abbrev=False)
+    fnd.add_argument("id", nargs="?", help="loop ID or any linked job ID")
+    fnd.add_argument("--repo", action=Once, help="exact clone name under ~/workspace")
+    fnd.add_argument("--pr", action=Once, type=int, metavar="N", help="PR number in that clone")
+    fnd.add_argument("--round", action=Once, type=round_arg, metavar="N|merge", help="one review round")
+    fnd.add_argument("--head", action=Once, type=head_arg, metavar="SHA",
+                     help="with --round: the review of this commit (a job can have several merge reviews)")
+    fnd.add_argument("--json", action="store_true", help="print the raw report dicts")
     follow = sub.add_parser("continue", help="continue the latest development job on its PR", allow_abbrev=False)
     follow.add_argument("id", help="latest finished job ID from status")
     follow.add_argument("--rounds", action=Once, required=True, metavar="N", help="1 to 5 new rounds")
@@ -514,6 +689,8 @@ def main():
                 jobs = dj.list_jobs()
                 target = loop_status.resolve(jobs, a.id, repo=a.repo, pr=a.pr)
                 print(loop_status.status(target, jobs))
+        elif a.cmd == "findings":
+            cmd_findings(a)
         elif a.cmd == "continue" and extend_grant:
             granted_extend(a)
         elif a.cmd == "continue":
@@ -543,7 +720,7 @@ def main():
                 sys.exit("agent-dev: error: couldn't read or save the brief")
             print(f"agent-dev: refused: {e}", file=sys.stderr)
             sys.exit(3)
-        if a.cmd in ("status", "continue", "rounds", "stop", "cancel", "override"):
+        if a.cmd in ("status", "findings", "continue", "rounds", "stop", "cancel", "override"):
             problem = e if isinstance(e, ValueError) else "cannot read the job. Check agent-dev list."
             sys.exit(f"agent-dev: refused: {problem}")
         sys.exit(f"error: {e if isinstance(e, ValueError) else 'no such job'}")
