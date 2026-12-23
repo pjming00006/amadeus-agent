@@ -11,8 +11,9 @@ a source word, an id, an outcome, a PR number and where it happened. Group title
 What counts (RELEVANT, first match wins): task created / confirmed / moved / cancelled, follow-up set /
 cancelled, deploy result / rollback, email sent / discarded, Drive share done, calendar change approved, repo
 created, ra-app request approved; plus dev jobs queued / done / failed and a Subscription's start, delivered
-events and ending, and an owner override recorded or applied (ra_common/loop_events.py feed_item()). A job that
-leaves the queue (root let it run, or the owner stopped it) loses its queued entry, and nothing else shows until it's done or failed (drop()).
+events and ending, an owner override recorded or applied, and an outside review (ra_common/loop_events.py
+feed_item()). A job that leaves the queue (root let it run, or the owner stopped it) loses its queued entry, and nothing
+else shows until it's done or failed (drop()).
 Requests made in THIS conversation are left out (its decision lines, chat_decisions, already say it), and so is anything chat_decisions put in this
 conversation as a line (e.g. a deploy result in the owner's current conversation). Pure reads never count.
 
@@ -192,6 +193,10 @@ def text_of(item, chat_key, tz, now):
     if src == "subscription":
         from devjobs import pr_sub_context
         return f"{chat_reactions.when(item['at'], tz, now)} {pr_sub_context.summary(item)}{where(item, chat_key)}"
+    if src == "outside_review":
+        from devjobs import pr_sub_context
+        return (f"{chat_reactions.when(item['at'], tz, now)} {loop_events.repo_of(item)} {pr_sub_context.summary(item)}"
+                f"{where(item, chat_key)}")
     rid = chat_decisions.plain(item.get("rid"), 64)
     ident = f"deploy {rid[:7]}" if src == "deploy" and rid else f"{NOUNS.get(src, src)} {rid}".strip()
     pr = f" (PR #{item['pr']})" if isinstance(item.get("pr"), int) else ""

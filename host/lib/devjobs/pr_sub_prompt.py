@@ -9,7 +9,7 @@ from devjobs.dev_job_cards import result_words, review_rounds, short_head
 from devjobs import loop_content, pr_overrides
 from devjobs.dev_job_pr import format_review_reports, format_reviews
 from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA
-from ra_common import grants
+from ra_common import grants, loop_events
 from ra_common import signed as ra_signed
 
 PROMPTS = pathlib.Path(__file__).resolve().parent.parent / "prompts"
@@ -39,6 +39,8 @@ def event_words(ev):
             return f"fix after review {rnd} published" if rnd else "fix for previous job published"
         return "initial changes published"
     if ev["kind"] == "review_completed":
+        if ev.get("round") == loop_events.OUTSIDE:
+            return "outside review completed (self-reported)"
         return f"review {ev['round']} completed" if type(ev.get("round")) is int else "review completed"
     if ev["kind"] in core.OVERRIDE_EVENTS:
         n = ev.get("decisions") or 0
@@ -140,6 +142,8 @@ def context(kept, sub, ev, pr=None, job=None, tag=None, overrides=(None, None)):
             if step and step.get("check_fix"):
                 body += f"\nCheck fix: {step['check_fix']}"
         else:
+            if ev.get("round") == loop_events.OUTSIDE:
+                job_line = "Reviewer: an agent outside this host (self-reported). This host graded the findings.\n"
             job_line += f"Review: {result_words(ev)} at {short_head(ev.get('head'))}\n"
             # The full findings stay in the job's record. The event points at them (job, round, reviewed head).
             report = loop_content.report(ev["job"], ev.get("round"), ev.get("head"), trace_id=ev.get("trace_id"),

@@ -163,6 +163,18 @@ class GitCase(unittest.TestCase):
 
 
 class ScanTest(GitCase):
+    def test_a_scan_takes_the_reviews_waiting_for_its_repo(self):
+        for rid in (102, 31):
+            with mock.patch.object(pr_sync, "local_repo", return_value="r"):
+                pr_sync.record_webhook_review("owner/repo", {"number": 7, "id": rid, "commit": "a" * 40})
+        with mock.patch.object(pr_sync.outside_review, "take", return_value=("noop", "no_marker", {})) as take:
+            self.scan(trace_id="t_0123456789abcdef")
+            self.scan()
+        self.assertEqual([call.args[4] for call in take.call_args_list], [31, 102], "each once, oldest first")
+        self.assertEqual([(ev["outcome"], ev["reason"], ev["trace_id"], ev["meta"]["pr"])
+                          for ev in trace_events("pr_sync.review")],
+                         [("noop", "no_marker", "t_0123456789abcdef", 7)] * 2)
+
     def test_push_refuses_a_disconnected_vault_in_any_origin_push_url(self):
         self.sh(self.clone, "remote", "set-url", "--push", "origin", str(self.origin))
         self.sh(self.clone, "remote", "set-url", "--add", "--push", "origin",
@@ -646,6 +658,24 @@ class BridgeTest(unittest.TestCase):
             self.wait(lambda: self.sqs.deleted)
             self.assertEqual(read.call_count, 2)
         self.assertEqual(self.sqs.deleted, ["h-m1"])
+
+    def test_a_submitted_review_is_saved_before_ack_and_rescan(self):
+        body = {"command": "pr_rescan", "repo": "owner/repo", "trace_id": "t_0000000000000001",
+                "review": {"number": 7, "id": 31, "commit": "a" * 40}}
+        with mock.patch.object(pr_sync, "record_webhook_review", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.dispatch(body)
+        self.assertEqual(self.sqs.deleted, [])
+        with mock.patch.object(pr_sync, "STATE", self.tmp / "pr-sync.json"), \
+                mock.patch.object(pr_sync, "local_repo", return_value="r"), \
+                mock.patch.object(pr_sync, "request_rescan") as scan:
+            self.dispatch(body)
+            self.dispatch(dict(body, review={"number": 7, "id": 32, "commit": "b" * 40}), "m2")
+            with pr_sync.locked_state() as state:
+                self.assertEqual(state["repos"]["r"]["reviews"], {"31": {"number": 7, "commit": "a" * 40},
+                                                                  "32": {"number": 7, "commit": "b" * 40}})
+        self.assertEqual(scan.call_count, 2)
+        self.assertEqual(self.sqs.deleted, ["h-m1", "h-m2"])
 
     def test_unmerged_close_is_saved_before_ack_and_rescan(self):
         body = {"command": "pr_rescan", "repo": "owner/repo", "trace_id": "t_0000000000000001",

@@ -576,7 +576,7 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
     if str(msg.get("chat_id")) != chat_id:  # queued for another chat than root's: nothing goes there
         core.trace("turn", "skipped", "chat_mismatch", trace_id, sub=sub["id"])
         return core.note(sub, ev, "skipped", "chat_mismatch")
-    job = core.job_failures().load(ev["job"]) if ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS else None
+    job = loop_content.load(ev["job"]) if ev["kind"] == "job" or ev["kind"] in core.PROGRESS_EVENTS else None
     kept, pr, unavailable = current_pr(sub, kept, ev, job)
     if not kept:
         core.trace("turn", "skipped", "unverified", trace_id, sub=sub["id"])

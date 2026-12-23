@@ -6,7 +6,7 @@ looked again when a dev job ended or the bridge started, so such a PR could wait
 Checks, cheapest first (nothing past a failed one runs; no SSM read before step 5):
   1. POST only; at most RATE_MAX requests per RATE_WINDOW s in this execution environment (429 past that);
      a body of at most MAX_BODY bytes
-  2. X-GitHub-Event is push, pull_request, workflow_run or ping; X-Hub-Signature-256 looks like "sha256=<64 hex>"
+  2. X-GitHub-Event is push, pull_request, pull_request_review, workflow_run or ping; X-Hub-Signature-256 looks like "sha256=<64 hex>"
   3. the JSON body's repository.full_name is on the allowlist (GITHUB_WEBHOOK_REPOS: Terraform
      github_webhook_repos, default the github_repo of this repo)
   4. (nothing else from the body is trusted before step 5)
@@ -14,8 +14,8 @@ Checks, cheapest first (nothing past a failed one runs; no SSM read before step 
      make github-webhook) matches, compared with hmac.compare_digest; a mismatch reads the secret once more
      (a rotation works at once). No secret yet: 503, "not_setup" (the host then relies on its bridge-start scan)
 Then only these events ask for a rescan: push to the repo's default branch; pull_request opened / reopened /
-ready_for_review / closed / synchronize / converted_to_draft on a same-repo agent/* branch. ping answers "pong";
-everything else is acknowledged (202) and dropped.
+ready_for_review / closed / synchronize / converted_to_draft, or pull_request_review submitted, on a same-repo agent/*
+branch. ping answers "pong"; everything else is acknowledged (202) and dropped.
 Completed validate workflows are saved in a 30-day S3 inbox before the chat queue is notified.
 An existing receipt coalesces duplicate deliveries of the same attempt.
 
@@ -24,7 +24,9 @@ DELAY s in this execution environment are dropped ("coalesced"): the delayed mes
 its scan sees their changes too. The bridge coalesces again (lib/devjobs/pr_sync.py request_rescan), so a burst, or a
 backlog from while the host was off, is one scan. It never wakes the host (send_to_bridge, not
 queue_for_bridge) and adds no timer: the message waits in SQS (1 day) until the bridge runs.
-An unmerged PR closure bypasses the delay and coalescing and carries the verified PR number and closure time.
+An unmerged PR closure bypasses the delay and coalescing and carries the verified PR number and closure time. So does a
+submitted review, with the PR number, the review's id and the commit it is on: the host decides whether it counts
+(host lib/devjobs/outside_review.py).
 
 Activity log: every request is one "github" / "webhook" event (actor system): started (rescan queued), noop
 (ping, an event we don't act on, coalesced), refused (with a fixed reason code), failed (the queue refused it).
@@ -45,8 +47,9 @@ from datetime import datetime, timezone
 import activity
 
 SECRET_NAME = "github-webhook-secret"
-EVENTS = ("push", "pull_request", "workflow_run", "ping")
+EVENTS = ("push", "pull_request", "pull_request_review", "workflow_run", "ping")
 PR_ACTIONS = ("opened", "reopened", "ready_for_review", "closed", "synchronize", "converted_to_draft")
+REVIEW_ACTIONS = ("submitted",)
 BRANCH_PREFIX = "agent/"  # host lib/devjobs/dev_job_recovery.py JOB_BRANCH_PREFIX
 MAX_BODY = 1_000_000
 RATE_WINDOW, RATE_MAX = 60, 60
@@ -101,14 +104,28 @@ def wanted(kind, payload):
         return (True, None) if default and payload.get("ref") == f"refs/heads/{default}" else (False, "not_default")
     pr = payload.get("pull_request") or {}
     action = payload.get("action")
-    if action not in PR_ACTIONS:
+    if action not in (REVIEW_ACTIONS if kind == "pull_request_review" else PR_ACTIONS):
         return False, "action"
     head = pr.get("head") or {}
     if not str(head.get("ref") or "").startswith(BRANCH_PREFIX):
         return False, "not_agent_branch"
     if ((head.get("repo") or {}).get("full_name") or "").lower() != (repo.get("full_name") or "").lower():
         return False, "fork"
+    if kind == "pull_request_review" and not submitted_review(kind, payload):
+        return False, "review"
     return True, action
+
+
+def submitted_review(kind, payload):
+    """{"number", "id", "commit"} of a verified pull_request_review event, or None (another event, or malformed)."""
+    if kind != "pull_request_review":
+        return None
+    review = payload.get("review") or {}
+    number, rid, commit = (payload.get("pull_request") or {}).get("number"), review.get("id"), review.get("commit_id")
+    if not (type(number) is int and number > 0 and type(rid) is int and 0 < rid < 10**16
+            and isinstance(commit, str) and SHA.fullmatch(commit)):
+        return None
+    return {"number": number, "id": rid, "commit": commit}
 
 
 def unmerged_close(kind, action, payload, now):
@@ -215,9 +232,9 @@ def handle(event, headers, now=None):
         activity.record("github", "webhook", "noop", delivery, "system", f"{label}: nothing to check",
                         dict(facts, reason=why))
         return h.http(202, "ignored")
-    closure = unmerged_close(kind, why, payload, now)
+    closure, review = unmerged_close(kind, why, payload, now), submitted_review(kind, payload)
     key = repo.lower()
-    if not ci and not closure and now - _last_rescan.get(key, -DELAY) < DELAY:
+    if not (ci or closure or review) and now - _last_rescan.get(key, -DELAY) < DELAY:
         activity.record("github", "webhook", "noop", delivery, "system", f"{label}: already queued",
                         dict(facts, reason="coalesced"))
         return h.http(202, "coalesced")
@@ -242,15 +259,17 @@ def handle(event, headers, now=None):
             return h.http(202, "coalesced")
     elif closure:
         message["unmerged_close"] = closure
+    elif review:
+        message["review"] = review
     try:
-        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=0 if closure else DELAY,
+        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=0 if closure or review else DELAY,
                            MessageBody=json.dumps(message))
     except Exception as e:  # noqa: BLE001
         print(f"github webhook: {kind} not queued ({e.__class__.__name__})")
         activity.record("github", "webhook", "failed", delivery, "system", f"{label}: not queued",
                         dict(facts, trace_id=trace_id, reason="queue_write_failed" if ci else e.__class__.__name__))
         return h.http(202, "stored") if ci else h.http(502, "not queued")
-    if not ci and not closure:
+    if not (ci or closure or review):
         _last_rescan[key] = now
     queued = "CI result queued" if ci else "rescan queued"
     activity.record("github", "webhook", "started", delivery, "system", f"{label}: {queued}",

@@ -26,7 +26,8 @@ only what that turn may ask for (ra_common/signed.py).
   sudo ra-turn control job       authorize a stop or replace the remaining rounds from the owner's chat turn
   sudo ra-turn take job          the worker checks for a stop or takes a pending round change once
   sudo ra-turn boundary job      the worker seals or consumes one step, or verifies report evidence
-  sudo ra-turn review job        the worker records or verifies the latest published review digest for a PR
+  sudo ra-turn review job        the worker records or verifies the latest published review digest for a PR. The chat
+                                 bridge records an outside review's
   sudo ra-turn sign sub          pr-sub subscribe / agent-dev start --subscribe: a new PR subscription (JSON on stdin)
                                  -> root's signed copy, kept in SECRETS_DIR/pr-subscriptions/<id>.json (the one that
                                  counts). Only from the owner's own chat turn (no recorded kind, a quiet one
@@ -58,7 +59,10 @@ only what that turn may ask for (ra_common/signed.py).
                                  copy of the job); override_recorded from the owner's chat turn ({"kind", "repo",
                                  "pr", "override"}) and override_applied from the worker (its "job") or the chat
                                  bridge (an outside author's line in the PR body), {"kind", "repo", "pr",
-                                 "override", "decisions"}: count and origin from root's record. Prints {"ok", "fact", "duplicate"}
+                                 "override", "decisions"}: count and origin from root's record; review_completed with
+                                 round "outside" (a review from outside this host) from the chat bridge ({"kind",
+                                 "repo", "pr", "job": the review's record, "head", ...}).
+                                 Prints {"ok", "fact", "duplicate"}
   sudo ra-turn sign override     agent-dev override: the owner's decisions about a PR's review findings (JSON on
                                  stdin: {"repo", "pr", "findings", "note", "origin"}) added to root's record of that
                                  PR (SECRETS_DIR/pr-overrides/, ra_common/overrides.py). Owner chat turn only
@@ -583,7 +587,8 @@ def cmd_note_sub(stdin):
     fields = ("round", "verdict", "findings", *loop_events.FINISH_FIELDS)
     meta, bad = loop_events.checked_meta({k: req.get(k) for k in fields})
     if not (sid and event in SUB_EVENTS and step in SUB_STEPS and (reason is None or SUB_REASON(str(reason)))
-            and (job is None or signed.JOB_ID(str(job))) and (pr is None or loop_events.pr_number(pr))
+            and (job is None or signed.JOB_ID(str(job)) or loop_events.OUTSIDE_ID(str(job)))
+            and (pr is None or loop_events.pr_number(pr))
             and (event != "subscribed" or step == "notice") and not bad
             and (not any(k in meta for k in loop_events.FINISH_FIELDS)
                  or (event in ("job", "review_completed") and step == "delivered" and reason is None))
@@ -701,9 +706,10 @@ def written_facts(now):
 
 def cmd_note_fact(stdin, now):
     """One fact (loop_events), once per id. PR facts: the chat bridge only. Job facts: the dev-job worker only, for a
-    job root signed (its clone, origin and producer come from root's copy). override_recorded: the owner's chat turn
-    only, for the id root's record of that PR has now. override_applied: the worker for its job, else the chat bridge.
-    An override's count and origin come from the record (the count of an earlier one is the author's claim)."""
+    job root signed (its clone, origin and producer come from root's copy), except an outside review: the chat bridge
+    only, and there is no job behind it. override_recorded: the owner's chat turn only, for the id root's record of that
+    PR has now. override_applied: the worker for its job, else the chat bridge. An override's count and origin come from
+    the record (the count of an earlier one is the author's claim)."""
     trace.trace("turn.note_fact")
     req = read_stdin(stdin)
     kind = req.get("kind") if req.get("kind") in loop_events.FACTS else "other"
@@ -712,7 +718,9 @@ def cmd_note_fact(stdin, now):
     if trace_id is not None and not activity_event.valid_trace_id(trace_id):
         raise Refused("not a fact note")
     kept_job = None
-    if kind in loop_events.JOB_FACTS or (kind == loop_events.OVERRIDE_APPLIED and req.get("job") is not None):
+    outside = kind == "review_completed" and req.get("round") == loop_events.OUTSIDE
+    if (kind in loop_events.JOB_FACTS and not outside) or (
+            kind == loop_events.OVERRIDE_APPLIED and req.get("job") is not None):
         jid = job_id_of({"id": req.get("job")})
         trace.trace(job=jid)
         require_job_worker()
@@ -724,7 +732,7 @@ def cmd_note_fact(stdin, now):
         if not owner_chat_turn():
             raise Refused("only the owner's chat turn notes an owner override")
     elif turn.sudo_caller() != turn.bridge_main_pid():
-        raise Refused("only the chat bridge notes a PR fact")
+        raise Refused("only the chat bridge notes a PR fact or an outside review")
     fields, bad = loop_events.checked_fact(req)
     if bad:
         raise Refused(f"not a fact note ({bad})")
@@ -952,11 +960,16 @@ def cmd_boundary_job(stdin):
 
 
 def cmd_review_job(stdin):
-    """Keep only the latest worker-attested digest per PR, including approvals."""
+    """Keep only the latest digest per PR, including approvals. The worker attests a job's review, the chat bridge one
+    from outside this host. Only the worker verifies."""
     trace.trace("turn.review_job")
-    require_job_worker()
     req = read_stdin(stdin)
-    jid, key, digest = job_id_of(req), req.get("pr_key"), req.get("digest")
+    outside = isinstance(req.get("id"), str) and bool(loop_events.OUTSIDE_ID(req["id"]))
+    if not (outside and req.get("record") is True):
+        require_job_worker()
+    elif turn.sudo_caller() != turn.bridge_main_pid():
+        raise Refused("only the chat bridge records an outside review")
+    jid, key, digest = req["id"] if outside else job_id_of(req), req.get("pr_key"), req.get("digest")
     if jid == "other" or not all(isinstance(v, str) and signed.HEX64(v) for v in (key, digest)):
         raise Refused("invalid review record")
     record = req.get("record") is True
@@ -965,7 +978,7 @@ def cmd_review_job(stdin):
     path = os.path.join(directory, key)
     with approval.Lock(CHECKED_LOCK):
         if record:
-            if jid not in checked_jobs():
+            if not outside and jid not in checked_jobs():
                 raise Refused("this job never ran")
             files.ensure_dir(directory)
             files.write_private(path, digest)

@@ -255,8 +255,8 @@ FACT_FIELDS = ("kind", "repo", "pr", "head", "job", "opened", "round", "verdict"
 
 def note_fact(kind, run=None, trace_id=None, **fields):
     """Root writes one fact of the loop, once per fact id (ra_common/loop_events.py): a PR fact from the chat bridge,
-    a job fact from the dev-job worker, override_recorded from the owner's chat turn, override_applied from the
-    worker or the bridge. -> ({"ok", "fact", "duplicate"}, problem, refused)."""
+    a job fact from the dev-job worker, an outside review from the bridge, override_recorded from the owner's chat turn,
+    override_applied from the worker or the bridge. -> ({"ok", "fact", "duplicate"}, problem, refused)."""
     req = {"kind": kind, "trace_id": trace_id,
            **{k: v for k, v in fields.items() if k in FACT_FIELDS and v is not None}}
     return _json_answer(*_root(["note", "fact"], req, run, trace_id))
@@ -314,7 +314,8 @@ def job_boundary(job, stage):
 
 
 def review_evidence(job, *, record, trace_id):
-    """Bind a worker-published review to its PR, checkout and exact structured findings."""
+    """Bind a published review (the worker's, or an outside one the bridge took) to its PR, checkout and exact
+    structured findings."""
     fields = ("id", "repo", "github_repo", "pr_number", "branch", "review_commit", "published_round", "open_findings")
     req = {"id": job["id"], "record": record, "pr_key": job_digest([job["github_repo"].lower(), job["pr_number"]]),
            "digest": job_digest([job.get(k) for k in fields])}

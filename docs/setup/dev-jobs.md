@@ -141,6 +141,22 @@ held PR and when you tap Retry. A later `--continue` without it is a normal cont
 dev job and review gets them, automatic reviews too, and they go on the PR as a comment for authors outside the host.
 Run the command with only `--repo` and `--pr` to see the current list.
 
+**Reviews from outside.** Another agent, one that isn't a dev job here, can review an `agent/*` PR on GitHub in the
+format AGENTS.md gives. The host grades its findings and shows the review, marked self-reported. Then start a
+continuation of the PR: it fixes the blockers and majors first, as long as nobody pushed after the review. For a PR
+written outside the host, store its brief first, or pass `--task TEXT` instead:
+
+```bash
+agent-dev brief --repo NAME --branch agent/SLUG --file PATH
+agent-dev start --repo NAME --continue 49
+```
+
+Neither is needed when the PR has an earlier dev job, or a review-only job you asked for: the continuation uses that
+job's task. A sync, or a review that a Subscription requested, supplies none.
+
+The repo's webhook needs the event **Pull request reviews**: on an existing hook, tick it under Settings → Webhooks →
+Edit.
+
 **PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
 `agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it
 something changed (the repo's webhook: a push to the default branch, or an agent PR opened, reopened, marked
@@ -176,7 +192,8 @@ the dev chat. See [CI results](ci-results.md).
 Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the
 webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` for a new one) and prints what to
 enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`<wake URL>/github`), content type
-`application/json`, the secret, and the events (**Pushes**, **Pull requests**, and **Workflow runs** for
+`application/json`, the secret, and the events (**Pushes**, **Pull requests**, **Pull request
+reviews** for [outside reviews](../architecture/dev-jobs.md#outside-reviews), and **Workflow runs** for
 [CI results](ci-results.md)). The repo must be on the
 allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default `github_repo` only).
 Run `make deploy` from the laptop to update the webhook and the host allowlist for

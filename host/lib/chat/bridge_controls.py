@@ -583,6 +583,8 @@ class Controls:
             return
         if body.get("command") == "pr_rescan" and body.get("unmerged_close"):
             pr_sync.record_webhook_close(body.get("repo"), body["unmerged_close"], body.get("trace_id"))
+        if body.get("command") == "pr_rescan" and body.get("review"):
+            pr_sync.record_webhook_review(body.get("repo"), body["review"])
         self.delete(receipt)
         if "reaction" in body:
             return chat_reactions.receive(self, body, self.tb.save_state)

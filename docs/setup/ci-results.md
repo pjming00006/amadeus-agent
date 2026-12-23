@@ -23,7 +23,7 @@ appear in the dev chat. See [pre-merge checks](dev-jobs.md).
 
 In the repository, open **Settings → Webhooks → Edit** on the existing `/github` hook. Under **Which
 events would you like to trigger this webhook?**, choose **Let me select individual events**. Keep
-**Pushes** and **Pull requests** checked, tick **Workflow runs**, and click **Update webhook**.
+**Pushes**, **Pull requests** and **Pull request reviews** checked, tick **Workflow runs**, and click **Update webhook**.
 Use [the dev jobs setup guide](dev-jobs.md) if the hook is new.
 
 The read credential needs **Actions: Read** for attempt jobs and artifacts, plus **Pull requests: Read**

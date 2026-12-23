@@ -477,19 +477,20 @@ flowchart LR
   (`lib/idle_stop.py`).
 - **Webhook** (wake-bot `src/github_webhook.py`, `POST <Function URL>/github`). Checks in this order, cheapest
   first, nothing after a failed one: POST, at most 60 requests a minute per execution environment (429), body at
-  most 1 MB, `X-GitHub-Event` is `push`, `pull_request`, `workflow_run` or `ping`, `X-Hub-Signature-256` is well
-  formed, the body's `repository.full_name` is on the allowlist (`GITHUB_WEBHOOK_REPOS` from Terraform
+  most 1 MB, `X-GitHub-Event` is `push`, `pull_request`, `pull_request_review`, `workflow_run` or `ping`,
+  `X-Hub-Signature-256` is well formed, the body's `repository.full_name` is on the allowlist (`GITHUB_WEBHOOK_REPOS` from Terraform
   `github_webhook_repos`, default `github_repo`); only then the secret is read (SSM
   `/<wake>/secrets/github-webhook-secret`, Lambda-only: in the host role's `DenyLambdaOnlySecrets`) and the
   HMAC-SHA256 of the raw body compared with `hmac.compare_digest` (a mismatch reads the secret once more, so a
-  rotation works at once). No secret yet: 503. A rescan is asked for only by a push to the repo's default branch or
-  a `pull_request` `opened`, `reopened`, `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a
-  same-repo `agent/*` branch; `ping` answers `pong`; a completed `validate` workflow run (`workflow_run`) is saved
-  in the 30-day CI inbox and queued for the host without the coalescing below, and a repeat of the same attempt is
+  rotation works at once). No secret yet: 503. A rescan is asked for only by a push to the repo's default branch, or
+  by a `pull_request` `opened`, `reopened`, `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` or a
+  `pull_request_review` `submitted` on a same-repo `agent/*` branch; `ping` answers `pong`; a completed `validate` workflow run
+  (`workflow_run`) is saved in the 30-day CI inbox and queued for the host without the coalescing below, and a repeat of the same attempt is
   dropped ([CI results](../setup/ci-results.md)); the rest gets 202 and is dropped. The rescan goes on the chat
   queue with `DelaySeconds=20`, and the same repo's next events within 20 s are dropped as `coalesced` (the delayed
   message hasn't been read, so its scan sees them). A verified unmerged closure goes straight to the queue with its
-  PR number and closure time. The host isn't woken. A message waits in SQS up to a day. Every request is one
+  PR number and closure time, and a submitted review with its PR number, id and commit
+  ([Outside reviews](#outside-reviews)). The host isn't woken. A message waits in SQS up to a day. Every request is one
   `github webhook` [activity](activity-log.md#activity-log) event; refusals carry a fixed reason code and are capped
   at 20 records an hour per execution environment (the rest only in CloudWatch). Only allowlisted repo names, known
   event names and the delivery GUID are recorded.
@@ -509,8 +510,8 @@ flowchart LR
   draft or busy, `main` moved, or an older PR comes first) is edited to `🗑 Out of date: <why>.` without buttons,
   before the next card goes out. Only open cards are edited (a tapped one already shows the tap's result).
 - **State.** `~/.local/state/remote-agent/pr-sync.json` (file lock): per repo the live card, the PRs handled at
-  a main commit and the ready times; the last 30 cards with their status (`open`, `queued`, `busy`, `failed`,
-  `ignored`, `outdated`). Cards from before one-card-at-a-time are out of date.
+  a main commit, the ready times and the submitted reviews no scan has taken yet; the last 30 cards with their
+  status (`open`, `queued`, `busy`, `failed`, `ignored`, `outdated`). Cards from before one-card-at-a-time are out of date.
 - **Taps.** `chat:sync:<card>:<N>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
   (allowlisted user, strict pattern, and `chat_button_ok`: the button's own label under a conflicts card that
   lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` (waking the host) and Ignore
@@ -528,9 +529,9 @@ flowchart LR
   queued normal jobs.
 - **Tracing.** Every scan writes a `pr_sync.scan` action event (trigger `webhook` / `start` / `ignore`, counts,
   `card`: sent / kept / none / refused, whether a card went out of date) under the webhook's trace id (also in its
-  activity event) or a new one; `pr_sync.rescan` (coalesced, unknown repo), `pr_sync.sync` and `pr_sync.ignore`
-  for the rest. No titles or file names. A refused webhook has no host trace (it never reaches the host): its
-  record is the activity event.
+  activity event) or a new one; `pr_sync.rescan` (coalesced, unknown repo), `pr_sync.sync`, `pr_sync.ignore` and
+  `pr_sync.review` for the rest. No titles or file names. A refused webhook has no host trace (it never
+  reaches the host): its record is the activity event.
 
 **Pre-merge checks** (`lib/devjobs/pr_validate.py`): `make validate` on "latest default branch + PR" (the merge
 result, not the branch alone) for every open same-repo `agent/*` PR, so a semantic conflict (each side passes
@@ -692,6 +693,41 @@ note. `agent-dev override --repo NAME --pr N` records it once, and every author 
 Accepted as follow-ups (owner decisions 2026-12-22): an override posted while a round runs may apply only in the
 next round, external agents trust any marked comment from the owner's account, and `override_applied` is the author's
 own claim. Tests: `tests/test_review_override.py`.
+
+#### Outside reviews
+
+An agent outside this host can review an `agent/*` PR, whoever wrote it, by leaving a GitHub PR review (AGENTS.md has
+the format). The host records it and uses it like a published review of its own jobs (`outside_review.py`).
+
+- **Path.** GitHub's webhook for a submitted review becomes the same `pr_rescan` message as everything else, with the
+  verified PR number, review id and commit added, like an unmerged closure. The bridge keeps them in `pr-sync.json`
+  before it acknowledges the message, and the scan hands them to `outside_review.take()` after it logged the PR's
+  push facts. A review that GitHub, git or root couldn't answer for waits for the next scan.
+- **What counts.** A `COMMENTED` review whose body starts with the line `[outside-review]`, on the commit that is the
+  open PR's head at that moment, with a readable verdict block. The PR must target the default branch, and that branch
+  must have a machine-readable review policy. Anything else is only an action event: `pr_sync.review` `noop`
+  (`no_marker`, `already_taken`) or `refused` (`stale_head`, `wrong_pr`, `pr_base_mismatch`, `no_verdict`, `no_policy`,
+  `invalid_policy`). Our own review comments come through here too and end as `no_marker`.
+- **Grading** is the host's, never the reviewer's word: the review jobs' parser, the base branch's review policy for the
+  changed paths, then the owner overrides in root's record. The reviewer's `severity` is dropped, and a finding without
+  `effect`, `trigger` or `rule` is at least major. Only an override lowers a grade: `accepted_by_brief` and a task's
+  strict marker don't count here, since the job records with the task can be edited by an agent.
+- **Record.** `~/.local/state/remote-agent/jobs/outside/gh-<review id>.json` has the shape of a finished review-only
+  job, with the round `outside`. It is no job: no queue, `/jobs` list or loop sees it. `loop_content` reads it. Root keeps
+  its digest in the same place as a job review's (`ra-turn review job`, recorded by the bridge), so the latest review
+  of a PR counts, whoever wrote it, and an edited record supplies no fix.
+- **Fact.** Root logs `review_completed` with producer `outside` and `self_reported`
+  ([Loop events](activity-log.md#loop-events)). The Feed and the PR Subscription Feed label it self-reported.
+- **Use.** The next `agent-dev start --continue N` starts with a fix of its blockers and majors when the head is still
+  the reviewed one (`open_review`), then reviews as usual. The dev session gets the findings in an untrusted-data
+  block, as claims to check; the owner overrides stay outside it. The owner starts it. An outside review starts nothing,
+  counts as no round and can't request a review or an extension.
+
+Accepted as a follow-up (owner decision 2026-12-22): any marked review from the owner's account counts as an outside
+review. The host doesn't check who wrote one, so in a repo others can comment on, theirs would count too.
+One limit: if the worker restarts while a job on the same PR is between its review and its fix, and an outside review
+came in meanwhile, the job isn't resumed (`review_unverified`), because root keeps only the latest digest per PR.
+Tests: `tests/test_outside_review.py`.
 
 #### Who can request a job action
 

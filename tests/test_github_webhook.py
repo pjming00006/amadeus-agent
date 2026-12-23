@@ -4,7 +4,8 @@ one delayed, coalesced {"command": "pr_rescan"} on the chat queue for lib/devjob
 - signature: X-Hub-Signature-256 good / bad / missing; a rotated secret is read again once
 - cheap refusals before any SSM read: method, rate limit, size, event name, signature format, allowlist
 - event filtering: push to the default branch; pull_request opened / reopened / ready_for_review / closed /
-  synchronize / converted_to_draft on a same-repo agent/* branch; ping -> pong; the rest acknowledged, dropped
+  synchronize / converted_to_draft, or a submitted pull_request_review, on a same-repo agent/* branch;
+  ping -> pong; the rest acknowledged, dropped
 - coalescing: one message per repo per DELAY s (DelaySeconds=DELAY); never wakes the host
 - activity log: every request one "github webhook" event (started / noop / refused / failed), metadata only,
   refusals capped; accepted ones carry the trace id the bridge's scan event uses
@@ -287,6 +288,24 @@ class WebhookTest(unittest.TestCase):
         self.assertEqual(self.records[-3][2], "started")
         self.assertEqual(self.started, [])
 
+    def test_a_submitted_review_goes_straight_to_the_host_with_its_pr_and_commit(self):
+        def review(action="submitted", commit="a" * 40, **kw):
+            return dict(pull(action, **kw), review={"id": 31, "commit_id": commit, "state": "commented",
+                                                    "body": "Secret finding"})
+        self.post(push())
+        self.assertEqual(self.post(review(), event="pull_request_review")["body"], "queued")
+        delayed, immediate = self.sent
+        self.assertEqual((delayed["DelaySeconds"], immediate["DelaySeconds"]), (self.gw.DELAY, 0))
+        message = json.loads(immediate["MessageBody"])
+        self.assertEqual((message["command"], message["review"]),
+                         ("pr_rescan", {"number": 7, "id": 31, "commit": "a" * 40}))
+        self.assertNotIn("Secret", immediate["MessageBody"] + str(self.records))
+        for payload, reason in ((review("edited"), "action"), (review(branch="feature"), "not_agent_branch"),
+                                (review(head_repo="other/fork"), "fork"), (review(commit="main"), "review")):
+            self.assertEqual(self.post(payload, event="pull_request_review")["body"], "ignored")
+            self.assertEqual(self.outcome(), ("noop", reason))
+        self.assertEqual((len(self.sent), self.started), (2, []))
+
     def test_a_refused_queue_is_failed_and_not_coalesced(self):
         def broken(**kw):
             raise OSError("SQS down")
@@ -321,7 +340,7 @@ class SetupTest(unittest.TestCase):
         self.assertIn("github-webhook: host-ids", make)
         script = (support.ROOT / "scripts/wake-setup.sh").read_text()
         for needle in ("github-webhook) setup_github_webhook", "$url/github", "application/json", "Pushes",
-                       "Pull requests"):
+                       "Pull requests", "Pull request reviews"):
             self.assertIn(needle, script)
 
 

@@ -5,6 +5,9 @@ log (ra_common/loop_events.py) carries the job id, round and counts; this reads 
 reviews(job)               the latest full review and any merge review after it (what a job's result reports);
                            older jobs: their last digest (review_history / decision.history), legacy=True
 report(job_id, rnd, head)  one round's full report ({"round", "head", "verdict", "findings", ...}), or None
+outside_reviews()          the reviews agents outside this host left on PRs (lib/devjobs/outside_review.py), as finished
+                           review records in the job records' own shape. They are kept next to the job records, never
+                           among them, so no queue, list or loop sees a job that never ran. load() reads them by id
 rounds(job)                the review rounds a job's record holds (1, 2, ..., "merge"), each once, in order
 step(job_id, rnd, head)    one published step ({"round", "stage", "head", "summary", "check", "check_fix"}) from
                            job["step_reports"] (add_step keeps every published step), or None
@@ -21,7 +24,10 @@ next round still finds its own. Missing content never blocks anything: report() 
 (action "dev_job.content", outcome "error") and returns None. docs/architecture/activity-log.md "Loop events".
 """
 
+import json
+
 import host_config
+from ra_common import loop_events
 from tracing import tracing, turn_record
 
 REVIEWS = ("approve", "changes")
@@ -73,7 +79,32 @@ def overrides(repo, pr, trace_id=None):
     return record or None, None
 
 
+def outside_dir():
+    from devjobs import dev_jobs  # lazily: it's heavy
+    return dev_jobs.JOBS_DIR / "outside"
+
+
+def save_outside(record):
+    outside_dir().mkdir(parents=True, exist_ok=True)
+    host_config.write_json(outside_dir() / f"{record['id']}.json", record, indent=1)
+
+
+def load_outside(review_id):
+    try:
+        record = json.loads((outside_dir() / f"{review_id}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and record.get("id") == review_id else None
+
+
+def outside_reviews():
+    found = (load_outside(path.stem) for path in outside_dir().glob("*.json") if loop_events.OUTSIDE_ID(path.stem))
+    return [record for record in found if record]
+
+
 def load(job_id):
+    if isinstance(job_id, str) and loop_events.OUTSIDE_ID(job_id):
+        return load_outside(job_id)
     from devjobs import job_failures  # lazily: it imports dev_jobs
     return job_failures.load(job_id)
 

@@ -56,6 +56,12 @@ PR ([`overrides.py`](../host/rootlib/ra_common/overrides.py)), which holds acros
 Dev jobs, reviews and Subscription turns get it in their prompt, and outside authors read the same text in the PR
 comment that starts with `[owner-override]`. See [Owner overrides](architecture/dev-jobs.md#owner-overrides).
 
+## Outside review
+
+A review of an `agent/*` PR by an agent outside this host: a GitHub PR review that starts with `[outside-review]`, on the
+PR's current head. The host grades its findings itself and uses them like a review job's; the next continuation fixes
+them first. Its loop fact is self-reported. See [Outside reviews](architecture/dev-jobs.md#outside-reviews).
+
 ## Loop events
 
 The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed

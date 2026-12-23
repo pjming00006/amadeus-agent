@@ -207,8 +207,9 @@ runner, PR sync/validate, the pre-push guard):
   `board_full` ...; never the item's text, id or space; [Open loops](open-loops.md)); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
   or group; meta `group`, `emoji` and `emoji_before` (how many emoji now and before), `kept`, `removed`; reason
   `not_kept` (not an indexed message, or it cancelled a pending one) or `unknown_chat`; refused `not_owner`;
-  never the emoji or the message's text); `pr_sync.scan`, `pr_sync.rescan`, `pr_sync.sync`, `pr_sync.ignore`
-  (tool `pr_sync`: the conflict scan and the Sync / Ignore taps, [dev-jobs](dev-jobs.md)); `pr_validate.run`,
+  never the emoji or the message's text); `pr_sync.scan`, `pr_sync.rescan`, `pr_sync.sync`, `pr_sync.ignore`,
+  `pr_sync.review` (tool `pr_sync`: the conflict scan, the Sync / Ignore taps and each submitted PR review: meta `pr`,
+  and for one that counts `review`, `verdict`, `findings`, [dev-jobs](dev-jobs.md#outside-reviews)); `pr_validate.run`,
   `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `ci.run` and
   `ci.collect` (tool `ci_results`) correlate GitHub and host validate attempts with their source trace.
   GitHub attempts come from filtered pushes to `main` and manual runs. Host attempts come from pre-merge checks.

@@ -76,6 +76,21 @@ def apply_overrides(result, record, note):
     result["verdict"] = "changes" if blocking_findings(result) else "approve"
 
 
+def load(git, base, head, changed_paths=None):
+    """The policy on commit `base` (so a proposed edit can't change its own review rules) and the rules that apply to
+    the change: (None, ()) when the base has none. git(*args) runs in a checkout that has both commits. ValueError,
+    KeyError or TypeError: the base's policy is invalid."""
+    if not git("ls-tree", base, "--", POLICY_PATH):
+        return None, ()
+    source = git("show", f"{base}:{POLICY_PATH}")
+    if not POLICY_BLOCK.search(source):
+        return None, ()  # the base may still have only the prose policy
+    policy = ReviewPolicy(source)
+    if changed_paths is None:
+        changed_paths = git("diff", "--name-only", "--no-renames", "-z", f"{base}...{head}").split("\0")[:-1]
+    return policy, policy.select(changed_paths)
+
+
 class ReviewPolicy:
     def __init__(self, text):
         block = POLICY_BLOCK.search(text)

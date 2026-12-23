@@ -13,7 +13,8 @@ A subscription record keeps only where it is in the log and the one delivery it 
 Matching: a PR fact or an owner override's fact by repo and the pinned PR (after bound_at); a job fact
 (dev_completed, review_completed, the job's `job finish` line) through the job: the job the subscription was set for, or the PR the job works on (its
 record, or the job_pr link when the record is gone), as pr_subscriptions.covers() checks; one from before the match
-only for the job that made it. Facts with the same
+only for the job that made it. An outside review's fact names its own record, which has a job record's shape
+(lib/devjobs/outside_review.py). Facts with the same
 producer trace (one scan) for one PR make one event: merged / closed / ready / push, in that order, with every change.
 A push while a job runs on the PR (the fact's "job") is noted as suppressed and reported with the next event.
 
@@ -221,7 +222,7 @@ def advance(sub, facts, effects, now=None):
 
     def job_of(jid):
         if jid not in jobs:
-            jobs[jid] = core.job_failures().load(jid) if jid else None
+            jobs[jid] = loop_content.load(jid) if jid else None
         return jobs[jid]
 
     ev = None
