@@ -200,11 +200,15 @@ class LoopStatusTest(unittest.TestCase):
         self.assertEqual(len(dj.list_jobs()), 2)
 
     def test_root_refuses_unattended_changes_even_with_owner_environment(self):
-        kinds = ("task", "followup", "prsub", "jobfail", "decision", "checkin")
+        kinds = ("task", "followup", "prsub", "jobfail", "decision", "checkin", "mail", "peer_mail")
         for kind in kinds:
-            with self.subTest(kind=kind), support.live_turn(kind), self.assertRaises(SystemExit):
-                self.cli_call("stop", "first1", "now")
+            for args in (("stop", "first1", "now"), ("rounds", "first1", "2")):
+                with self.subTest(kind=kind, args=args), support.live_turn(kind), self.assertRaises(SystemExit):
+                    self.cli_call(*args)
+                with self.subTest(kind=kind, root=args), support.live_turn(kind):
+                    self.assertIsNotNone(job_queue.request_control("first1", args[-1])[1], "root refuses too")
         self.assertFalse(dj.cancelled("first1"))
+        self.assertIsNone(self.root.job_control("first1")[1].get("rounds"))
         self.finish()
         for args in (("start", "--repo", "r", "--task", "A fresh task."),
                      ("continue", "first1", "--rounds", "1"),
