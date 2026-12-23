@@ -10,7 +10,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from devjobs import dev_job_gates, dev_job_git, dev_job_routing, dev_jobs, pr_sync  # noqa: E402
+from devjobs import dev_job_gates, dev_job_git, dev_job_routing, dev_jobs  # noqa: E402
 from ra_common import Refused, signed, turn  # noqa: E402
 from test_dev_jobs_review_only import BRANCH, ReviewOnlyRepo  # noqa: E402
 from test_dev_jobs_sessions import REVIEW_APPROVE  # noqa: E402
@@ -97,6 +97,20 @@ class GrantSigningTest(unittest.TestCase):
                 job = dict(review, pr_number=49, status=status, finished=dev_jobs.now_iso(), verdict="changes")
                 self.assertEqual(dev_job_gates.auto_release_due([holder, job], {}, 120), due)
                 self.assertEqual(dev_job_gates.held_leases([job], {}), [])
+
+    def test_owner_review_only_job_neither_pauses_nor_resets_the_release_timer(self):
+        holder = {"id": "def123", "repo": "r", "pr_number": 49, "status": "done", "verdict": "changes",
+                  "finished": "2025-01-01T00:00:00Z"}
+        due = dev_job_gates.auto_release_due([holder], {}, 120)
+        self.assertTrue(due)
+        for status in ("queued", "running", "failed", "cancelled", "done"):
+            with self.subTest(status=status):
+                review = {"id": "rev001", "repo": "r", "pr_number": 49, "review_only": True, "status": status,
+                          "created": dev_jobs.now_iso(), "finished": dev_jobs.now_iso()}
+                self.assertEqual(dev_job_gates.auto_release_due([holder, review], {}, 120), due)
+        continuation = {"id": "dev002", "repo": "r", "pr_number": 49, "status": "queued",
+                        "created": "2025-01-01T00:30:00Z"}
+        self.assertEqual(dev_job_gates.auto_release_due([holder, continuation], {}, 120), [])
 
     def test_cli_rejects_explicit_options_even_if_they_would_be_ignored(self):
         for option in (("--after", "def123"), ("--keep-hold",), ("--no-keep-hold",), ("--scope", "docs/**"),
@@ -198,23 +212,13 @@ class GrantWorkerTest(ReviewOnlyRepo):
         self.steps = [[lambda cwd: self.sh(cwd, "checkout", "--quiet", "--detach", "origin/main"), REVIEW_APPROVE]]
         self.assert_stopped(self.run_job(**self.request), turns=1, comments=1)
 
-    def test_deferred_child_must_keep_both_pins_and_recheck_before_review(self):
+    def test_a_held_pr_on_the_same_files_does_not_defer_a_granted_review(self):
+        # Reviews take no lease: another PR's hold neither defers the review nor queues a continuation.
         dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
                            "pr_number": 193, "lease": ["f.txt"]})
-        def check(child, trace_id):
-            signed.check_continuation(dict(self.request, id="abcdef", agent="claude", repo="r", chat_id=1), child)
-            return signed.sign_job(support.SIGN_KEY, child, None, 1), None, False
-        with mock.patch.object(turn_record, "sign_continuation", side_effect=check), \
-                mock.patch.object(pr_sync, "refresh_dependencies"):
-            parent = self.run_job(**self.request)
-        self.assertEqual(parent.get("verdict"), "waiting for #193", parent.get("error"))
-        (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
-        self.assertEqual((child["expected_repo"], child["expected_head"]), (REPO, self.tip))
-        unsigned = {k: v for k, v in child.items() if k != "signed"}
-        for field in ("expected_head", "expected_repo"):
-            with self.subTest(field=field), self.assertRaises(Refused):
-                signed.check_continuation(parent, {k: v for k, v in unsigned.items() if k != field})
-        with mock.patch.object(support.FakeGitHub, "head_sha", return_value="c" * 40):
-            dev_jobs.run_job(child, None, None)
-        self.gh = support.FakeGitHub.last
-        self.assert_stopped(dev_jobs.load_job(child["id"]))
+        self.steps = [REVIEW_APPROVE]
+        job = self.run_job(**self.request)
+        self.assertEqual((job["status"], job.get("verdict")), ("done", "approve"), job.get("error"))
+        self.assert_review_only(job)
+        self.assertNotIn("lease", job)
+        self.assertEqual(dev_jobs.queue_order(dev_jobs.list_jobs()), [])

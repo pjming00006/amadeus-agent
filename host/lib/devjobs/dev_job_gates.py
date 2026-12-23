@@ -43,10 +43,10 @@ def github_status(pr):
 
 
 def holds_files(job):
-    """A development run hands its lease to the PR. Automatic reviews never own a hold."""
-    if job.get("expected_head"):
+    """A development run hands its lease to the PR. Reviews (automatic or review-only) never own a hold."""
+    if job.get("expected_head") or not leases.takes_lease(job):
         return False
-    if job.get("sync") or job.get("review_only"):
+    if job.get("sync"):
         return job.get("status") == "failed" or (job.get("status") == "done" and
                 (job.get("continuation_id") or job.get("verdict") in ("changes", "needs attention")))
     return job.get("status") in ("done", "failed", "cancelled")
@@ -206,8 +206,9 @@ def hold_minutes(holder, installed):
 def auto_release_due(jobs, state, minutes):
     """[(holder, release time in epoch seconds)] for held leases the auto-release applies to: not --keep-hold, and
     no continuation or Sync of that PR queued or running. minutes is the fallback for older holds."""
-    # Only owner work can pause or restart the release timer.
-    jobs = [job for job in jobs if not job.get("expected_head")]
+    # Only owner work that takes a lease can pause or restart the release timer: not automatic reviews, and not
+    # review-only jobs, which stay out of leases.
+    jobs = [job for job in jobs if not job.get("expected_head") and leases.takes_lease(job)]
     out = []
     for holder in held_leases(jobs, state):
         duration = hold_minutes(holder, minutes)
@@ -231,7 +232,7 @@ def lease_waiters(holder, jobs, state, held=None):
     held = held_leases(jobs, state) if held is None else held
     by_id = {j["id"]: j for j in jobs}
     return [job for job in queue_order(jobs)
-            if job.get("repo") == holder.get("repo") and not leases.same_pr(job, holder)
+            if leases.takes_lease(job) and job.get("repo") == holder.get("repo") and not leases.same_pr(job, holder)
             and not dependency_wait(job, by_id, state)
             and leases.leases_overlap(leases.lease_of(holder), inherited_scope(job, held))]
 

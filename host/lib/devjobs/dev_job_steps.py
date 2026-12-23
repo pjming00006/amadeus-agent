@@ -344,8 +344,8 @@ class JobSteps:
             job_action(job, "push", "refused", "review_only", stage="continue")
             self.fail(f"Local branch {branch} has commits that aren't on origin, and --review-only never pushes. "
                       "Push them or remove them from the host's clone first.")
-        # The lease check may defer the job behind a held PR (dev_jobs.defer_for_pr keeps review_only); no sync turn.
-        conflicts = self.sync_conflicts()
+        # No lease check: a review-only job takes no lease (lib/devjobs/dev_job_leases.py); no sync turn.
+        conflicts = self.refresh_conflicts()
         last_comment = self.pr_last_comment(gh, self.pr_number)
         self.pr_comment(self.pr_number, continued_comment(job, self.base, conflicts), stage="continue")
         self.review_only_check()  # the repo check once, for the reviewer (lib/devjobs/dev_job_sync.py)
