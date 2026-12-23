@@ -1,5 +1,6 @@
 """Resolve a controller snapshot for an owner request. Feed events never select a job."""
 
+import subprocess
 from dataclasses import dataclass
 
 from devjobs import dev_job_cards as cards, dev_job_gates as gates, dev_job_leases as leases
@@ -55,9 +56,13 @@ class Target:
         if resolve(jobs, repo=self.job["repo"], pr=self.pr).loop != self.loop:
             raise ValueError(STALE)
 
-    def check_source(self, new_task):
-        if not new_task and (not self.job.get("task") or not self.job.get("trace_id")):
+    def check_inheritance(self):
+        if not self.job.get("task") or not self.job.get("trace_id"):
             raise ValueError("missing job identity or task. Check the PR and use start with an explicit task.")
+
+    def check_source(self, new_task):
+        if not new_task:
+            self.check_inheritance()
         if self.observation()[1] in ("merged", "closed"):
             raise ValueError("the PR is closed. Check its state before starting more work.")
 
@@ -183,6 +188,40 @@ def continuation_target(jobs, repo, cont, *, new_task):
     if "pr" in cont:
         return pr_target(jobs, repo, cont["pr"], new_task=new_task)
     return branch_target(jobs, repo, branch, new_task=new_task)
+
+
+def continuation_brief(repo, cont):
+    """Return the branch's task and any GitHub repository used to resolve it before signing."""
+    from devjobs import dev_jobs as dj
+
+    if not dj.brief_dir(repo).is_dir():
+        return None, None
+    if branch := cont.get("branch"):
+        return dj.load_brief(repo, branch), None
+
+    # Normally the worker resolves a PR number. Pin the same repository and branch
+    # in the signed request so the worker checks both again before using this task.
+    repo_dir = dj.WORKSPACE / repo
+    try:
+        disabled = dj.dev_job_git.vault_git_disabled(repo_dir)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ValueError("couldn't check the vault policy for this clone") from None
+    if disabled:
+        raise ValueError("the personal knowledge vault is disabled on this install")
+    try:
+        remote = dj.dev_job_git.target_repo(repo_dir, None)
+        auth = dj.GitHubAuth(remote, lambda _: None, polling=True)
+        pr = dj.GitHub(auth, remote).get_pr(cont["pr"]) if auth.mode else None
+    except Exception:  # noqa: BLE001 (never print GitHub or credential errors)
+        pr = None
+    if not pr:
+        raise ValueError(f"couldn't check PR #{cont['pr']}. Use --continue with the branch name or pass --task.")
+    head = pr.get("head") or {}
+    if (pr.get("number") != cont["pr"] or pr.get("state") != "open"
+            or ((head.get("repo") or {}).get("full_name") or "").lower() != remote.lower()):
+        raise ValueError("choose an open PR from this repository")
+    cont["branch"] = head.get("ref")
+    return dj.load_brief(repo, cont["branch"]), remote
 
 
 def pr_target(jobs, repo, pr, *, new_task):

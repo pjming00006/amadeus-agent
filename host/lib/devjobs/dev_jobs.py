@@ -85,6 +85,7 @@ from devjobs.dev_job_recovery import (JOB_BRANCH_PREFIX, ContinueSteps, SalvageS
                               check_job_branch, continue_hint,
                               continues_label, find_earlier_job, merge_conflicts, new_job,
                               origin_from_env, parse_continue_ref, salvage_comment, uncommitted_files)
+from devjobs.dev_job_briefs import brief_dir, brief_path, load_brief, save_brief  # noqa: F401 (CLI and loop_status)
 # Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
 from devjobs.dev_job_sync import NeedsAttention, SyncSteps, set_worktree_config
 from devjobs import job_failures

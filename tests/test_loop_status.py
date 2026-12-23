@@ -20,7 +20,7 @@ HEAD, NEW = "a" * 40, "b" * 40
 TRACE = "t_0000000000000003"
 
 
-class LoopStatusTest(unittest.TestCase):
+class LoopCliCase(unittest.TestCase):
     def setUp(self):
         self.cli = support.load_tool("agent-dev")
         path = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -40,6 +40,8 @@ class LoopStatusTest(unittest.TestCase):
         (dj.WORKSPACE / "r/.git").mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, RA_TRACE_ID=TRACE, RA_CONV_ID="bbb2", RA_CHAT_ID="22"))
         self.subscribe = self.patch(pr_subscriptions, "subscribe", None)
+
+    def start_first_job(self):
         self.first = dj.new_job("r", "private task", "private title", "claude", "main", "11",
                                 origin={"conv_id": "aaa1"}, max_rounds=3, keep_hold=True)
         self.first.update(id="first1", created="2026-01-01T00:00:00Z")
@@ -67,6 +69,12 @@ class LoopStatusTest(unittest.TestCase):
 
     def activity(self):
         return "".join(p.read_text() for p in Path(self.root.activity.ACTIVITY_DIR).glob("*.jsonl"))
+
+
+class LoopStatusTest(LoopCliCase):
+    def setUp(self):
+        super().setUp()
+        self.start_first_job()
 
     def test_two_chats_pre_pr_pending_controls_and_trace(self):
         with mock.patch.dict(os.environ, RA_CHAT_ID="11", RA_CONV_ID="aaa1"):

@@ -45,6 +45,7 @@ only what that turn may ask for (ra_common/signed.py).
                                  "step", "reason", "job", "pr", "round", "verdict", "findings", "trace_id"}: fixed
                                  codes, ids and counts; origin and clone from root's copy). Event "subscribed"
                                  (step "notice"): its card went out, so its ending shows in the Feed
+  sudo ra-turn note brief        the owner's chat turn stored a branch brief (no brief data)
   sudo ra-turn note job          one activity line for a dev job ({"id", "event", "trace_id", "pr", "round", "verdict",
                                  "findings"}: fixed codes, ids and counts; origin and clone from root's copy): "queued"
                                  from whoever queued it (id, event, trace_id only), once, before it ran and only for a
@@ -631,6 +632,18 @@ def cmd_note_sub(stdin):
     return 0
 
 
+def cmd_note_brief():
+    """A fixed activity event only. The brief stays in the agent's job store."""
+    trace.trace("turn.note_brief")
+    if not owner_chat_turn():
+        raise Refused("only the owner's chat turn can record a brief")
+    if not activity.record("job", "brief", "done", None, "owner", "",
+                           {"trace_id": trace.current_trace_id()}, tool="ra-turn"):
+        raise Failed("the activity log couldn't be written")
+    print(json.dumps({"ok": True}))
+    return 0
+
+
 def cmd_note_job(stdin, now=None):
     """One activity line for a dev job's lifecycle (loop_events). queued: anyone may ask, once per job, before it ran,
     and only for a job root signed (the line comes from root's own copy); done / failed: the dev-job worker only."""
@@ -1053,7 +1066,7 @@ def run(argv, stdin=None, now=None):
         (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review", "boundary") and args == ["job"]) or \
         (cmd in ("verify", "end", "pin", "note") and args == ["sub"]) or \
         (cmd == "verify" and args == ["override"]) or \
-        (cmd == "note" and args in (["job"], ["fact"]))
+        (cmd == "note" and args in (["job"], ["fact"], ["brief"]))
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -1082,6 +1095,8 @@ def run(argv, stdin=None, now=None):
     if cmd == "pin":
         return cmd_pin_sub(stdin)
     if cmd == "note":
+        if args == ["brief"]:
+            return cmd_note_brief()
         if args == ["fact"]:
             return cmd_note_fact(stdin, now)
         return cmd_note_sub(stdin) if args == ["sub"] else cmd_note_job(stdin, now)
