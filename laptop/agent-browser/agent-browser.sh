@@ -14,8 +14,9 @@ label=com.remote-agent.agent-browser
 app="$HOME/Library/Application Support/remote-agent-agent-browser"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/remote-agent-agent-browser.log"
+launcher="$here/../../scripts/dev-python.sh"
 case ${1:-} in
-  install|status) python=$("$here/../../scripts/dev-python.sh") ;;
+  install|status) python=$("$launcher") ;;
 esac
 domain="gui/$(id -u)"
 files=(agent_browser.py home_proxy.py sandbox_net.py web_rules.py)
@@ -39,8 +40,8 @@ case "${1:-}" in
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$python</string>
-    <string>-I</string>
+    <string>$launcher</string>
+    <string>--run</string>
     <string>$app/agent_browser.py</string>
     <string>serve</string>
   </array>

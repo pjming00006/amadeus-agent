@@ -85,6 +85,8 @@ fetch() {
 }
 
 # --- Terraform ---------------------------------------------------------------
+# Setup only runs "terraform version". Make creates the provider cache on first use.
+unset TF_PLUGIN_CACHE_DIR
 tf_version=$(tr -d '[:space:]' <.terraform-version)
 if [ "$("$BIN/terraform" version -json 2>/dev/null | "$BIN/python" -c 'import sys,json;print(json.load(sys.stdin)["terraform_version"])' 2>/dev/null)" != "$tf_version" ]; then
   echo "installing terraform $tf_version"

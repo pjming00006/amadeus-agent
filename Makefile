@@ -15,7 +15,14 @@ RUFF       := $(VENV)/bin/ruff
 # pr_validate set it too). A TF_PLUGIN_CACHE_DIR already set (even empty) wins; the lock files are checked as usual.
 TF_PLUGIN_CACHE_DIR ?= $(HOME)/.cache/remote-agent/terraform-plugins
 export TF_PLUGIN_CACHE_DIR
-$(if $(TF_PLUGIN_CACHE_DIR),$(shell mkdir -p "$(TF_PLUGIN_CACHE_DIR)"))
+
+# Order the check before cache creation even under make -j. Terraform-only
+# commands can still use their cache without a working Python environment.
+.PHONY: python-tf-cache
+python-tf-cache: check-python
+.PHONY: tf-cache
+python-tf-cache tf-cache:
+	@if [ -n "$$TF_PLUGIN_CACHE_DIR" ]; then mkdir -p "$$TF_PLUGIN_CACHE_DIR"; fi
 
 # Files `make validate` lints, so a new script needs no registering: *.sh / *.py by extension,
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
@@ -60,8 +67,9 @@ endef
 # AWS-only targets (including stop and shell) still work during a Python upgrade.
 # Both rules check the Terraform outputs before calling AWS.
 .PHONY: host-ids
-host-ids: check-python
+host-ids: python-tf-cache
 .PHONY: aws-host-ids
+aws-host-ids: tf-cache
 host-ids aws-host-ids:
 	@[ -n "$(INSTANCE_ID)" ] && [ -n "$(REGION)" ] || { \
 	  echo "error: could not read instance_id/region from Terraform outputs." >&2; \
@@ -96,20 +104,20 @@ export: check-python ## On the host: build the sanitized public copy + report in
 
 ##@ Infrastructure
 .PHONY: bootstrap
-bootstrap: ## One-time: create the S3 bucket for Terraform state
+bootstrap: tf-cache ## One-time: create the S3 bucket for Terraform state
 	$(TERRAFORM) -chdir=terraform/bootstrap init
 	$(TERRAFORM) -chdir=terraform/bootstrap apply
 
 .PHONY: init
-init: ## terraform init against the remote backend (needs backend.hcl)
+init: tf-cache ## terraform init against the remote backend (needs backend.hcl)
 	$(TF) init -backend-config=backend.hcl
 
 .PHONY: plan
-plan: ## terraform plan
+plan: tf-cache ## terraform plan
 	$(TF) plan
 
 .PHONY: apply
-apply: $(if $(filter prod,$(ENV)),check-python) ## terraform apply (infra + upload host/ bundle + config)
+apply: $(if $(filter prod deploy,$(ENV) $(MAKECMDGOALS)),python-tf-cache,tf-cache) ## terraform apply (infra + upload host/ bundle + config)
 ifeq ($(ENV),prod)
 	bash ./scripts/apply-prod.sh "$(TERRAFORM)" "$(TF_DIR)"
 	$(DEPLOY_SETUP) sync --if-enabled "$(TF_DIR)/terraform.tfvars"
@@ -336,11 +344,11 @@ cli-pin: check-python ## Pin an agent CLI's version + sha256: CLI=claude|codex [
 LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
 
 .PHONY: lock
-lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
+lock: tf-cache ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
 	for d in terraform/bootstrap terraform/envs/*/; do $(TERRAFORM) -chdir=$$d init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$d providers lock $(LOCK_PLATFORMS) >/dev/null || exit 1; done
 
 .PHONY: fmt
-fmt: ## terraform fmt
+fmt: tf-cache ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
 validate_step = $(if $(filter 1,$(V)),,@./scripts/validate-step.sh "$(1)")
@@ -365,12 +373,12 @@ endef
 
 # The dev job runner looks for a literal `validate:` rule (host/lib/devjobs/dev_job_sync.py repo_check): keep it.
 .PHONY: validate
-validate: check-python ## Full check: validate-terraform, then validate-code (needs make dev)
+validate: python-tf-cache ## Full check: validate-terraform, then validate-code (needs make dev)
 	$(validate_terraform_steps)
 	$(validate_code_steps)
 
 .PHONY: validate-terraform
-validate-terraform: ## fmt check + validate every root module (no backend needed) + offline plan tests (needs make dev)
+validate-terraform: tf-cache ## fmt check + validate every root module (no backend needed) + offline plan tests (needs make dev)
 	$(validate_terraform_steps)
 
 .PHONY: validate-code

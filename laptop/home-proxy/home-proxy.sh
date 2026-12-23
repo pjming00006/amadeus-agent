@@ -13,8 +13,9 @@ label=com.remote-agent.home-proxy
 app="$HOME/Library/Application Support/remote-agent-home-proxy"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/remote-agent-home-proxy.log"
+launcher="$here/../../scripts/dev-python.sh"
 case ${1:-} in
-  install|status) python=$("$here/../../scripts/dev-python.sh") ;;
+  install|status) python=$("$launcher") ;;
 esac
 domain="gui/$(id -u)"
 
@@ -34,8 +35,8 @@ case "${1:-}" in
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$python</string>
-    <string>-I</string>
+    <string>$launcher</string>
+    <string>--run</string>
     <string>$app/home_proxy.py</string>
     <string>serve</string>
   </array>

@@ -19,8 +19,9 @@ class DevPythonTest(unittest.TestCase):
         self.bin = self.root / ".venv/bin"
         self.tools = self.root / "tools"
         self.tools.mkdir()
+        self.cache = self.root / "terraform cache"
         self.env = dict(os.environ, HOME=str(self.root), PATH=f"{self.tools}:/usr/bin:/bin",
-                        TF_PLUGIN_CACHE_DIR="", PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+                        TF_PLUGIN_CACHE_DIR=str(self.cache), PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
         for key in ("MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES"):
             self.env.pop(key, None)
         for name in ("Makefile", ".python-version", "scripts/dev-python.sh", "scripts/dev-setup.sh"):
@@ -75,16 +76,17 @@ class DevPythonTest(unittest.TestCase):
                 self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
                 self.assertIn("make dev-code", result.stderr)
 
-    def test_mac_installers_use_the_checked_absolute_path(self):
+    def test_mac_agents_check_python_on_every_launch(self):
         self.script(self.tools / "uname", "echo Darwin")
         self.script(self.tools / "launchctl", "exit 0")
         self.bin.mkdir(parents=True)
-        (self.bin / "python").symlink_to(sys.executable)
+        python = self.bin / "python"
         (self.root / "host").symlink_to(ROOT / "host")
         self.copy("laptop/home-proxy/home_proxy.py")
         self.copy("laptop/agent-browser/agent_browser.py")
         for name in ("home-proxy", "agent-browser"):
             with self.subTest(name=name):
+                python.symlink_to(sys.executable)
                 app = self.root / "Library/Application Support" / f"remote-agent-{name}"
                 app.mkdir(parents=True)
                 (app / "config.json").write_text("{}")
@@ -92,19 +94,37 @@ class DevPythonTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 plist = self.root / "Library/LaunchAgents" / f"com.remote-agent.{name}.plist"
                 args = plistlib.loads(plist.read_bytes())["ProgramArguments"]
-                self.assertEqual(args[:2], [str(self.bin / "python"), "-I"])
+                # Run exactly what launchd will run, without starting a real service.
+                daemon = app / (name.replace("-", "_") + ".py")
+                daemon.write_text("import sys\nprint(sys.flags.isolated, *sys.argv[1:])\n")
+                result = self.command(*args, cwd=self.tools)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "1 serve\n")
+                python.unlink()
+                for state in ("missing", "old"):
+                    with self.subTest(state=state):
+                        if state == "old":
+                            self.script(python, "echo 3.9")
+                        result = self.command(*args, cwd=self.tools)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                        self.assertIn("make dev-code", result.stderr)
+                python.unlink(missing_ok=True)
 
-    def test_old_venv_stops_make_before_terraform_and_direct_script_before_file_check(self):
-        self.script(self.bin / "python", "echo 3.9")
+    def test_invalid_venv_stops_before_cache_terraform_or_file_check(self):
         self.script(self.bin / "terraform", "touch called")
         script = self.copy("scripts/app-secret.sh")
-        for command in (("make", "app-secret"), ("make", "gpu-key"), (script,)):
-            with self.subTest(command=command):
-                result = self.command(*command)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("make dev-code", result.stderr)
-                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
-                self.assertFalse((self.root / "called").exists())
+        for state in ("missing", "old"):
+            if state == "old":
+                self.script(self.bin / "python", "echo 3.9")
+            for command in (("make", "app-secret"), ("make", "-j2", "gpu-key"), (script,)):
+                with self.subTest(state=state, command=command):
+                    result = self.command(*command)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("make dev-code", result.stderr)
+                    self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                    self.assertFalse(self.cache.exists())
+                    self.assertFalse((self.root / "called").exists())
 
     def test_missing_mac_python_leaves_old_venv_intact(self):
         (self.root / ".python-version").write_text("3.99\n")
@@ -142,6 +162,7 @@ fi""")
         (self.bin / "aws").symlink_to("../aws-cli/aws")
         result = self.command("make", "dev-code")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.cache.exists())
         self.assertTrue((self.bin / "session-manager-plugin").exists())
         self.assertTrue((self.bin / "aws").exists())
         self.assertEqual(self.command(self.helper).returncode, 0)
@@ -153,3 +174,4 @@ fi""")
             file.truncate(2_000_000)
         result = self.command("make", "app-secret", "APP=demo", "NAME=example", "FILE=large")
         self.assertIn("file is too large for an app secret", result.stderr, result.stderr)
+        self.assertTrue(self.cache.is_dir())
