@@ -10,7 +10,7 @@ a source word, an id, an outcome, a PR number and where it happened. Group title
 
 What counts (RELEVANT, first match wins): task created / confirmed / moved / cancelled, follow-up set /
 cancelled, deploy result / rollback, email sent / discarded, Drive share done, calendar change approved, repo
-created, ra-app request approved; plus dev jobs queued / done / failed and a Subscription's start, delivered
+created, ra-app request approved or direct write done / failed, dev jobs queued / done / failed and a Subscription's start, delivered
 events and ending, an owner override recorded or applied, and an outside review (ra_common/loop_events.py
 feed_item()). A job that leaves the queue (root let it run, or the owner stopped it) loses its queued entry, and nothing
 else shows until it's done or failed (drop()).
@@ -89,6 +89,9 @@ log = host_config.log
 def word_of(ev):
     if ev.get("action") == "cancel_intent":
         return None
+    if (ev.get("source") == "app" and ev.get("actor") == "agent" and (ev.get("details") or {}).get("app")
+            and ev.get("outcome") in ("done", "failed")):
+        return ev["outcome"]  # Direct write. Pin and approval results keep their existing rules.
     for src, action, outcome, word in RELEVANT:
         if ev.get("source") == src and ev.get("outcome") == outcome and action in (None, ev.get("action")):
             return word
@@ -151,6 +154,8 @@ def note(st, ev, origin, shown, at, now):
             rid = str(ev.get("request_id") or "")
             item = {"key": f"{ev['source']}:{rid or ev['action'] + ':' + ev['ts']}", "src": ev["source"], "rid": rid,
                     "word": word}
+            if ev["source"] == "app" and word in ("done", "failed"):
+                item.update(app=ev["details"]["app"], verb=ev["action"])
         origin = origin or {}
         item.update(at=at, noted=now, chat=str(origin.get("chat") or "") or None, conv=origin.get("conv") or None,
                     shown=sorted({c for c in shown if c}))
@@ -199,6 +204,8 @@ def text_of(item, chat_key, tz, now):
                 f"{where(item, chat_key)}")
     rid = chat_decisions.plain(item.get("rid"), 64)
     ident = f"deploy {rid[:7]}" if src == "deploy" and rid else f"{NOUNS.get(src, src)} {rid}".strip()
+    if src == "app" and item.get("app"):
+        ident = f"app {chat_decisions.plain(item['app'], 40)} {chat_decisions.plain(item['verb'], 32)}"
     pr = f" (PR #{item['pr']})" if isinstance(item.get("pr"), int) else ""
     word = chat_decisions.plain(item.get("word"), 20)
     if src == "override":

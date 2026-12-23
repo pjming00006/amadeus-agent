@@ -469,7 +469,8 @@ host/bin/ra-calendar        root-owned copy in /usr/local/bin: agent may sudo it
                             Lambda-signed Telegram approval, exact call, sendUpdates=none, no guests; calendar.log)
 host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it (the owner's apps with secrets:
                             manifest-only verbs, run as ra-app-<app> in a systemd-run sandbox from an owner-approved
-                            commit (root bare repo + own read-only deploy key); approve verbs and new commits only via
+                            commit (root bare repo + own read-only deploy key). Reads and writes run immediately.
+                            Writes take private options. Approve verbs and new commits require
                             a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
                             redacted; manifest "egress": runs in their own netns, out only through lib/sandbox_net.py's
                             proxy with a hostname allowlist (as nobody, via sandbox_relay.py; agentctl install copies
@@ -501,6 +502,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
 host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app)
 host/modules/<module>/      optional ra-app manifests, agent guidance, setup, settings examples and tests
 host/modules/accounting/    optional bookkeeping app with a fixed repository
+host/modules/site/          optional website apps for traffic, chat controls and private short links
+                            (siteLinks.json and siteLinks.md under apps/, setup in site-links.md)
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)

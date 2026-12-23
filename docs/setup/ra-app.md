@@ -33,7 +33,7 @@ sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status
   `~`, `~/.ssh`, the agent logins, other apps or the instance role. Secret values in the output are replaced by
   `[redacted]` before the agent sees it (best effort).
 - **Only the manifest's verbs.** Each verb maps to a fixed argv; options are only the declared ones, each value
-  checked by a regex. `read` verbs run at once. `approve` verbs run the dry run, then send you its summary and
+  checked by a regex. `read` and `write` verbs run at once. `approve` verbs run the dry run, then send you its summary and
   approval code with **Approve / Discard**; your tap runs the real step with exactly that code (refused if the
   pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share. The card
   starts with a "Summary": up to 3 dry-run lines that match the verb's `"summary"` regex in the manifest (e.g. the
@@ -47,6 +47,22 @@ sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status
   build (pip) isn't limited. Without `egress`, a run reaches any host.
 - **Watched paths (`watch`).** Paths like `plaid_integration/` or `requirements.txt`: when an update touches one,
   its Telegram card says `⚠️ Touches watched paths: ...` under "Facts the system checked". Read that diff closely.
+
+### Direct writes
+
+Use `"kind": "write"` only for changes you want the agent to make **without an approval card**.
+The verb runs its `argv` at the approved pin. It has no dry run or confirmation code.
+Read-only turns refuse all app verbs. The activity log and trace show the app, verb and outcome.
+
+Keep write options out of sudo arguments. Use a UTF-8 JSON array of strings up to 4,096 bytes,
+for example `["--label","Example team","--count","2"]`. Supply each value option once.
+Flags declared as `true` can be omitted. Values must match the manifest regex and fit in
+256 characters. The runner passes each option and value as a separate argument.
+
+On the host as the agent, send the array on stdin to `sudo ra-app APP VERB`.
+Or run `mktemp /tmp/ra-VERB.XXXXXXXXXX` with the actual verb name. Write the array to the
+returned private file, run `sudo ra-app APP VERB --file PATH` and delete the file even on failure.
+See [siteLinks](../../host/modules/site/site-links.md) for a complete example.
 
 ### Repo trust tiers
 

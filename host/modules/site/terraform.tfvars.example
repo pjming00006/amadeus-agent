@@ -3,3 +3,6 @@
   # Optional website chat controls. Set both values. See site-control.md.
   site_control_repo = "example-owner/example-site"
   site_control_host = "switch.example.test"
+  # Optional private short links. Set both values. See site-links.md.
+  site_links_repo   = "example-owner/example-site"
+  site_links_origin = "https://www.example.test"

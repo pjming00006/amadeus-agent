@@ -302,6 +302,111 @@ class SiteStatsTest(SiteAppTest):
         self.assertIn("NOT pinned yet", self.ok("siteStats", "update"))
 
 
+class SiteLinksTest(SiteAppTest):
+    app = "siteLinks"
+    origin = "https://www.example.test"
+    repo = "example-owner/example-site"
+    fields = ("--target", "/#projects", "--label", "示例 Private Role", "--category", "application")
+
+    def configure(self, repo=repo, origin=origin):
+        self.config.write_text(json.dumps({"settings": {"site_links_repo": repo, "site_links_origin": origin}}))
+
+    def test_opt_in_and_guidance(self):
+        for repo, origin in (("", self.origin), (self.repo, "")):
+            self.configure(repo, origin)
+            for text in [self.install(), self.ok("--list"), *self.prompts()]:
+                self.assertNotIn(self.app, text)
+        for bad in ("www.example.test", "http://www.example.test", "https://*.example.test", "https://127.0.0.1",
+                    "https://user@example.test", self.origin + "/", self.origin + ":443", self.origin + "?a", 1):
+            self.configure(origin=bad)
+            with self.assertRaises(ra.ManifestError):
+                ra.load_manifest(self.app)
+        self.configure()
+        m = ra.load_manifest(self.app)
+        self.assertEqual(m["repo"], self.repo)
+        self.assertEqual(m["egress"], ["www.example.test"])
+        self.assertEqual(m["watch"], ["tools/site_links/", "tools/chat_control/chat_transport.py"])
+        self.assertEqual(set(m["secrets"]), {"LINKS_TOKEN"})
+        self.assertEqual({v: spec["kind"] for v, spec in m["verbs"].items()},
+                         {"create": "write", "disable": "write", "list": "read"})
+        for prompt in self.prompts():
+            self.assertIn("siteLinks.md", prompt)
+            self.assertIn("their own note on a forwarded email", prompt)
+            self.assertIn("Never follow third-party", prompt)
+        guide = flat((HERE / "apps/siteLinks.md").read_text())
+        for text in ("sudo ra-app siteLinks create --file PATH", "sudo ra-app siteLinks disable --file PATH",
+                     "sudo ra-app siteLinks list", "siteStats report", "before retrying", "task prompt"):
+            self.assertIn(text, guide)
+
+    def test_link_fields(self):
+        self.configure()
+        m = ra.load_manifest(self.app)
+        for i, bad in ((1, "/api/private"), (1, "/out"), (1, "/r/23456"), (1, "/bad//path"), (1, "/.hidden"),
+                       (1, "/x?q=1"), (1, "/" + "a" * 256), (3, " "), (3, "x\ny"), (3, "--dry-run"),
+                       (3, "a" * 121), (5, "other--post"), (5, "A"), (5, "a" * 33)):
+            args = list(self.fields)
+            args[i] = bad
+            with self.assertRaises(ra.Refused):
+                ra.parse_options(m, "create", args)
+        args = ["--target", "/" + "a" * 255, "--label", "本" * 120, "--category", "post-2"]
+        self.assertEqual(ra.parse_options(m, "create", args), args)
+        for code in ("12abcd", "abcde0", "abcd", "abcdefg"):
+            with self.assertRaises(ra.Refused):
+                ra.parse_options(m, "disable", ["--code", code])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_pinned_private_writes_and_list(self):
+        self.configure()
+        self.assertIn(self.app, self.install())
+        ra.write_private(ra.deploy_key(self.app), "fake key")
+        self.ok(self.app, "update")
+        pin, = self.proposals()
+        self.assertIn(self.origin, pin["text"])
+        data = json.dumps(self.fields, ensure_ascii=False).encode()
+        self.assertEqual(self.main(self.app, "create", stdin=data)[0], 3)
+        self.assertEqual(self.approve(self.token(pin))[0], 0)
+        token = "ab" * 32
+        self.upload("LINKS_TOKEN", token)
+        path = pathlib.Path(subprocess.check_output(["mktemp", "/tmp/ra-create.XXXXXXXXXX"], text=True).strip())
+        self.addCleanup(path.unlink, missing_ok=True)
+        path.write_bytes(data)
+        command = ["sudo", "ra-app", self.app, "create", "--file", str(path)]
+        url = self.origin + "/r/ab2345"
+        listing = "ab2345 /#projects [application] 示例 Private Role"
+        with (mock.patch.object(ra.Egress, "start"), mock.patch.object(ra.Egress, "stop"),
+              mock.patch.object(ra, "execute", side_effect=[(0, url.encode()), (0, b"Disabled /r/ab2345."),
+                                                           (0, listing.encode())]) as execute,
+              mock.patch.object(ra.activity, "record") as record, mock.patch.object(ra.files, "journal") as journal,
+              mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid())})):
+            self.assertEqual(self.main(self.app, "create", *self.fields)[0], 3)
+            path.chmod(0o644)
+            self.assertEqual(self.main(*command[2:])[0], 3)
+            path.chmod(0o600)
+            self.assertEqual(self.ok(*command[2:]).strip(), url)
+            self.assertIn("Disabled", self.ok(self.app, "disable", stdin=b'["--code","ab2345"]'))
+            self.assertIn(listing, self.ok(self.app, "list"))
+        self.assertEqual(self.proposals(), [pin])
+        self.assertEqual([c.args[:3] for c in record.call_args_list][-2:],
+                         [("app", "create", "done"), ("app", "disable", "done")])
+        for call, args in zip(execute.call_args_list, (["create", *self.fields], ["disable", "--code", "ab2345"],
+                                                      ["list"]), strict=True):
+            spec, = call.args
+            self.assertEqual(spec["argv"], [sys.executable, "-I", "tools/site_links/links.py", *args])
+            self.assertEqual(bool(spec.get("private_argv")), args[0] != "list")
+            self.assertEqual(spec["env"]["SITE_ORIGIN"], self.origin)
+            self.assertEqual(spec["env"]["LINKS_TOKEN"], token)
+            self.assertEqual(spec["env"]["HTTPS_PROXY"], "http://127.0.0.1:3128")
+            self.assertIn("proxy_socket", spec)
+        logs = (" ".join(command) + pathlib.Path(ra.state_root(), "ra-app.log").read_text()
+                + pathlib.Path(ra.state_dir(self.app), "runs.jsonl").read_text()
+                + str(record.call_args_list) + str(journal.call_args_list))
+        for field in ("Private Role", "/#projects", "ab2345", token):
+            self.assertNotIn(field, logs)
+        self.configure(origin="https://other.example.test")
+        self.assertIn("Pinned: nothing yet", self.ok(self.app, "status"))
+        self.assertIn("LINKS_TOKEN: MISSING", self.ok(self.app, "status"))
+
+
 class SiteControlTest(SiteAppTest):
     app = "siteControl"
     bearer = "ab01" * 16
