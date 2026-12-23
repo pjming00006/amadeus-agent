@@ -47,7 +47,7 @@ class JobSteps:
     def settle_overrides(self, rnd, session, seen, summary):
         """Before a fix round ends: read the overrides again and have the same dev session apply a newer record.
         One pass: anything newer still applies in the next round. -> the reply to publish. The job's claim to have
-        applied them goes into the PR body (pr_body) and, once published, the log (report_overrides)."""
+        applied them goes into the PR body (pr_body) and, once that edit succeeded, the log (report_overrides)."""
         latest = self.owner_overrides()
         if latest and latest["id"] != (seen or {}).get("id"):
             before, check_fix = self._git(self.dev_dir, "rev-parse", "HEAD"), self.check_fix_summary
@@ -224,6 +224,7 @@ class JobSteps:
             return
         if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
             self.note("PR description updated")
+            self.report_overrides()  # only once the PR body has the line
             return True
 
     def patch_pr_body(self, gh, number, body, *, stage):
@@ -527,7 +528,6 @@ class JobSteps:
         self.prepare_step_progress(rnd, fix or body)
         if not self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
             self.pending_step = None
-        self.report_overrides()
         self.summary = summary
 
     def prepare_step_progress(self, rnd, summary):

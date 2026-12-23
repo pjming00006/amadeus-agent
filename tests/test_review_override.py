@@ -197,10 +197,15 @@ class PromptBlockTest(unittest.TestCase):
         def graded(*findings):
             result = {"verdict": "approve", "findings": [dict({"file": "x.py", "issue": "i"}, **f) for f in findings]}
             review_policy.apply_overrides(result, rec, lambda _: None)
+            shown = dev_job_pr.format_findings(dict(result, summary="s"))
+            for finding in findings:
+                self.assertIn(finding.get("issue", "i"), shown, "no finding disappears")
             return result["verdict"], [f["severity"] for f in result["findings"]]
 
         self.assertEqual(graded({"severity": "blocker", "owner_override": RETRY.upper()},
                                 {"severity": "major", "owner_override": NAMES}), ("approve", ["followup"]))
+        self.assertEqual(graded({"severity": "blocker", "issue": "Skips the approval", "owner_override": NAMES}),
+                         ("approve", ["followup"]), "a blocker stays listed, whatever line it is matched to")
         self.assertEqual(graded({"severity": "minor", "owner_override": CAP}), ("changes", ["major"]))
         self.assertEqual(graded({"severity": "blocker", "owner_override": CAP}), ("changes", ["blocker"]))
         # Only root's record decides: another quote, no quote and a merge conflict keep the reviewer's grade.
@@ -281,6 +286,16 @@ class JobTest(PullRequest):
         self.assertEqual([f["details"]["override"] for f in override_facts(self.rt) if f["action"] == "override_applied"],
                          [newer[0]["id"]])
 
+    def test_applied_is_logged_only_once_the_pr_body_has_the_line(self):
+        rec = record(self.rt, [("followup", RETRY)])
+        with mock.patch.object(support.FakeGitHub, "update_pr_body", side_effect=RuntimeError("502")):
+            self.fix_job([edit_f("fixed\n", "Fix it"), FIXES])
+        self.assertEqual([f["action"] for f in override_facts(self.rt)], ["override_recorded"])
+        self.calls.clear()
+        self.fix_job([edit_f("fixed again\n", "Fix more"), FIXES], id="second")
+        self.assertEqual([(f["action"], f["details"]["override"], f["details"].get("job")) for f in
+                          override_facts(self.rt)][1:], [("override_applied", rec["id"], "second")])
+
     def test_without_overrides_nothing_is_added(self):
         _, asks = self.fix_job([edit_f("fixed\n", "Fix it"), FIXES])
         self.assertNotIn(overrides.MARKER, "".join(asks))
@@ -291,12 +306,22 @@ class JobTest(PullRequest):
         rec = record(self.rt, [("followup", RETRY), ("ignore", NAMES)])
         found = {"file": "f.txt", "line": 1, "fix": "Fix"}
         self.steps = [review_reply({**found, "severity": "blocker", "issue": "Repeats", "owner_override": RETRY},
-                                   {**found, "severity": "major", "issue": "Bad name", "owner_override": NAMES})]
+                                   {**found, "severity": "major", "issue": "Bad name", "owner_override": NAMES},
+                                   {**found, "severity": "blocker", "issue": "Skips the approval",
+                                    "owner_override": NAMES},
+                                   {**found, "severity": "minor", "issue": "Typo", "owner_decision": "ignore: all"})]
         job = self.review_only()
         self.assertEqual((job["status"], job["verdict"]), ("done", "approve"), job.get("error"))
         self.assert_lists(self.calls[0][0], rec)
-        self.assertIn("[followup] f.txt:1: Repeats", self.gh.comments()[-1])
-        self.assertNotIn("Bad name", self.gh.comments()[-1])
+        findings = [f'1. [followup · owner override "followup: {RETRY}"] f.txt:1: Repeats\n   Suggested fix: Fix',
+                    f'2. [followup · owner override "ignore: {NAMES}"] f.txt:1: Skips the approval\n'
+                    "   Suggested fix: Fix",
+                    "3. [minor] f.txt:1: Typo\n   Suggested fix: Fix"]  # only the runner says what the owner decided
+        aside = ["Set aside by owner override", f'- f.txt:1: Bad name ("ignore: {NAMES}")']
+        self.assertTrue(self.gh.comments()[-1].endswith("\n".join([*findings, "", *aside])), self.gh.comments()[-1])
+        (report,) = job["review_reports"]
+        self.assertEqual((report["findings"], report["set_aside"]), (findings, aside))
+        self.assertIn(aside[1], dev_job_pr.format_review_reports(job)[0])  # the PR Subscription Feed shows it too
 
     def test_granted_review_gets_the_list_after_its_fixed_task(self):
         rec = record(self.rt, [("followup", RETRY)])

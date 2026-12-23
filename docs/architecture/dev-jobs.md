@@ -655,16 +655,20 @@ note. `agent-dev override --repo NAME --pr N` records it once, and every author 
   refuses it, the record stands and the command says to run it again.
 - **Dev turns** on the PR (fix, check fix, sync) end their prompt with the text. Before a fix round ends, the runner
   reads the record again. If it changed, the same dev session gets the new list and applies it, once.
-- **Applied.** The PR body then has the line "Owner overrides seen/applied" with the record's id. The runner writes it
-  for a dev job. An outside author copies it from the comment, and the chat bridge finds it when it scans the PR
+- **Applied.** The PR body then has the line "Owner overrides seen/applied" with the record's id. The runner writes
+  it for a dev job. An outside author copies it from the comment, and the chat bridge finds it when it scans the PR
   (GitHub's webhook for a push, or the next scan). Either way root logs `override_applied` once per record, from the
-  worker or the bridge. It is the author's own claim (`self_reported`), and the next review is the check.
+  worker (only after the edit that puts the line in the PR body succeeded) or the bridge. It is the author's own
+  claim (`self_reported`), and the next review is the check.
 - **Activity** holds ids and counts only: `github override_recorded` and `github override_applied`
   ([Loop events](activity-log.md#loop-events)).
 - **Review turns** (manual, `pr.review`, merge-only) end with the same text after their fixed task, read from root
   for each round, never from the job file, the model or the PR. The reviewer names the decided line in
-  `owner_override`, and the runner grades by root's record (`review_policy.apply_overrides`): `followup` never blocks,
-  `ignore` is dropped and a `fix` that is still missing is at least major. A merge conflict always blocks.
+  `owner_override`, and the runner grades by root's record (`review_policy.apply_overrides`): `followup` never
+  blocks, `ignore` doesn't either, and a `fix` that is still missing is at least major. A merge conflict always
+  blocks. Which finding a line covers is the reviewer's claim, so no finding disappears: the owner's line stands next
+  to its grade, and ignored ones go to a "Set aside by owner override" list in the published review and in
+  `review_reports`. A finding graded blocker is lowered at most to a listed followup.
 - **Subscription event turns** get the list with the event ([Delivery](pr-subscriptions.md#delivery)).
 - If root's record can't be read, the job fails instead of working without it.
 - Actions stay bound to their head as before (`pr.review`, `loop.extend`). An override starts nothing.

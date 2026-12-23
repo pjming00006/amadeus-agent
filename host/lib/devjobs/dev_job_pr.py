@@ -102,6 +102,8 @@ def verdict_block(text):
             continue
         if verdict == "changes" and not findings:
             continue
+        for finding in findings:
+            finding.pop("owner_decision", None)  # the runner's own field (review_policy.apply_overrides)
         result = {"verdict": verdict, "summary": str(r.get("summary") or ""), "findings": findings}
         if isinstance(receipts := r.get("receipts"), list):
             result["receipts"] = [code for code in receipts if isinstance(code, str)]
@@ -139,17 +141,25 @@ def finding_texts(findings):
     out = []
     for i, f in enumerate(findings, 1):
         rule = f" · {f['rule']}" if "model_severity" in f and "rule" in f else ""
-        text = f"{i}. [{f.get('severity', '?')}{rule}] {finding_location(f)}: {f.get('issue', '')}"
+        owner = f" · owner override \"{f['owner_decision']}\"" if f.get("owner_decision") else ""
+        text = f"{i}. [{f.get('severity', '?')}{rule}{owner}] {finding_location(f)}: {f.get('issue', '')}"
         if f.get("fix"):
             text += f"\n   Suggested fix: {f['fix']}"
         out.append(text)
     return out
 
 
+def set_aside_texts(findings):
+    """The short list of findings matched to an owner override that ignores them, as printed on the PR."""
+    return ["Set aside by owner override", *(f"- {finding_location(f)}: {f.get('issue', '')} "
+                                             f"(\"{f['owner_decision']}\")" for f in findings)] if findings else []
+
+
 def format_findings(result, *, blocking_only=False):
     findings = blocking_findings(result) if blocking_only else result["findings"]
     out = [f"Reviewer summary: {result['summary']}", ""] if findings == result["findings"] else []
-    return "\n".join(out + finding_texts(findings))
+    aside = [] if blocking_only else set_aside_texts(result.get("set_aside"))
+    return "\n".join(out + finding_texts(findings) + ([""] if aside and findings else []) + aside)
 
 
 def format_reviews(reviews, job, legacy=False):
@@ -171,7 +181,7 @@ def format_reviews(reviews, job, legacy=False):
             label += f" · verdict: {review['verdict']}"
         if review.get("head"):
             label += f" · reviewed head: {review['head']}"
-        parts.extend([label, *findings])
+        parts.extend([label, *findings, *(review.get("set_aside") or [])])
         count += len(findings)
         chars += sum(map(len, findings))
     if job.get("followups"):

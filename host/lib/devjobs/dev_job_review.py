@@ -23,7 +23,8 @@ import host_config
 from devjobs import dev_job_git, loop_controller, loop_recovery, pr_overrides, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
-from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
+from devjobs.dev_job_pr import (EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts,
+                                format_findings, set_aside_texts)
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import apply_control, job_action
 from tracing import tracing, turn_record
@@ -184,6 +185,8 @@ class ReviewSteps:
         reviews = list(self.job.get("review_reports") or [])
         review = {"round": rnd, "head": commit, "verdict": result["verdict"],
                   "findings": finding_texts(result["findings"])}
+        if result.get("set_aside"):
+            review["set_aside"] = set_aside_texts(result["set_aside"])
         # Verification or publication can fail after the reviewer has finished.
         self.job.update(review_published=False, review_commit=commit, open_findings=[],
                         review_reports=[*reviews, dict(review, unpublished=True)])

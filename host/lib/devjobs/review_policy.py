@@ -48,22 +48,28 @@ def brief_accepts(task, quote):
 def apply_overrides(result, record, note):
     """Grade the findings the owner decided on as decided, after any policy grade. A finding names its decision by
     quoting it in owner_override; only root's record counts, so an unknown quote changes nothing. A merge conflict
-    always blocks."""
-    decided = {overrides.key(f["finding"]): f["decision"] for f in record["findings"]}
-    kept = []
+    always blocks. That the quote fits the finding is only the reviewer's claim, so no finding disappears: each keeps
+    the owner's line (owner_decision), and an ignored one moves to result["set_aside"], published after the findings.
+    A blocker goes no lower than a listed followup."""
+    decided = {overrides.key(f["finding"]): f for f in record["findings"]}
+    kept, aside = [], []
     for index, finding in enumerate(result["findings"], 1):
-        decision = decided.get(overrides.key(finding.pop("owner_override", None)))
+        match = decided.get(overrides.key(finding.pop("owner_override", None)))
         if finding.get("policy_case") == "merge_conflict" or finding.get("file") == "merge":
-            decision = None
-        if decision == "followup":
-            finding["severity"] = "followup"
+            match = None
+        decision = match and match["decision"]
+        if match:
+            finding["owner_decision"] = f"{decision}: {match['finding']}"
+        if decision == "followup" or (decision == "ignore" and finding.get("severity") == "blocker"):
+            finding["severity"], decision = "followup", "followup"
         elif decision == "fix" and finding.get("severity") in ("minor", "followup"):
             finding["severity"] = "major"
         if decision:
             note(f"Review finding {index} graded by owner override: {decision}.")
-        if decision != "ignore":
-            kept.append(finding)
+        (aside if decision == "ignore" else kept).append(finding)
     result["findings"] = kept
+    if aside:
+        result["set_aside"] = aside
     result["verdict"] = "changes" if blocking_findings(result) else "approve"
 
 
