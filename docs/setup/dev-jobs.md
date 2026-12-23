@@ -151,7 +151,8 @@ agent-dev brief --repo NAME --branch agent/SLUG --file PATH
 agent-dev start --repo NAME --continue 49
 ```
 
-A PR with an earlier job here needs neither: the continuation uses that job's task.
+Neither is needed when the PR has an earlier dev job, or a review-only job you asked for: the continuation uses that
+job's task. A sync, or a review that a Subscription requested, supplies none.
 
 The repo's webhook needs the event **Pull request reviews**: on an existing hook, tick it under Settings → Webhooks →
 Edit.

@@ -710,7 +710,8 @@ the format). The host records it and uses it like a published review of its own 
 - **Fact.** Root logs `review_completed` with producer `outside` and `self_reported`
   ([Loop events](activity-log.md#loop-events)). The Feed and the PR Subscription Feed label it self-reported.
 - **Use.** The next `agent-dev start --continue N` starts with a fix of its blockers and majors when the head is still
-  the reviewed one (`open_review`), then reviews as usual. The owner starts it. An outside review starts nothing,
+  the reviewed one (`open_review`), then reviews as usual. The dev session gets the findings in an untrusted-data
+  block, as claims to check; the owner overrides stay outside it. The owner starts it. An outside review starts nothing,
   counts as no round and can't request a review or an extension.
 
 Accepted as a follow-up (owner decision 2026-12-22): any marked review from the owner's account counts as an outside
