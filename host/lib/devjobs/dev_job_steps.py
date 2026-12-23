@@ -13,7 +13,8 @@ from chat.notice_format import shorten
 from ra_common.text import one_line
 from devjobs import loop_content, loop_controller, loop_facts, loop_recovery, pr_overrides, pr_subscriptions
 from devjobs.dev_job_cards import followups_line, review_rounds
-from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
+from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body,
+                                with_applied_line)
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.dev_job_sync import NeedsAttention, files_line
 from devjobs.job_queue import apply_control, finish_job, job_action, job_claim_lock
@@ -220,7 +221,18 @@ class JobSteps:
             return
         body = extract_pr_body(reply)
         if not body:
-            self.note("dev fix reply has no updated PR body; PR description left as it was")
+            applied = self.job.get("overrides_applied")
+            self.note("dev fix reply has no updated PR body; PR description left as it was"
+                      + (", except the owner overrides line" if applied else ""))
+            if applied:
+                try:
+                    body = with_applied_line(gh.get_pr(pr_number).get("body"), applied)
+                except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+                    job_action(self.job, "update_pr_body", "error", "github_error", stage="overrides", pr=pr_number)
+                    self.note(f"couldn't read the PR description: {str(e)[:300]}")
+                    return
+                if self.patch_pr_body(gh, pr_number, body, stage="overrides"):
+                    self.report_overrides()
             return
         if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
             self.note("PR description updated")

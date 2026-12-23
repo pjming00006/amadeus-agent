@@ -296,10 +296,25 @@ class JobTest(PullRequest):
         self.assertEqual([(f["action"], f["details"]["override"], f["details"].get("job")) for f in
                           override_facts(self.rt)][1:], [("override_applied", rec["id"], "second")])
 
+    def test_a_fix_reply_without_a_pr_body_still_updates_the_line(self):
+        rec = record(self.rt, [("followup", RETRY)])
+        old = dev_job_pr.pr_body(FIXES, {"id": "older1", "task": "T",
+                                         "overrides_applied": {"id": "0" * 8, "decisions": 9}})
+        self.pr["body"] = dev_job_pr.add_followups(old, [{"file": "x.py", "line": 3, "issue": "Later"}])
+        self.fix_job([edit_f("fixed\n", "Fix it"), "Fixed it."])
+        body = self.gh.bodies()[0][1]
+        self.assertEqual(body, self.pr["body"].replace(overrides.applied_line("0" * 8, 9),
+                                                       overrides.applied_line(rec["id"], 1)), "nothing else changes")
+        self.assertEqual([f["action"] for f in override_facts(self.rt)], ["override_recorded", "override_applied"])
+        # An outside author's description has no footer or line yet.
+        plain = dev_job_pr.with_applied_line("## Why\nx", {"id": rec["id"], "decisions": 1})
+        self.assertEqual(plain, f"## Why\nx\n\n{overrides.applied_line(rec['id'], 1)}")
+
     def test_without_overrides_nothing_is_added(self):
         _, asks = self.fix_job([edit_f("fixed\n", "Fix it"), FIXES])
         self.assertNotIn(overrides.MARKER, "".join(asks))
         self.assertNotIn("Owner overrides", self.gh.bodies()[0][1])
+        self.assertNotIn("lowered by owner overrides", "".join(self.gh.comments()))
         self.assertEqual(override_facts(self.rt), [])
 
     def test_manual_review_grades_as_decided(self):
@@ -319,6 +334,7 @@ class JobTest(PullRequest):
                     "3. [minor] f.txt:1: Typo\n   Suggested fix: Fix"]  # only the runner says what the owner decided
         aside = ["Set aside by owner override", f'- f.txt:1: Bad name ("ignore: {NAMES}")']
         self.assertTrue(self.gh.comments()[-1].endswith("\n".join([*findings, "", *aside])), self.gh.comments()[-1])
+        self.assertIn("\n\n2 blockers lowered by owner overrides\n\n", self.gh.comments()[-1])
         (report,) = job["review_reports"]
         self.assertEqual((report["findings"], report["set_aside"]), (findings, aside))
         self.assertIn(aside[1], dev_job_pr.format_review_reports(job)[0])  # the PR Subscription Feed shows it too

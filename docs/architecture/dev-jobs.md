@@ -668,7 +668,8 @@ note. `agent-dev override --repo NAME --pr N` records it once, and every author 
   blocks, `ignore` doesn't either, and a `fix` that is still missing is at least major. A merge conflict always
   blocks. Which finding a line covers is the reviewer's claim, so no finding disappears: the owner's line stands next
   to its grade, and ignored ones go to a "Set aside by owner override" list in the published review and in
-  `review_reports`. A finding graded blocker is lowered at most to a listed followup.
+  `review_reports`. A finding graded blocker is lowered at most to a listed followup, and the review says how many
+  were ("1 blocker lowered by owner overrides").
 - **Subscription event turns** get the list with the event ([Delivery](pr-subscriptions.md#delivery)).
 - If root's record can't be read, the job fails instead of working without it.
 - Actions stay bound to their head as before (`pr.review`, `loop.extend`). An override starts nothing.

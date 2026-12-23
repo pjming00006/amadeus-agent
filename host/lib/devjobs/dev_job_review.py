@@ -320,5 +320,7 @@ def format_review(rnd, result, rounds=MAX_ROUNDS):
         lines.append(f"Diff pieces read: {result['pieces_read']} of {result['pieces_total']}")
     if unread:
         lines.append("Unread files\n" + "\n".join(f"- {path}" for path in unread))
+    if lowered := result.get("blockers_lowered"):
+        lines.append(f"{lowered} blocker{'s' if lowered != 1 else ''} lowered by owner overrides")
     lines.append(format_findings(result))
     return "\n\n".join(lines)

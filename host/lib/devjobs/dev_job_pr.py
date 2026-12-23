@@ -75,6 +75,15 @@ def pr_body(reply, job, note=None):
             f"</details>\n\n{line}{PR_FOOTER}")
 
 
+def with_applied_line(body, applied):
+    """A PR body read from GitHub with only the job's applied line changed: it replaces any old one."""
+    body, sep, followups = (body or "").partition(FOLLOWUPS_SECTION)
+    body = overrides.APPLIED.sub("", body).rstrip()
+    footer = f"\n\n{PR_FOOTER}" if body.endswith(PR_FOOTER) else ""
+    body = body.removesuffix(PR_FOOTER).rstrip()
+    return f"{body}\n\n{overrides.applied_line(applied['id'], applied['decisions'])}{footer}{sep}{followups}"
+
+
 VERDICTS = ("approve", "changes")
 SEVERITIES = ("followup", "minor", "major", "blocker")
 # How find_review found the verdict (job log, dev_job.verdict trace event).
