@@ -379,15 +379,30 @@ def may_use_review(kept, ev, pr):
                 and (ev["kind"] != "ready" or not pr.get("draft")))
 
 
+def owner_controlled(job):
+    """The owner stopped the job or changed its rounds while it ran (job_queue.apply_control marks the job), or did
+    so on a job it continues as a lease handoff (continuation_of). Root refuses an extension then too
+    (extend_owner_control), so the choice isn't offered."""
+    seen = set()
+    while isinstance(job, dict) and job.get("id") not in seen:
+        if job.get("owner_control") or job.get("stop_after_round"):
+            return True
+        seen.add(job.get("id"))
+        parent = job.get("continuation_of")
+        job = core.job_failures().load(parent) if ra_signed.JOB_ID(str(parent or "")) else None
+    return False
+
+
 def may_extend(kept, ev, pr, job):
     """The event may use loop.extend: the final result of the internal dev loop on the PR root knows, ended with
-    all rounds used and findings left (not approved, stopped, failed or review-only), the grant held and not used,
-    and GitHub shows the PR open. Root checks it again (ra_common/signed.py extend_grant)."""
+    all rounds used and findings left (not approved, stopped, failed or review-only), no owner stop or rounds
+    change on it, the grant held and not used, and GitHub shows the PR open. Root checks it again
+    (ra_common/signed.py extend_grant)."""
     limit = kept.get(grants.EXTEND_ROUNDS)
     number = ra_signed.bound_pr(kept)
     return bool(ev["kind"] == "job" and ev.get("result") == "findings" and ev.get("phase") == "exhausted"
                 and job and job.get("id") == ev.get("job") and ra_signed.JOB_ID(str(ev.get("job") or ""))
-                and not job.get("review_only") and not job.get("sync")
+                and not job.get("review_only") and not job.get("sync") and not owner_controlled(job)
                 and "loop.extend" in grants.grants_of(kept, grants.SUBSCRIPTION)
                 and not kept.get("extended") and not kept.get("terminal") and type(limit) is int and limit >= 1
                 and pr and pr.get("number") == number and (kept.get("pin") or {}).get("pr") == number

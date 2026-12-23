@@ -274,6 +274,7 @@ def apply_control(job, *, locked=False, stop_only=False, now_only=False):
         if action is None:
             return
         job[action] = value
+        job["owner_control"] = True  # the owner stopped it or changed its rounds: no loop.extend offer
         dj.save_job(job)
         if action == "stop_after_round":
             job_action(job, "cancel", "ok", "applied", timing=request)

@@ -376,6 +376,32 @@ class BridgeTest(Base):
                 self.tg.sent.clear()
                 self.subs_cancel(sid)
 
+    def test_owner_rounds_change_or_stop_during_the_run_offers_no_choice(self):
+        from devjobs import job_queue
+        for i, control in enumerate((2, "after-round", "handoff")):
+            with self.subTest(control=control):
+                support.reset_facts()
+                sid = self.active(grant=["loop.extend"])
+                running = failed_job(f"run{i:03}", status="running", pr_number=7, round=1, review_rounds=2,
+                                     max_rounds=2, completed_rounds=1, github_repo="o/r")
+                answer = ({"rounds": 2 if control == "handoff" else control}, None, False)
+                with mock.patch.object(turn_record, "control_job", return_value=answer):
+                    job_queue.apply_control(running)  # the worker takes the owner's control at a step
+                self.assertTrue(dj.load_job(running["id"])["owner_control"])
+                if control == "handoff":  # the job that ran out of rounds continues the controlled one
+                    last = self.exhausted(job_id=f"hnd{i:03}", continuation_of=running["id"])
+                else:
+                    last = self.exhausted(job_id=running["id"], **{k: v for k, v in dj.load_job(running["id"]).items()
+                                                                   if k in ("owner_control", "stop_after_round")})
+                self.assertEqual(self.events(sid)[-1]["job"], last["id"])
+                with mock.patch.object(turns, "request_extend") as extend:
+                    self.deliver("EXTEND_LOOP 1\nAgain.")
+                extend.assert_not_called()
+                self.assertNotIn("EXTEND_LOOP n", self.calls[-1]["text"])
+                self.assertIn("This event doesn’t allow extending the loop.", self.sent())
+                self.tg.sent.clear()
+                self.subs_cancel(sid)
+
     def test_used_grant_or_closed_pr_offers_no_choice(self):
         sid = self.active(grant=["loop.extend"])
         support.SIGNED_SUBS[sid]["extended"] = {"job": "zzz999"}
