@@ -1,24 +1,18 @@
-# Runs the code checks (`make validate-code`: ShellCheck, Python syntax, Ruff, offline tests) on pushes to main
-# with changes outside the documentation filters, and on manual runs. It installs only the Python dev tools
-# (`make dev-code`) and never runs Terraform: terraform.yml runs `make validate-terraform` when Terraform or its
-# tooling changes. The dev job runner and host pre-merge checks still run the full `make validate`.
+# Run code checks nightly when main has changes outside the documentation filters, and on every manual run.
+# Only the Python dev tools are needed here. terraform.yml handles Terraform checks.
+# The dev job runner and host pre-merge checks still run the full `make validate`.
 #
 # Rule: this workflow never gets AWS credentials (no secrets, no OIDC role). Deploys are started
 # outside GitHub, from the laptop or Telegram /deploy. See README "Deploying from Telegram".
 name: validate
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '**/*.markdown'
-      - '**/*.rst'
+  schedule:
+    - cron: '7 10 * * *'
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -33,13 +27,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check for code changes
+        id: changes
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci-changes.py validate
       - name: Check the runner Python version
+        if: steps.changes.outputs.skip != 'true'
         id: python
         run: |
           ./scripts/dev-python.sh --check-runner
           python3 -c 'import platform; print("version=" + platform.python_version())' >> "$GITHUB_OUTPUT"
       # Own key prefix: this .venv holds only the Python packages, so it never shares a cache with a full make dev.
       - name: Cache Python dev tools (.venv)
+        if: steps.changes.outputs.skip != 'true'
         id: dev-tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         env:
@@ -50,12 +53,13 @@ jobs:
             dev-code-ubuntu-24.04-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{
             hashFiles('Makefile', 'scripts/dev-setup.sh', 'scripts/dev-python.sh', '.python-version', 'requirements-dev.txt') }}
       - name: Python dev tools (.venv)
-        if: steps.dev-tools.outputs.cache-hit != 'true'
+        if: steps.changes.outputs.skip != 'true' && steps.dev-tools.outputs.cache-hit != 'true'
         run: make dev-code
       - name: Validate code
+        if: steps.changes.outputs.skip != 'true'
         run: make validate-code
       - name: Upload test results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.changes.outputs.skip != 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

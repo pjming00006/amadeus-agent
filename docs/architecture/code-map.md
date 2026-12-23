@@ -442,7 +442,7 @@ host/lib/devjobs/job_queue.py       queues signed jobs and serializes claims and
                             go to the activity log through root (ra-turn note job)
 host/lib/devjobs/pr_sync.py         manages sync cards for open PRs with merge conflicts
 host/lib/devjobs/pr_validate.py     runs and reports pre-merge checks for open PRs
-host/lib/devjobs/ci_results.py      records GitHub validate attempts (main pushes and manual runs) and host pre-merge checks
+host/lib/devjobs/ci_results.py      records nightly and manual GitHub validate attempts and host pre-merge checks
 host/bin/tg-send            agent sends a file to the owner's chat through RA_PLATFORM's notice adapter (Telegram today;
                             no sudo; refuses scripts, secrets, >50 MB, a platform with no adapter)
 host/bin/site-ladder        agent's web-ladder memory: get/record/list/forget per site (no sudo; action events, metadata)
@@ -561,9 +561,9 @@ laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdl
 .github/dependabot.yml      weekly Dependabot updates (pip-compile pairs, actions, Terraform locks; MCP locks
                             security-only); .github/workflows/chrome-pin.yml + scripts/chrome-pin-check.py:
                             weekly issue when the browser's Chrome pin is behind stable. README "Dependabot"
-.github/workflows/validate.yml  make validate-code (no Terraform) on main pushes outside the documentation filters and
-                            on manual runs; terraform.yml: make validate-terraform on main pushes that change Terraform
-                            or its tooling, and on manual runs
+.github/workflows/validate.yml  make validate-code nightly on main and on manual runs
+.github/workflows/terraform.yml  make validate-terraform nightly on main and on manual runs
+scripts/ci-changes.py       skip nightly checks when no relevant files changed since that workflow's last success on main
 .github/workflows/release.yml  GitHub Release from an annotated vX.Y or vX.Y.Z tag (title + notes from the tag
                             message), public mirror only; manual run backfills an existing tag (export/README.md "Release")
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py

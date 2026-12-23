@@ -185,8 +185,8 @@ merge result) and keeps one silent **🛠 Pre-merge checks** message per repo in
 also sends one normal message. Merging stays yours on GitHub
 ([details](../architecture/dev-jobs.md#background-dev-jobs)).
 
-GitHub Actions runs `validate` on pushes to `main` that include more than documentation changes. You
-can also run it by hand on a branch. Pre-merge checks use the repo webhook and show their results in
+GitHub Actions runs `validate` nightly on `main` when changes go beyond documentation. You can also
+run it by hand on a branch. Pre-merge checks use the repo webhook and show their results in
 the dev chat. See [CI results](ci-results.md).
 
 Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the

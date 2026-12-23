@@ -103,6 +103,18 @@ class ActionsTraceTest(unittest.TestCase):
         self.assertEqual(m["tests"]["failed"], [CASE])
         self.assertNotIn("Never copy this", json.dumps(e))
 
+    def test_failed_nightly_validate_on_main_is_recorded_without_a_pr(self):
+        nightly = message(event="schedule", branch="main", default_branch="main", pr_numbers=[])
+        data = {"summary_status": "ok", "summary": json.dumps(summary([CASE])), "job_status": "ok",
+                "job": {"name": "validate", "conclusion": "failure"}}
+        with mock.patch.object(ci, "read_actions", return_value=data) as read:
+            self.assertIsNone(ci.record_actions(nightly))
+        read.assert_called_once_with("Owner/Repo", nightly["run"], TRACE, None)
+        event = self.first()
+        meta = event["meta"]
+        self.assertEqual((event["action"], meta["source"], meta["branch"], meta["pr"]), ("ci.run", "github", "main", None))
+        self.assertEqual((meta["head_sha"], meta["conclusion"], meta["tests"]["failed"]), (HEAD, "failure", [CASE]))
+
     def test_invalid_summary_is_traced_and_fork_pr_can_be_recovered(self):
         with mock.patch.object(ci, "read_actions", return_value={"summary_status": "ok", "summary": "odd",
                                                                 "pr_numbers": [9]}) as read:

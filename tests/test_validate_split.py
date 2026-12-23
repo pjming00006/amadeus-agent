@@ -1,12 +1,15 @@
-"""`make validate` is validate-terraform then validate-code, and everyday CI runs only the code half.
-Offline: `make -n` prints the recipes without running them, and the workflows are read as YAML.
+"""Check the two halves of validation and their nightly Actions filters.
+Offline with make -n, workflow YAML, a temporary Git repo and a fake gh.
 """
 
+import json
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -77,6 +80,26 @@ class WorkflowsTest(unittest.TestCase):
     def runs(workflow):
         return [s["run"] for job in workflow["jobs"].values() for s in job["steps"] if "run" in s]
 
+    def test_nightly_only_checks_for_changes_before_setup_and_manual_always_runs(self):
+        for name, minute in (("validate", 7), ("terraform", 14)):
+            with self.subTest(name=name):
+                wf = self.load(name + ".yml")
+                # YAML 1.1 reads the `on:` key as True.
+                self.assertEqual(wf[True], {"schedule": [{"cron": f"{minute} 10 * * *"}], "workflow_dispatch": None})
+                self.assertEqual(wf["permissions"], {"actions": "read", "contents": "read"})
+                self.assertEqual(list(wf["jobs"]), [name])
+                job = wf["jobs"][name]
+                self.assertTrue(job["timeout-minutes"])
+                checkout, changes, *checks = job["steps"]
+                self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+                self.assertEqual(checkout["with"], {"persist-credentials": False, "fetch-depth": 0})
+                self.assertEqual(changes["id"], "changes")
+                self.assertEqual(changes["if"], "github.event_name == 'schedule'")
+                self.assertEqual(changes["env"], {"GH_TOKEN": "${{ github.token }}"})
+                self.assertEqual(changes["run"], f"python3 -I scripts/ci-changes.py {name}")
+                for step in checks:
+                    self.assertIn("steps.changes.outputs.skip != 'true'", step["if"])
+
     def test_validate_yml_runs_the_code_half_without_terraform(self):
         wf = self.load("validate.yml")
         runs = self.runs(wf)
@@ -94,20 +117,90 @@ class WorkflowsTest(unittest.TestCase):
         self.assertEqual(upload["with"]["name"], "ra-test-results-${{ github.run_attempt }}")
         self.assertEqual(upload["with"]["path"], ".build/test-results.json")
         self.assertIs(upload["with"]["include-hidden-files"], True)  # .build/ is a hidden directory
-        self.assertEqual(upload["if"], "${{ !cancelled() }}")
+        self.assertEqual(upload["if"], "${{ !cancelled() && steps.changes.outputs.skip != 'true' }}")
         cache = next(s for s in wf["jobs"]["validate"]["steps"] if s.get("uses", "").startswith("actions/cache@"))
         self.assertTrue(cache["with"]["key"].startswith("dev-code-"), cache["with"]["key"])
 
     def test_terraform_yml_runs_the_terraform_half_read_only(self):
         wf = self.load("terraform.yml")
-        self.assertEqual(self.runs(wf), ["make dev", "make validate-terraform"])
-        self.assertEqual(wf["permissions"], {"contents": "read"})
-        on = wf[True]  # YAML 1.1 reads the `on:` key as True
-        self.assertNotIn("pull_request", on)
-        self.assertIn("workflow_dispatch", on)
-        self.assertEqual(on["push"]["branches"], ["main"])
-        self.assertNotIn("secrets.", (ROOT / ".github/workflows/terraform.yml").read_text())
-        self.assertTrue(all(job.get("timeout-minutes") for job in wf["jobs"].values()))
+        self.assertEqual(self.runs(wf)[1:], ["make dev", "make validate-terraform"])
+
+    def test_path_filters(self):
+        relevant = runpy.run_path(str(ROOT / "scripts/ci-changes.py"))["relevant"]
+        for path in ("docs/image.png", "README.md", "a/b/file.markdown", "file.rst"):
+            self.assertFalse(relevant("validate", path))
+        for path in ("host/main.py", "other/docs/image.png", "sub/Makefile", "terraform.txt"):
+            self.assertTrue(relevant("validate", path))
+            self.assertFalse(relevant("terraform", path))
+        for path in ("terraform/a/b.tf", "terraform/README.md", ".terraform-version", "Makefile",
+                     "scripts/dev-setup.sh", "scripts/validate-step.sh", ".github/workflows/terraform.yml"):
+            self.assertTrue(relevant("terraform", path))
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class NightlyChangesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.env = dict(os.environ, HOME=tmp.name, PATH=tmp.name + os.pathsep + os.environ["PATH"],
+                        GITHUB_REPOSITORY="owner/repo", GITHUB_OUTPUT=str(self.root / "output"))
+        gh = self.root / "gh"
+        gh.write_text("""#!/bin/sh
+case "$*" in
+    "api $ENDPOINT?branch=main&status=success&event=schedule&per_page=1") echo "$NIGHTLY" ;;
+    "api $ENDPOINT?branch=main&status=success&event=workflow_dispatch&per_page=1") echo "$MANUAL" ;;
+    *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.org")
+        self.base = self.commit("README.md")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, env=self.env, text=True).strip()
+
+    def commit(self, path):
+        (self.root / path).write_text("test")
+        self.git("add", "-A", "--", path)
+        self.git("commit", "-qm", "test")
+        return self.git("rev-parse", "HEAD")
+
+    def skips(self, workflow, nightly=None, manual=None):
+        def response(run):
+            return json.dumps({"workflow_runs": [{"run_number": run[0], "head_sha": run[1]}] if run else []})
+
+        output = self.root / "output"
+        output.write_text("")
+        env = dict(self.env, NIGHTLY=response(nightly), MANUAL=response(manual), GITHUB_SHA=self.git("rev-parse", "HEAD"),
+                   ENDPOINT=f"repos/owner/repo/actions/workflows/{workflow}.yml/runs")
+        subprocess.run([sys.executable, "-I", ROOT / "scripts/ci-changes.py", workflow], cwd=self.root,
+                       env=env, check=True, capture_output=True, timeout=10)
+        return output.read_text() == "skip=true\n"
+
+    def test_first_run_same_head_and_latest_success_across_both_events(self):
+        self.assertFalse(self.skips("validate"))
+        self.assertTrue(self.skips("validate", nightly=(1, self.base)))
+        code = self.commit("code.py")
+        self.commit("guide.rst")
+        self.assertFalse(self.skips("validate", nightly=(1, self.base)))
+        self.assertTrue(self.skips("validate", nightly=(1, self.base), manual=(2, code)))
+        self.assertTrue(self.skips("validate", nightly=(2, code), manual=(1, self.base)))
+        self.assertTrue(self.skips("terraform", manual=(1, self.base)))
+        self.assertFalse(self.skips("terraform", nightly=(1, "f" * 40)))  # missing base
+
+    def test_move_out_of_a_watched_path_counts_as_a_deletion(self):
+        base = self.commit("Makefile")
+        self.git("mv", "Makefile", "guide.md")
+        self.git("commit", "-qm", "move")
+        for workflow in ("validate", "terraform"):
+            self.assertFalse(self.skips(workflow, nightly=(1, base)))
+
+    def test_unavailable_api_runs_checks(self):
+        (self.root / "gh").write_text("#!/bin/sh\nexit 1\n")
+        self.assertFalse(self.skips("validate"))
 
 
 if __name__ == "__main__":

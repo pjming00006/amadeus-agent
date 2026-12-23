@@ -79,10 +79,11 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
   `make validate`.
 - **Without Terraform:** an outside environment that can't download Terraform or its providers may run
   `make dev-code` and `make validate-code` instead, and must say in the PR that the Terraform checks were not run.
-- **CI:** GitHub Actions `.github/workflows/validate.yml` runs `make validate-code` (no Terraform) on pushes to
-  `main` with changes outside the documentation filters, and on manual runs. `.github/workflows/terraform.yml`
-  runs `make validate-terraform` on pushes to `main` that change `terraform/**`, `.terraform-version`, the
-  `Makefile`, `scripts/dev-setup.sh`, `scripts/validate-step.sh` or that workflow, and on manual runs.
+- **CI:** GitHub Actions checks `main` nightly against each workflow's last successful nightly or manual run.
+  `validate.yml` runs `make validate-code` for changes outside the documentation filters. `terraform.yml` runs
+  `make validate-terraform` for changes to `terraform/**`, `.terraform-version`, `Makefile`, `scripts/dev-setup.sh`,
+  `scripts/validate-step.sh` or that workflow. Manual runs always check the selected branch. Use
+  `gh workflow run validate.yml` or `gh workflow run terraform.yml`. See [CI results](docs/setup/ci-results.md).
 - **Dependency updates:** Dependabot PRs (`.github/dependabot.yml`) are merged by the owner on GitHub like any other
   PR; Telegram `/deploy` only deploys GitHub-merged commits. A new lock file (pip-compile pair, `requirements*.txt`,
   `.terraform.lock.hcl`) gets a line there (tests/test_dependabot.py checks). Actions stay pinned by commit SHA.

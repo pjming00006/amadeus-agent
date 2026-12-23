@@ -1,25 +1,17 @@
-# Runs the Terraform checks (`make validate-terraform`: format, root modules, offline plan tests) on pushes to
-# main that change Terraform or the tooling it runs with, and on manual runs. validate.yml runs the code checks
-# without Terraform. The dev job runner and host pre-merge checks still run the full `make validate`.
+# Run Terraform checks nightly when Terraform or its tooling changes on main, and on every manual run.
+# validate.yml runs the code checks. Dev jobs and host pre-merge checks still run the full `make validate`.
 #
 # Rule: this workflow never gets AWS credentials (no secrets, no OIDC role), like validate.yml. The plan tests
 # are offline (mocked providers); `terraform init -backend=false` needs only the public registry.
 name: terraform
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'terraform/**'
-      - '.terraform-version'
-      - 'Makefile'
-      - 'scripts/dev-setup.sh'
-      - 'scripts/validate-step.sh'
-      - '.github/workflows/terraform.yml'
+  schedule:
+    - cron: '14 10 * * *'
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -34,7 +26,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check for Terraform changes
+        id: changes
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci-changes.py terraform
       - name: Dev tools (.venv)
+        if: steps.changes.outputs.skip != 'true'
         run: make dev
       - name: Validate Terraform
+        if: steps.changes.outputs.skip != 'true'
         run: make validate-terraform

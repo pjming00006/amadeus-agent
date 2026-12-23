@@ -122,8 +122,8 @@ merges and web edits pass, pushed commits don't. Which commits:
   `ParameterNotFound` as a first deploy; any other error reading `last-sha` stops the build.
 
 Dependabot PRs (`.github/dependabot.yml`) take the same path. Dependabot pushes only its own `dependabot/*`
-branches. You merge on GitHub (a web-flow commit), the push to `main` runs `validate`, and you use `/deploy`
-if the change needs it. See [Dependabot](../setup/dependabot.md). The weekly `.github/workflows/chrome-pin.yml`
+branches. You merge on GitHub (a web-flow commit) and use `/deploy` if the change needs it. GitHub Actions
+checks `main` nightly. See [Dependabot](../setup/dependabot.md). The weekly `.github/workflows/chrome-pin.yml`
 job may only read the repo and open issues.
 
 It fails closed when `main` was rewritten. The write deploy key can force-push `main` to a history without

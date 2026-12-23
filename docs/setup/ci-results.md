@@ -3,17 +3,22 @@
 The weekly scheduled-task email includes runs, failed runs, flaky runs, the top three failing tests and the
 five tests with the highest recorded duration. Run counts show GitHub and host checks separately.
 
-GitHub Actions has two validation workflows. Neither runs on PRs.
+GitHub Actions checks `main` nightly. Pushes and PRs do not start either workflow.
+Each workflow compares its checkout with its own last successful scheduled or manual run on `main`.
+If nothing relevant changed, it finishes successfully before installing tools. If it has no previous
+success or cannot compare the commits, it runs the checks.
 
-- **validate** runs `make validate-code` on pushes to `main`: ShellCheck, Python syntax, Ruff and the
-  Python suite, with no Terraform. It skips pushes that change only files under `docs/` or files ending in
-  `.md`, `.markdown` or `.rst`. Its results are the ones recorded below.
-- **terraform** runs `make validate-terraform` on pushes to `main` that change `terraform/**`,
+- **validate** runs `make validate-code` for ShellCheck, Python syntax, Ruff and the Python suite.
+  It ignores files under `docs/` and files ending in `.md`, `.markdown` or `.rst`.
+  Its results are the ones recorded below.
+- **terraform** is scheduled seven minutes later. It runs `make validate-terraform` for changes to `terraform/**`,
   `.terraform-version`, `Makefile`, `scripts/dev-setup.sh`, `scripts/validate-step.sh` or the workflow
   itself. It is not recorded in CI results.
 
-To run either on a branch, open **Actions → validate** (or **terraform**) **→ Run workflow** and select a
-branch. Manual runs skip the path filter. The full `make validate` runs in dev jobs and host pre-merge checks.
+To run either by hand, open **Actions → validate** (or **terraform**) **→ Run workflow** and select a
+branch. From a checkout, use `gh workflow run validate.yml` or `gh workflow run terraform.yml`.
+Add `--ref <branch>` to check another branch. Manual runs always run the checks.
+Dev jobs and host pre-merge checks still run the full `make validate`.
 
 PRs get no automatic Actions validation. Expect no validate runs in `ra-github checks` or `ra-github logs`
 for a PR unless its head has a manual or historical run. Host pre-merge results for eligible agent PRs
@@ -40,7 +45,8 @@ With the repository hook, the subscription stays in the repository's **Webhooks*
   replays the inbox when it runs, even after the one-day queue message or the artifact has expired.
   A local receipt prevents repeat collection after a successful or terminal read. The host waits a minute
   after local throttling and backs off transient read failures for up to an hour between attempts.
-- Actions uploads the full `.build/test-results.json` file for seven days, including on a failed validate
+- A nightly run that skips validation counts as a successful attempt with no test summary.
+  Actions uploads the full `.build/test-results.json` file for seven days, including on a failed validate
   step if that file exists. `ra-github` reads the jobs for that specific attempt and downloads the matching
   artifact. The signed storage redirect carries no GitHub credential. The archive limit is 256 KiB compressed
   and 1 MiB uncompressed. The root reader marks its response as untrusted data. The host rejects malformed
@@ -49,9 +55,9 @@ With the repository hook, the subscription stays in the repository's **Webhooks*
   merge base. Checks that stop before the test suite finishes can have a missing summary. A run's outcome
   is recorded independently of summary availability. The events carry metadata such as test IDs and durations.
 - When GitHub omits PR numbers, the host looks up PRs associated with the historical commit and matches
-  the head repository and branch on non-default branches and historical PR runs. Main pushes are recorded
-  by commit and attempt with an empty PR field when the webhook has no PR association. Manual runs are
-  recorded too, with an empty event field in the current collector.
+  the head repository and branch on non-default branches and historical PR runs. The host records nightly
+  and manual runs by commit and attempt, including failures. The event field is empty for both.
+  The PR field stays empty on `main` when the webhook has no PR association.
 
 ## Query results
 

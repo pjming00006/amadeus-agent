@@ -112,6 +112,19 @@ class WebhookTest(unittest.TestCase):
         self.assertEqual(details["trace_id"], body["trace_id"])
         self.assertEqual(self.started, [])  # never wakes the host
 
+    def test_failed_nightly_validate_on_main_is_stored_and_queued(self):
+        run = {"id": 333, "run_attempt": 1, "head_sha": "a" * 40, "head_branch": "main", "event": "schedule",
+               "path": ".github/workflows/validate.yml", "conclusion": "failure", "pull_requests": []}
+        payload = {"repository": {"full_name": REPO, "default_branch": "main"},
+                   "action": "completed", "workflow_run": run}
+        with mock.patch.object(self.gw, "store_completion", return_value=True) as store:
+            self.assertEqual(self.post(payload, "workflow_run")["body"], "queued")
+        message = json.loads(self.sent[0]["MessageBody"])
+        store.assert_called_once_with(message)
+        self.assertEqual(message["command"], "ci_run")
+        self.assertEqual([message["run"][key] for key in ("event", "branch", "conclusion", "pr_numbers")],
+                         ["schedule", "main", "failure", []])
+
     def test_workflow_completion_preserves_distinct_attempts(self):
         stored = {}
 

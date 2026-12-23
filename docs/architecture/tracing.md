@@ -212,7 +212,7 @@ runner, PR sync/validate, the pre-push guard):
   and for one that counts `review`, `verdict`, `findings`, [dev-jobs](dev-jobs.md#outside-reviews)); `pr_validate.run`,
   `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `ci.run` and
   `ci.collect` (tool `ci_results`) correlate GitHub and host validate attempts with their source trace.
-  GitHub attempts come from filtered pushes to `main` and manual runs. Host attempts come from pre-merge checks.
+  GitHub attempts come from nightly checks on `main` and manual runs. Host attempts come from pre-merge checks.
   `ci.replay` records inbox work and failures, and `ci.week` traces the weekly warehouse build and query.
   Root's `github.validate-result` records the artifact read and fixed outcome codes. See
   [CI results](../setup/ci-results.md) for fields and analytics. `git.push_refused` (tool
