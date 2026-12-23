@@ -256,7 +256,28 @@ def in_bridge_turn():
 
 
 def owner_chat_turn():
+    """A live owner chat turn: no recorded kind (a quiet deploy decision included), not detached, under the bridge.
+    Which conversation it is doesn't matter (docs/architecture/dev-jobs.md "Who can request a job action")."""
     return turn.kind_of(quiet=True) is None and not turn.detached() and in_bridge_turn()
+
+
+def bridge_caller():
+    """The chat bridge's own main process ran sudo (its Retry, Sync or stop taps), not one of its turns."""
+    return turn.sudo_caller() == turn.bridge_main_pid()
+
+
+def job_requester(kind, req):
+    """Who asks root to sign a new job: "grant" (a Subscription's event turn; review_grant checks every field),
+    "bridge" (its own Retry or Sync tap) or "owner" (a live owner chat turn). Refused for anything else.
+    kind: turn.kind_of(quiet=True)."""
+    if kind == grants.SUB_KIND:
+        return "grant"
+    if kind is None and (req.get("retry_of") or req.get("sync")) and bridge_caller():
+        return "bridge"
+    if owner_chat_turn():
+        return "owner"
+    signed.refuse_for(kind, "job", "queuing a dev job")
+    raise Refused("only the owner's chat turn can start or continue a job")
 
 
 def sub_subject(kept):
@@ -319,14 +340,8 @@ def cmd_sign(what, stdin, now):
         out = cmd_sign_sub(req, kind, now)
     else:
         trace.trace(job=job_id_of(req))
-        # Only the bridge itself queues Retry and Sync taps. The grant below still checks
-        # every field of an automatic review. All other starts need a live owner turn.
-        bridge_tap = (kind is None and (req.get("retry_of") or req.get("sync"))
-                      and turn.sudo_caller() == turn.bridge_main_pid())
-        if kind != grants.SUB_KIND and not bridge_tap and (kind is not None or not in_bridge_turn()):
-            signed.refuse_for(kind, "job", "queuing a dev job")
-            raise Refused("only the owner's chat turn can start or continue a job")
-        out = sign_review(req, kind, now) if kind == grants.SUB_KIND else signed.sign_job(load_key(), req, kind, now)
+        requester = job_requester(kind, req)
+        out = sign_review(req, kind, now) if requester == "grant" else signed.sign_job(load_key(), req, kind, now)
         files.ensure_dir(SECRETS_DIR)
         with approval.Lock(CHECKED_LOCK):
             prune_kept_jobs(now)
@@ -334,7 +349,7 @@ def cmd_sign(what, stdin, now):
                 source = read_kept_job(req["owner_continue"])
                 # A manual review may supply the owner's task. Never inherit a grant's fixed brief,
                 # even if expected_head was removed from the agent-owned job record.
-                if not owner_chat_turn() or not source or source.get("expected_head") or source.get("sync"):
+                if requester != "owner" or not source or source.get("expected_head") or source.get("sync"):
                     raise Refused("cannot verify the original job. Check the PR and specify a new task")
                 prior = source.get("continues") or {}
                 target = req.get("continues") if isinstance(req.get("continues"), dict) else {}
@@ -676,7 +691,7 @@ def cmd_control_job(stdin, now, *, take):
     rounds = req.get("rounds")
     if take:
         require_job_worker()
-    elif not (rounds == "stop" and turn.sudo_caller() == turn.bridge_main_pid()) and not owner_chat_turn():
+    elif not (rounds == "stop" and bridge_caller()) and not owner_chat_turn():
         raise Refused("only the owner's chat turn can change a job")
     jid = job_id_of(req)
     trace.trace(job=jid)

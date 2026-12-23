@@ -635,6 +635,43 @@ Review-only gets exactly one review. A completed review uses one round. Approval
   even with budget left. Standalone Sync and review-only jobs keep their usual limits.
   Traces record job IDs, counts and outcomes without task or review text.
 
+#### Who can request a job action
+
+Root decides in `ra-turn` from its own turn record and the sudo caller, never from the environment,
+the job file, a Feed, PR text or a flag in the request. `job_requester()` decides who may have a new job signed
+(`sign job`). `owner_chat_turn()` and `bridge_caller()` decide who may change a job (`control job`).
+`require_job_worker()` covers the worker's own verbs. `agent-dev` refuses recorded unattended turns early with
+a matching message. Root still decides every request.
+
+| Origin | Start | Continue | Stop | Rounds | Status |
+|---|---|---|---|---|---|
+| Owner chat turn | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Scheduled, follow-up, check-in | ✗ | ✗ | ✗ | ✗ | ✓ |
+| Decision, mail, peer mail | ✗ | ✗ | ✗ | ✗ | ✓ |
+| Failed-job investigation | ✗ | ✗ | ✗ | ✗ | ✓ |
+| Subscription event | review only | ✗ | ✗ | ✗ | — |
+| Bridge tap | Retry, Sync | ✗ | stop | ✗ | — |
+| Jobs worker | ✗ | handoff | ✗ | ✗ | — |
+| Outside a chat turn | ✗ | ✗ | ✗ | ✗ | ✓ |
+
+- **Owner chat turn:** any live owner chat turn, in any conversation, Subscription or none. A quiet deploy
+  decision turn doesn't count. Detached processes don't count either. Target, task, repository, round, lease and
+  signature checks still apply. "Continue" covers `agent-dev continue ID` and `start --continue PR_OR_BRANCH`.
+- **Unattended turns** (scheduled tasks, follow-ups, check-ins, deploy decisions, the owner's forwarded mail,
+  correspondent mail, failed-job investigations): no job action, even when the task holds a grant.
+- **Subscription event:** only the fixed review-only request for the bound PR and the eligible head, once per
+  head, under the verified `pr.review` grant (`signed.review_grant`). It never supplies a task for a
+  continuation.
+- **Bridge tap:** the bridge's own main process, not a turn, acting on the owner's Retry or Sync button or stop
+  command. It can sign a Retry (`retry_of`, rebuilt from root's copy after `verify job`) or a Sync (`sync`), and
+  request a plain stop. Nothing else.
+- **Jobs worker:** `continue job` (a lease handoff or conflict continuation of a checked job, with the signed task,
+  checkout and settings), `check job`, `take job` and `boundary job`. It can't start a job or request a control.
+- **Outside a chat turn:** a dev job, a Remote Control session or any process not under a bridge turn.
+- **Status** (`agent-dev status`, `list`, `show`) is read-only and works from any turn that has tools.
+- Every refusal writes its trace and Activity event with fixed reason codes, no request text.
+  Tests: `tests/test_dev_job_authorization.py`.
+
 #### Read-only turns
 
 `RA_TASK_KIND` lives in the agent's own environment (`env -u` drops it), and the chat bridge runs as the agent
