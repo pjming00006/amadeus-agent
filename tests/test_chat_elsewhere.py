@@ -246,6 +246,21 @@ class BridgeTest(Base):
                                                          "seen": self.now}}))
         self.addCleanup(chat_titles.STATE.unlink)
 
+    def test_direct_app_writes_show_only_names_and_results_in_other_conversations(self):
+        for verb, outcome in (("create", "done"), ("disable", "failed")):
+            self.record("app", verb, outcome, "write-" + verb, "agent", "Private text",
+                        {"app": "demo", "conv": "0a0b0c0d", "chat": GROUP})
+        self.record("app", "pin", "done", "p1", "system", "Private pin")
+        self.tick()
+        text = self.say("what's new?").splitlines()[0]
+        self.assertIn("app demo create done", text)
+        self.assertIn("app demo disable failed", text)
+        self.assertNotIn("Private", text)
+        self.assertNotIn("write-", text)
+        self.assertNotIn("p1", text)
+        items = ce.stored(cd.DONE)
+        self.assertFalse(ce.digest(items, GROUP, "0a0b0c0d", self.now - 60, "UTC", self.now)[0])
+
     def test_a_task_confirmed_in_a_group_shows_once_in_the_private_chat(self):
         self.record("task", "create", "proposed", "t9a1", "agent", "Remind me", None, env=GROUP_ENV)
         self.record("task", "confirm", "confirmed", "t9a1", "owner")

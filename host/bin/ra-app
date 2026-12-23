@@ -8,7 +8,8 @@ reading those secrets or running code the owner hasn't approved.
                                        Discard); --summary (up to 3, one plain line each): the agent's words on
                                        what changed, shown on the card as such (not checked)
   sudo ra-app APP VERB [OPTIONS]       run one of the manifest's verbs:
-                                         read verbs run at once and print their (redacted) output;
+                                         read and write verbs run immediately. For writes, pass a UTF-8
+                                         JSON array of options on stdin or with --file /tmp/ra-VERB.XXXXXXXXXX
                                          approve verbs run their dry run, then wait for the owner's tap
                                          in Telegram before the apply step runs with the dry run's code
   sudo ra-app --notify-agent APP ...   (update or an approve verb) the chat bridge starts a turn in the asking
@@ -55,7 +56,7 @@ full values, JSON string leaves and long lines of multi-line secrets).
 
 Network. Without an "egress" key a run reaches any host (only the metadata endpoint is blocked). With
 `"egress": ["api.example.com", "*.example.org", ...]` (exact lowercase hostnames, or "*." for subdomains) its runs
-(read verbs, dry runs, applies; not the venv build, which needs PyPI) have no direct network at all: their own
+(reads, writes, dry runs, applies; not the venv build, which needs PyPI) have no direct network at all: their own
 network namespace, IPAddressDeny=any except localhost. Their one way out is sandbox_net's CONNECT proxy (ra-sandbox's,
 copied into ra_common by agentctl install) with that list as its allowlist, served by a child of ra-app running as
 `nobody` on a Unix socket only the app user can open, relayed to 127.0.0.1:3128 inside the run; HTTPS_PROXY /
@@ -355,6 +356,12 @@ def record_activity(event, extra):
     app, sha = extra.get("app") or "", str(extra.get("sha") or "")[:12]
     subject = (f"update {app} to {sha}" if extra.get("type") == "update" or event == "pinned"
                else " ".join(x for x in (app, extra.get("verb") or "") if x))
+    if event in ("changed", "change-failed", "change-refused"):
+        # Direct writes have no proposal to carry the conversation. Give each run its own
+        # activity ID so the Feed can distinguish two calls within the same second.
+        activity.from_audit("app", event, extra, "write-" + secrets.token_hex(6), subject,
+                            {"app": app, **activity.origin()}, "ra-app", actor="agent")
+        return
     activity.from_audit("app", event, extra, extra.get("request"), subject,
                         {"exit": extra.get("exit"), "type": extra.get("type"), "notify": extra.get("notify")}, "ra-app")
 
@@ -508,7 +515,9 @@ def app_settings():
 def resolve_settings(m):
     """Only a declared deployment setting can select a repository or a single HTTPS destination."""
     required = m["requires"]
-    check_keys(required, ("repo", "host"), ("repo",), "requires")
+    check_keys(required, ("repo", "host", "origin"), ("repo",), "requires")
+    if "host" in required and "origin" in required:
+        raise ManifestError("Choose one destination setting.")
     if any(not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", key) for key in required.values()):
         raise ManifestError("Expected agent_settings keys in requires.")
     app, repo_key = m["app"], required["repo"]
@@ -516,25 +525,35 @@ def resolve_settings(m):
         raise ManifestError(f"{app} requires the {{{repo_key}}} placeholder.")
     settings = app_settings()
     if any(settings.get(k, "") == "" for k in required.values()):
-        keys = f"{repo_key} and {required['host']} in agent_settings" if "host" in required else f"agent_settings.{repo_key}"
+        keys = " and ".join(required.values()) + " in agent_settings" if len(required) > 1 else f"agent_settings.{repo_key}"
         raise AppDisabled(f"To enable {app}, set {keys} and deploy.")
     repo = settings[repo_key]
     if (not isinstance(repo, str) or not re.match(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/", repo)
             or repo.lower().endswith(("/.", ".git"))):
         raise ManifestError(f"Set {repo_key} to a GitHub owner/name.")
-    if "host" not in required:
+    if "host" not in required and "origin" not in required:
         return dict(m, repo=repo)
 
-    key = required["host"]
-    host = settings[key]
+    origin = "origin" in required
+    key = required["origin" if origin else "host"]
+    value = settings[key]
+    host = value.removeprefix("https://") if origin and isinstance(value, str) else value
     if (not isinstance(host, str) or len(host) > 253 or "*" in host or not sandbox_net.ALLOW_PATTERN.fullmatch(host)
-            or not host.rpartition(".")[2].isalpha()):
+            or not host.rpartition(".")[2].isalpha() or (origin and host == value)):
+        if origin:
+            raise ManifestError(f"Set {key} to an exact HTTPS origin like https://www.example.test.")
         raise ManifestError(f"Set {key} to one lowercase Worker hostname without a scheme, port or path.")
     placeholder, env = "{" + key + "}", m.get("env")
-    var = m["fixed"]["host_env"]
+    if origin:
+        matches = [k for k in env if env[k] == {"value": placeholder}] if isinstance(env, dict) else []
+        if len(matches) != 1:
+            raise ManifestError(f"{app} requires {placeholder} in one environment variable.")
+        var = matches[0]
+    else:
+        var = m["fixed"]["host_env"]
     if (m.get("egress") != [placeholder] or not isinstance(env, dict) or env.get(var) != {"value": placeholder}):
         raise ManifestError(f"{app} requires {placeholder} for both {var} and egress.")
-    return dict(m, repo=repo, egress=[host], env={**env, var: {"value": host}})
+    return dict(m, repo=repo, egress=[host], env={**env, var: {"value": value}})
 
 
 def manifest_digest(value):
@@ -743,8 +762,8 @@ def validate_manifest(m, name):
         check_keys(v, ("kind", "description", "argv", "options", "dry_run", "code", "inputs", "summary"),
                    ("kind", "argv"), f"verb {vname}")
         kind = v["kind"]
-        if kind not in ("read", "approve"):
-            raise ManifestError(f"verb {vname}: kind must be read or approve")
+        if kind not in ("read", "write", "approve"):
+            raise ManifestError(f"verb {vname}: kind must be read, write or approve")
         opts = v.get("options") or {}
         if not isinstance(opts, dict):
             raise ManifestError(f"verb {vname}: options must be an object")
@@ -773,6 +792,8 @@ def validate_manifest(m, name):
         bind_commands(out, m["fixed"], m.get("legacy_fixed_sha256"))
     elif "requires" in m:
         out["pin_repo"] = True
+        if "origin" in m["requires"]:
+            out["origin"] = "https://" + out["egress"][0]
     return out
 
 
@@ -869,10 +890,16 @@ def parse_options(m, verb, args):
     if verb not in m["verbs"]:
         raise Refused(f"{m['app']} has no verb {verb!r} (verbs: {', '.join(m['verbs'])}; built-ins: "
                       "status, update, put-file)")
-    return allowed_options(m["verbs"][verb]["options"], verb, args)
+    spec = m["verbs"][verb]
+    if spec["kind"] == "write":
+        try:
+            return allowed_options(spec["options"], verb, args, private=True)
+        except Refused:
+            raise Refused(f"Invalid {verb} options.") from None
+    return allowed_options(spec["options"], verb, args)
 
 
-def allowed_options(opts, verb, args):
+def allowed_options(opts, verb, args, *, private=False):
     got = {}
     i = 0
     while i < len(args):
@@ -893,12 +920,15 @@ def allowed_options(opts, verb, args):
                 if i >= len(args):
                     raise Refused(f"{verb}: {name} needs a value")
                 value = args[i]
-            if not re.fullmatch(opts[name], value) or "\0" in value or "$" in value or len(value) > 200:
+            if (len(value) > (256 if private else 200) or "\0" in value or (not private and "$" in value)
+                    or not re.fullmatch(opts[name], value)):
                 raise Refused(f"{verb}: {name} {value!r} doesn't match {opts[name]}")
             got[name] = value
         i += 1
     out = []
     for name in opts:
+        if private and opts[name] is not True and name not in got:
+            raise Refused(f"{verb}: missing {name}")
         if name in got:
             out += [name] if got[name] is None else [name, got[name]]
     return out
@@ -1273,7 +1303,7 @@ def load_state(app):
 def pinned_state(m):
     """Changing the configured repo or destination needs approval even for the same SHA."""
     st = load_state(m["app"])
-    if st.get("control") != m.get("control"):
+    if st.get("control") != m.get("control") or st.get("origin") != m.get("origin"):
         return {}
     if m.get("pin_repo") and st.get("repo") != m["repo"]:
         return {}
@@ -1286,9 +1316,9 @@ def save_state(app, st):
 
 
 def secret_path(m, name):
-    # A newly configured Worker or repo must never inherit the previous destination's bearer.
-    if "control" in m:
-        target = f"{m['repo']} {m['control']['worker']}"
+    # A newly configured destination or repo must never inherit the previous bearer.
+    if "control" in m or "origin" in m:
+        target = f"{m['repo']} {m.get('origin') or m['control']['worker']}"
         name += "." + hashlib.sha256(target.encode()).hexdigest()
     return os.path.join(secret_dir(m["app"]), name)
 
@@ -1513,7 +1543,13 @@ def execute(spec):
     write_private(env_file, env_file_text(spec["env"]))
     done = False
     try:
-        p = subprocess.run(sandbox_argv(spec, env_file, unit), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stdin = {"stdin": subprocess.DEVNULL}
+        if spec.get("private_argv"):
+            # Keep private fields out of the unit command and relay shell. Only the app gets them as argv.
+            stdin = {"input": json.dumps(spec["argv"]).encode()}
+            launch = "import json,os,sys; a=json.load(sys.stdin); os.execv(a[0],a)"
+            spec = dict(spec, argv=["/usr/bin/python3", "-I", "-c", launch])
+        p = subprocess.run(sandbox_argv(spec, env_file, unit), **stdin, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=spec["timeout"] + 60)
         done = True
         return p.returncode, p.stdout
@@ -1706,7 +1742,8 @@ class Egress:
                 try:
                     os.close(ev_r)
                     os.close(ctl_w)
-                    proxy_child(listener, self.m["egress"], (uid, gid), ev_w, ctl_r, https_only="control" in self.m)
+                    proxy_child(listener, self.m["egress"], (uid, gid), ev_w, ctl_r,
+                                https_only="control" in self.m or "origin" in self.m)
                 except BaseException:  # noqa: BLE001
                     code = 1
                 os._exit(code)
@@ -1840,7 +1877,7 @@ def record_run(app, **entry):
 
 
 def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
-    """One run of a verb's argv (phase "read" / "apply") or dry run ("dry-run") from the pinned commit, as the
+    """One run of a verb's argv (phase "read", "write" or "apply") or dry run ("dry-run") from the pinned commit, as the
     app user, with its secrets. The pinned commit and the verb's input files are read under the app's run lock
     (put-file and pinning wait for it), so what is checked is what runs. For an apply, compare the approved
     request (expect) with the actual pin, inputs and control configuration.
@@ -1895,6 +1932,8 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             env = app_env(m, run, secret_bytes, st["python"])
             spec = {"app": app, "user": m["user"], "kind": "run", "argv": argv, "env": env,
                     "cwd": os.path.join(run, "src"), "writable": [run, data_dir(app)], "timeout": m["timeout"]}
+            if phase == "write":
+                spec["private_argv"] = True
             if m["egress"] is not None:
                 egress = Egress(m, ident)
                 env.update(proxy_env())
@@ -1908,7 +1947,7 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             finally:
                 if egress is not None:
                     egress.stop()
-                    if private_page:
+                    if private_page or phase == "write":
                         trace(egress_allowed=egress.counts["allowed"], egress_refused=egress.counts["refused"])
                     else:
                         trace(**egress.trace_meta())  # refusals are traced even when the run was stopped
@@ -2003,20 +2042,24 @@ def private_page_ok(out, rule, extra):
     return all(row.startswith("{") and row.endswith("}") for row in lines)
 
 
-def private_input(app, verb, args, stdin):
-    """sudo logs argv before dispatch. Only accept selectors inside private input."""
+def private_input(app, verb, args, stdin, *, write_options=None):
+    """sudo logs argv before dispatch. Keep selectors and write options inside private input."""
+    write = write_options is not None
+    limit = 4096 if write else 127
     if args:
         # One plain command even in sandboxes that disallow shell redirection.
         if len(args) != 2 or args[0] != "--file" or not re.fullmatch(rf"/tmp/ra-{re.escape(verb)}\.[A-Za-z0-9]{{10}}", args[1]):
-            raise Refused(f"Use private input for {verb} selectors. See {app} status.")
+            raise Refused(f"Use private input for {verb}. See {app} status.")
         try:
-            line = read_as_caller(args[1], 127)
+            line = read_as_caller(args[1], limit, private=write)
         except (OSError, Refused):
             raise Refused(f"Could not read private {verb} input.") from None
         if not line:
             raise Refused(f"Empty {verb} input file.")
+    elif write_options:
+        line = b"" if stdin.isatty() else stdin.read(limit + 1)
     else:
-        # A no-argument list must also work with an open, idle input pipe.
+        # A verb with no required input must also work with an open, idle input pipe.
         if stdin.isatty():
             return []
         try:
@@ -2024,16 +2067,30 @@ def private_input(app, verb, args, stdin):
                 return []
         except io.UnsupportedOperation:  # in-memory stream
             pass
-        line = stdin.read1(128)
-    if len(line) == 128 or not line.isascii():
+        line = stdin.read1(limit + 1)
+        if not line:
+            return []
+    if len(line) > limit:
+        raise Refused(f"Invalid {verb} options.")
+    if write:
+        try:
+            fields = json.loads(line.decode("utf-8"))
+            if isinstance(fields, list) and all(isinstance(s, str) for s in fields):
+                "".join(fields).encode("utf-8")  # JSON escapes can represent lone surrogates.
+                return fields
+        except (ValueError, RecursionError):
+            pass
+        raise Refused(f"Invalid {verb} options. Supply a UTF-8 JSON array of strings.")
+    if not line.isascii():
         raise Refused(f"Invalid {verb} options.")
     return line.removesuffix(b"\n").decode("ascii").split(" ") if line else []
 
 
-def cmd_read(m, verb, args):
+def cmd_direct(m, verb, args):
     extra = parse_options(m, verb, args)
-    trace(app=m["app"], verb=verb, kind="read")
-    rc, text, _ = run_app(m, verb, extra, "read")
+    kind = m["verbs"][verb]["kind"]
+    trace(app=m["app"], verb=verb, kind=kind)
+    rc, text, _ = run_app(m, verb, extra, kind)
     if command(m, verb).get("mode") == "private":
         if rc:
             print(f"ra-app: {verb.capitalize()} read failed. No complete page was returned.", file=sys.stderr)
@@ -2062,12 +2119,15 @@ def caller_ident():
     return None if ids is None or ids[0] == 0 else ids
 
 
-def child_read_caller(p, limit):
-    """As the sudo caller: a regular file it can read itself (symlinks followed with its own rights; O_NONBLOCK
-    so a FIFO can't hang), at most limit + 1 bytes, base64."""
-    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+def child_read_caller(p, limit, private):
+    """Read a regular file as the sudo caller, at most limit + 1 bytes, base64.
+    Private input also requires caller ownership, no symlinks and no group or other access."""
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC | (os.O_NOFOLLOW if private else 0))
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if private and (st.st_uid != os.geteuid() or st.st_mode & 0o077):
+            raise OSError("Expected a private file owned by the caller.")
+        if not stat.S_ISREG(st.st_mode):
             raise OSError(f"{p!r} isn't a regular file")
         os.set_blocking(fd, True)
         chunks, n = [], 0
@@ -2082,13 +2142,13 @@ def child_read_caller(p, limit):
         os.close(fd)
 
 
-def read_as_caller(p, limit):
+def read_as_caller(p, limit, *, private=False):
     """--file PATH: read with the caller's own permissions, never root's (like ra-email --body-file)."""
     ident = caller_ident()
     if ident is None:
-        return base64.b64decode(child_read_caller(p, limit))
+        return base64.b64decode(child_read_caller(p, limit, private))
     try:
-        return base64.b64decode(as_app(ident, child_read_caller, p, limit))
+        return base64.b64decode(as_app(ident, child_read_caller, p, limit, private))
     except Failed as e:
         raise Refused(f"can't read {p!r} as you: {str(e).removeprefix('as the app user: ')}") from None
 
@@ -2209,6 +2269,8 @@ def render_update(meta):
              "Facts the system checked:", *[f"⚠️ {w}" for w in meta["warnings"]]]
     if "control" in meta:
         lines.append(f"Worker: {meta['control']['worker']}")
+    if "origin" in meta:
+        lines.append(f"Origin: {meta['origin']}")
     if not meta["old"]:
         lines.append("First version: nothing is pinned yet")
     n = meta["files"]
@@ -2534,7 +2596,7 @@ def cmd_update(m, summary=()):
         for r in pending_requests():
             if (r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old
                     and r.get("repo") == m["repo"] and r.get("branch") == m["branch"]
-                    and r.get("control") == m.get("control")):
+                    and r.get("control") == m.get("control") and r.get("origin") == m.get("origin")):
                 return 0, (f"request {r['id']} for {sha[:12]} is already waiting for the owner in Telegram "
                            f"(expires {local(r['expires'], r.get('tz'))}). To change its summary, --discard it "
                            "and run update again.")
@@ -2570,6 +2632,8 @@ def cmd_update(m, summary=()):
                 "others": others, "count": count, "files": files_n, "added": added, "removed": removed, "url": url}
         if "control" in m:
             meta["control"] = m["control"]
+        if "origin" in m:
+            meta["origin"] = m["origin"]
         if summary:
             meta["summary"] = summary
         trace(prs=total if kind == "pr" else 0, commits=count, watched=len(watched), warnings=len(warnings))
@@ -2702,7 +2766,7 @@ def pin(meta, by):
     app = m["app"]
     if m["repo"] != meta["repo"] or m["branch"] != meta["branch"]:
         raise Refused(f"{app}'s manifest now names another repo or branch; run update again")
-    if m.get("control") != meta.get("control"):
+    if m.get("control") != meta.get("control") or m.get("origin") != meta.get("origin"):
         raise Refused(m["fixed"]["update_error"] if "fixed" in m else "The app settings changed. Run update again.")
     with Lock(f"repo-{app}"):
         st = pinned_state(m)
@@ -2718,6 +2782,8 @@ def pin(meta, by):
             new["repo"] = m["repo"]
         if "control" in m:
             new["control"] = m["control"]
+        if "origin" in m:
+            new["origin"] = m["origin"]
         with Lock(f"run-{app}"):  # not while a run is between reading the pin and starting
             save_state(app, new)
             prune_venvs(app, {key})
@@ -2953,7 +3019,12 @@ def last_runs(app, n=RUNS_SHOWN):
 
 
 def private_usage(m):
-    return [rule["usage"] for rule in m.get("fixed", {}).get("commands", {}).values() if rule["mode"] == "private"]
+    lines = [rule["usage"] for rule in m.get("fixed", {}).get("commands", {}).values() if rule["mode"] == "private"]
+    for verb, spec in m["verbs"].items():
+        if spec["kind"] == "write" and spec["options"]:
+            lines.append(f"sudo ra-app {m['app']} {verb} --file PATH (or JSON array on stdin). "
+                         f"Use mktemp /tmp/ra-{verb}.XXXXXXXXXX. Private options: {', '.join(spec['options'])}.")
+    return lines
 
 
 def cmd_status(m):
@@ -2980,8 +3051,8 @@ def cmd_status(m):
                                 "only " + (", ".join(m["egress"]) or "nothing") + " (through ra-app's proxy)"))
     verbs = []
     for verb, spec in m["verbs"].items():
-        if command(m, verb).get("mode") == "private":
-            verbs.append(f"{verb} (read, private input only)")
+        if command(m, verb).get("mode") == "private" or (spec["kind"] == "write" and spec["options"]):
+            verbs.append(f"{verb} ({spec['kind']}, private input only)")
         else:
             options = " ".join(spec["options"])
             verbs.append(f"{verb} ({spec['kind']}" + (f"; {options}" if options else "") + ")")
@@ -3191,11 +3262,14 @@ def dispatch(argv, stdin, manifest=None):
         if "control" in m:
             raise Refused(f"{first} takes no input files.")
         return cmd_put_file(m, args, stdin)
-    if verb in m["verbs"] and m["verbs"][verb]["kind"] == "approve":
+    spec = m["verbs"].get(verb, {})
+    if spec.get("kind") == "approve":
         return cmd_approve_verb(m, verb, args)
-    if command(m, verb).get("mode") == "private":
+    if spec.get("kind") == "write":
+        args = private_input(first, verb, args, stdin, write_options=spec["options"])
+    elif command(m, verb).get("mode") == "private":
         args = private_input(first, verb, args, stdin)
-    return cmd_read(m, verb, args)
+    return cmd_direct(m, verb, args)
 
 
 def trace_command(argv):
@@ -3232,9 +3306,10 @@ def run(argv, stdin=None):
     # never upload pieces, nor an update's --summary text (it's in the request; logs keep metadata)
     masked = ["[summary]" if i and argv[i - 1] == "--summary" else a for i, a in enumerate(argv)]
     safe_args = [a for a in masked if not B64.fullmatch(a) or len(a) < 40][:12]
-    # Only log known names for fixed commands, even on private input errors. If loading
+    # Only log known names for fixed commands and writes, even on private input errors. If loading
     # fails (including detached modules), assume arguments may contain private selectors.
     manifest = problem = None
+    write = None
     if argv and not argv[0].startswith("-"):
         try:
             manifest = load_manifest(argv[0])
@@ -3242,7 +3317,11 @@ def run(argv, stdin=None):
             problem = Failed("Cannot read the app manifest.") if isinstance(e, OSError) else e
             safe_args = argv[:1] if APP_NAME.fullmatch(argv[0]) else []
         else:
-            if "fixed" in manifest:
+            if len(argv) > 1 and manifest["verbs"].get(argv[1], {}).get("kind") == "write":
+                safe_args = argv[:2]
+                write = {"app": argv[0], "verb": argv[1], "action": argv[1]}
+                trace(app=argv[0], verb=argv[1], kind="write")
+            elif "fixed" in manifest:
                 known = BUILTIN_VERBS | manifest["verbs"].keys()
                 safe_args = argv[:2] if len(argv) > 1 and argv[1] in known else argv[:1]
                 if len(safe_args) == 2 and command(manifest, argv[1]).get("mode") == "private":
@@ -3262,15 +3341,29 @@ def run(argv, stdin=None):
             raise problem
         result = dispatch(argv, stdin, manifest)
     except Refused as e:
-        outcome("refused", args=safe_args, reason=str(e)[:300])
+        if write:
+            outcome("change-refused", **write)
+        else:
+            outcome("refused", args=safe_args, reason=str(e)[:300])
         raise
     except Failed as e:
-        outcome("failed", args=safe_args, error=str(e)[:300])
+        if write:
+            outcome("change-failed", **write)
+        else:
+            outcome("failed", args=safe_args, error=str(e)[:300])
         raise
+    except OSError:
+        if not write:
+            raise
+        outcome("change-failed", **write)
+        raise Failed("Could not verify the write. Check the result before retrying.") from None
     if isinstance(result, int):
         return result
     code, text = result
-    outcome("ok" if code == 0 else "exit", args=safe_args, code=code)
+    if write:
+        outcome("changed" if code == 0 else "change-failed", **write)
+    else:
+        outcome("ok" if code == 0 else "exit", args=safe_args, code=code)
     if text:
         print(text)
     return code

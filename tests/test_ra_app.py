@@ -240,6 +240,12 @@ class ManifestTest(unittest.TestCase):
         self.assertIsNone(m["egress"], "no egress key: network as before")
         self.assertEqual(m["watch"], [])
 
+    def test_write_verb(self):
+        m = ra.validate_manifest(mutate(verbs__show__kind="write"), "demo")
+        self.assertEqual(m["verbs"]["show"]["kind"], "write")
+        self.assertEqual(ra.parse_options(m, "show", ["--rotate", "--month", "2026-03"]),
+                         ["--month", "2026-03", "--rotate"])
+
     def test_egress_and_watch(self):
         m = ra.validate_manifest(mutate(egress=["api.example.com", "*.example.org"],
                                         watch=["pkg/", "requirements.txt"]), "demo")
@@ -282,7 +288,9 @@ class ManifestTest(unittest.TestCase):
             "bad regex": mutate(verbs__show__options={"--month": "("}),
             "option name": mutate(verbs__show__options={"-m": "x"}),
             "builtin verb": mutate(verbs={"update": MANIFEST["verbs"]["show"]}),
-            "verb kind": mutate(verbs__show__kind="write"),
+            "verb kind": mutate(verbs__show__kind="unknown"),
+            "approval fields on write": mutate(verbs__show__kind="write", verbs__show__code="(abc)"),
+            "code in write argv": mutate(verbs__show__kind="write", verbs__show__argv=["{python}", "{code}"]),
             "dry run on read": mutate(verbs__show__dry_run=["{python}"]),
             "undeclared secret": mutate(env__X={"secret": "nope"}),
             "unused secret": mutate(secrets__EXTRA={}),
@@ -380,6 +388,21 @@ class RedactionTest(unittest.TestCase):
 
 
 class SandboxTest(unittest.TestCase):
+    def test_write_options_reach_only_the_app(self):
+        label = "Example $HOME '東京'"
+        spec = {"app": "demo", "user": "ra-app-demo", "cwd": "/", "writable": [], "timeout": 60, "env": {},
+                "private_argv": True, "argv": [sys.executable, "-I", "-c", "import sys; print(sys.argv[1])", label]}
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(ra, "SECRETS_DIR", tmp),
+              mock.patch.object(ra, "is_root", return_value=True), mock.patch.object(ra.shutil, "which", return_value="ok"),
+              mock.patch.object(ra.subprocess, "run") as run):
+            ra.execute(spec)
+        command, = run.call_args.args
+        self.assertNotIn(label, " ".join(command))
+        launcher = command[command.index("--") + 1:]
+        result = subprocess.run([sys.executable, *launcher[1:]], input=run.call_args.kwargs["input"],
+                                capture_output=True, check=True)
+        self.assertEqual(result.stdout.decode(), label + "\n")
+
     def test_no_secret_in_argv(self):
         spec = {"app": "demo", "user": "ra-app-demo", "argv": ["/v/bin/python", "app.py"], "cwd": "/r/src",
                 "writable": ["/r", "/d"], "timeout": 60, "env": {"DEMO_TOKEN": TOKEN}}
@@ -665,6 +688,77 @@ class Base(unittest.TestCase):
         code, res, err = self.approve(self.token(self.proposals()[-1]))
         self.assertEqual(code, 0, res)
         return res
+
+
+class WriteTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.set_manifest(mutate(verbs__change={"kind": "write", "argv": ["{python}", "app.py", "change"],
+                                                 "options": {"--label": ".{1,40}", "--count": "[1-9]"}}))
+
+    def test_write_without_options_refuses_unexpected_input(self):
+        self.set_manifest(mutate(verbs__change={"kind": "write", "argv": ["{python}", "app.py", "change"]}))
+        with mock.patch.object(ra, "run_app", return_value=(0, "done", {})) as run:
+            self.assertEqual(self.main("demo", "change", stdin=b'["--unknown"]')[0], 3)
+            self.assertIn("done", self.ok("demo", "change"))
+            run.assert_called_once_with(self.m, "change", [], "write")
+
+    def test_private_options_and_events(self):
+        label = "東京 Private Example $5"
+        fields = ["--count", "3", "--label", label]
+        data = json.dumps(fields, ensure_ascii=False).encode()
+        traces = self.tmp / "actions"
+        args = ["demo", "change"]
+        results = [(0, "done", {}), (1, "", {}), ra.Failed("offline"), OSError(label)]
+        with (mock.patch.object(ra, "run_app", side_effect=results) as run,
+              mock.patch.object(ra.activity, "write_local") as record, mock.patch.object(ra.files, "journal") as journal,
+              mock.patch("ra_common.trace.TRACE_DIR", str(traces)), mock.patch.object(ra.signal, "signal"),
+              mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef", "RA_CONV_ID": "0a0b0c0d"}),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err):
+            for code in (0, 1, 1, 1):
+                with mock.patch.object(ra.sys, "stdin", buffer=io.BytesIO(data)):
+                    self.assertEqual(ra.main(args), code)
+            run.assert_called_with(self.m, "change", ["--label", label, "--count", "3"], "write")
+            self.assertEqual(run.call_count, 4)
+            run.reset_mock(side_effect=True)
+            run.return_value = (0, "done", {})
+            with (mock.patch.object(ra.turn, "read_only", return_value="jobfail"),
+                  mock.patch.object(ra.sys, "stdin", buffer=io.BytesIO(data))):
+                refused = ra.main(args)
+            run.assert_not_called()
+            self.assertEqual(refused, 3)
+        self.assertFalse(self.proposals())
+        activity = [c.args[0] for c in record.call_args_list]
+        self.assertEqual([e["outcome"] for e in activity], ["done", "failed", "failed", "failed", "refused"])
+        self.assertEqual(len({e["request_id"] for e in activity}), len(activity))
+        for e in activity:
+            self.assertEqual((e["source"], e["action"], e["actor"], e["subject"]),
+                             ("app", "change", "agent", "demo change"))
+            self.assertEqual(e["details"]["app"], "demo")
+            self.assertEqual(e["details"]["conv"], "0a0b0c0d")
+            self.assertEqual(e["details"]["trace_id"], "t_0123456789abcdef")
+        events = [json.loads(line) for p in sorted(traces.glob("*.jsonl")) for line in p.read_text().splitlines()]
+        self.assertEqual([e["outcome"] for e in events], ["ok", "error", "error", "error", "refused"])
+        self.assertEqual(events[-1]["reason"], "read_only_turn")
+        for e in events:
+            self.assertEqual(e["trace_id"], "t_0123456789abcdef")
+            self.assertEqual(e["meta"], {"app": "demo", "verb": "change", "kind": "write"})
+        logs = (pathlib.Path(ra.state_root(), "ra-app.log").read_text() + str(record.call_args_list)
+                + str(journal.call_args_list) + str(events) + err.getvalue())
+        self.assertNotIn("Private Example", logs)
+
+    def test_invalid_write_is_private(self):
+        private = "private-value"
+        with mock.patch.object(ra, "run_app") as run:
+            for bad in (b"", b"\xff", b"{}", b'["--label", null]', b'["\\ud800"]', b" " * 4097,
+                        b'["--label","private-value"]', b'["--label","x","--count","private-value"]',
+                        b'["--label","x","--count","1","--label","private-value"]', b'["--private-value"]'):
+                code, out, err = self.main("demo", "change", stdin=bad)
+                self.assertEqual((code, out), (3, ""))
+                self.assertNotIn(private, err)
+            self.assertEqual(self.main("demo", "change", "--label", private)[0], 3)
+            run.assert_not_called()
+        self.assertNotIn(private, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
 
 
 class ModuleTest(Base):

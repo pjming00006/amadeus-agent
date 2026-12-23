@@ -338,7 +338,8 @@ groups. Both default to `on`. Platforms without an adapter get no Feed.
 
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /
   cancelled, deploy result and rollback, email sent / discarded, Drive share done, calendar change approved,
-  repo created, ra-app request approved, dev jobs queued / done / failed, and [Subscription](pr-subscriptions.md)
+  repo created, ra-app request approved, direct app writes done or failed (app and verb only),
+  dev jobs queued / done / failed, and [Subscription](pr-subscriptions.md)
   starts, delivered events and endings, and the latest [owner override](dev-jobs.md#owner-overrides) recorded or
   applied per PR (id and count, never its text), and the latest [outside review](dev-jobs.md#outside-reviews) per PR
   (outcome and count, marked self-reported). Each Subscription appears only outside its own conversation. A queued

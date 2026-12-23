@@ -30,14 +30,17 @@ flowchart LR
   (each variable is exactly one of `secret` (the value), `secret_file` (the path of the injected file), `data`
   (a path in the data dir) or `value`), `files` (secrets placed in the checkout, e.g. `.plaid/items.json`,
   optionally `writeback`), `touch` (empty files such as `.env`), `data_dirs`, `inputs` (files the agent may
-  supply with `put-file`, JSON-checked) and `verbs`. A verb is `read` (runs at once) or `approve` (dry run now,
-  apply after your tap); its argv starts with `{python}` (the app's venv), `{code}` appears only in an approve
+  supply with `put-file`, JSON-checked) and `verbs`. A `read` or `write` verb runs at once.
+  An `approve` verb runs a dry run now and applies after your tap.
+  Each argv starts with `{python}` (the app's venv). `{code}` appears only in an approve
   verb's apply argv, and options are only the declared ones, each value matched by its regex. Variable names
   like `PATH`, `LD_*`, `PYTHON*`, `HTTP(S)_PROXY`, `NO_PROXY` are refused. Unknown keys, unused secrets, `..` or
   `.git` paths fail validation. Optional: `egress` (the only hosts a run may reach, see **Network** below) and
   `watch` (paths whose changes are flagged on an update proposal).
-- **Optional apps.** `requires` maps `repo` and optionally `host` to deployment settings.
+- **Optional apps.** `requires` maps `repo` and optionally `host` or `origin` to deployment settings.
   Each must match the corresponding placeholder. Unset keys skip installation and listing.
+  An HTTPS origin supplies one environment value and its hostname is the sole egress destination
+  (CONNECT on port 443). Both the pin and secret paths depend on the repository and origin.
   A configured repository binds the pin to that repository. With a host, `fixed` binds each
   command to one redacted token and one HTTPS destination. The pin covers the resolved
   manifest, including token assignments. Private readers accept selectors only over stdin
@@ -82,10 +85,11 @@ flowchart LR
   0700, so neither the agent nor other apps can read them. The uid is whatever `useradd` gives; after an instance
   rebuild `ra-app --install` re-owns the app's data and secret files that belong to no user any more
   (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
-- **Network (`egress`).** Without the key a run reaches any host but the metadata endpoint. With
+- **Network (`egress`).** Without the key a run reaches any host but the metadata endpoint.
+  Venv builds have the same access for PyPI. With
   `"egress": ["production.plaid.com", "*.example.org", ...]` (lowercase hostnames; `*.` = any subdomain, never
-  wider; `[]` = no network) every run of the app (read verbs, dry runs, applies; not the venv build, which needs
-  PyPI) gets `PrivateNetwork=yes` (its own namespace: only its own loopback, no route out, so no metadata
+  wider; `[]` = no network), all reads, writes, dry runs and applies get `PrivateNetwork=yes`
+  (their own namespace with only loopback, no route out, so no metadata
   endpoint, VPC or host services), `IPAddressDeny=any` with `IPAddressAllow=localhost`, and an empty read-only
   `/run` (`TemporaryFileSystem=/run:ro`): the network namespace doesn't cover path-named Unix sockets, and
   systemd-resolved's varlink socket or the system D-Bus there would be a way out as DNS lookups. Its one way out:
@@ -110,7 +114,9 @@ flowchart LR
   secret files sit in `run/` during a run, so a venv build takes the app's run lock as well (order repo → run):
   builds and runs never overlap, and a SIGKILLed run's leftover `run/` is removed before a build. systemd-run gets
   `--expand-environment=no` (otherwise `${VAR}` in argv is expanded from the unit's environment, secrets included,
-  into a command line any user can read), and `$` is refused in manifest argv and option values.
+  into a command line any user can read). The runner refuses `$` in manifest argv and public options.
+  [Direct writes](../setup/ra-app.md#direct-writes) pass validated argv over stdin to a Python
+  launcher in the sandbox. It calls `execv` so private values stay out of the unit command.
 - **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
   run's transient unit is stopped, its egress proxy stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
   SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>.run-*` units and removes stale
@@ -161,7 +167,8 @@ flowchart LR
   `approval-failed`; `sudo ra-app --history [N]` / `--status ID` print each request's outcome from it (read-only).
 
 Threat model: a prompt-injected agent can push any code to the app's repo, propose any number of updates and
-dry runs, write the declared input files and read redacted output. It can't make the signature, so nothing it
+dry runs, invoke any declared direct write, write the declared input files and read redacted output.
+It can't make the signature, so nothing it
 pushed runs with the secrets before you approved that commit (review the diff: an approved commit can do
 anything with its own secrets and data), and no apply step runs without your tap on that request. It can't read
 the secrets, the deploy key, the data dir or another app's anything, and can't change a manifest except through

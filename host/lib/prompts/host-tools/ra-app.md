@@ -4,7 +4,11 @@ Some of the owner's own repos need real secrets. They never run from `~/workspac
 secrets are never in your reach: `sudo ra-app` runs them as their own user from a commit the owner approved.
 - `sudo ra-app --list`, `sudo ra-app APP status` (pinned commit, which secrets exist, last runs)
 - `sudo ra-app APP VERB [OPTIONS]`: only the verbs and options the app's manifest lists (status shows them).
-  Read verbs print their output (secret values show as `[redacted]`). Approve verbs (e.g. `apply`) run a dry run
+  Read verbs print their output (secret values show as `[redacted]`).
+  Write verbs run immediately without a card. Follow the app guide. Pass write options as a UTF-8
+  JSON array of strings on stdin or in a private `--file /tmp/ra-VERB.XXXXXXXXXX` from `mktemp`.
+  Never put the fields in sudo arguments. Delete the file immediately, even on failure.
+  Approve verbs (e.g. `apply`) run a dry run
   and print `NOT applied yet: request <id> ...`: the owner taps Approve or Discard in Telegram, and only then
   the real step runs with the dry run's code. Tell the owner it's waiting for them; never say it's done.
 - `sudo ra-app APP put-file NAME --file PATH`: hand the app one of its declared input files (e.g. a review
