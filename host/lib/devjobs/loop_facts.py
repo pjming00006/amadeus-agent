@@ -6,7 +6,9 @@ Producers:
   observe_prs()  the chat bridge, after each pr_sync scan: every PR it saw (the open agent PRs and the subscribed ones)
                  against what it saw last (STATE) -> pr_push (a new head, with the job queued or running on it),
                  pr_ready (draft -> ready, or "opened" when first seen ready), pr_merged, pr_closed. A PR's state moves
-                 on only once its facts are in the log, so a failed write is tried again on the next scan.
+                 on only once its facts are in the log, so a failed write is tried again on the next scan. Also
+                 override_applied, once per override, when the PR body has the line an author adds after applying
+                 the owner overrides (ra_common/overrides.py applied_in; the worker logs a dev job's own).
   job_fact()     the dev-job worker: dev_completed, review_completed (job_progress) and job_pr (record_pr). A failed
                  write waits in this process and is tried again at the job's next step (flush()), and by the worker from verified
                  reports after interruption or a failed terminal write.
@@ -157,10 +159,10 @@ def pr_changes(prev, now):
 
 
 def observe_prs(repo, prs, trace_id, *, busy=None, lookup=None):
-    """Log the facts for every PR of `repo` seen in one scan (prs: [{"number", "head", "draft", "state", "branch"}]).
-    lookup(number) -> the same fields for a PR last seen open that this scan didn't list (it merged or closed), or
-    None. busy(pr) -> the job queued or running on it (a push's "job"). -> {number: [{"id", "kind", "head", "job",
-    "opened"}]}: this scan's facts per PR, written or already in the log. Never raises."""
+    """Log the facts for every PR of `repo` seen in one scan (prs: [{"number", "head", "draft", "state", "branch",
+    "applied"}]). lookup(number) -> the same fields for a PR last seen open that this scan didn't list (it merged or
+    closed), or None. busy(pr) -> the job queued or running on it (a push's "job"). -> {number: [{"id", "kind", "head",
+    "job", "opened"}]}: this scan's facts per PR, written or already in the log. Never raises."""
     found = {}
     try:
         with locked_state() as st:
@@ -192,6 +194,15 @@ def observe_prs(repo, prs, trace_id, *, busy=None, lookup=None):
                         ok = False
                         tracing.write_action("pr_sync", "pr_sync.fact", "error", "root_unavailable", trace_id,
                                              pr=p["number"], event=kind)
+                applied = p.get("applied")
+                if applied:
+                    now["applied"] = applied[0]
+                    if applied[0] != (st["prs"].get(key) or {}).get("applied") and write(
+                            "override_applied", trace_id, repo=repo, pr=p["number"], override=applied[0],
+                            decisions=applied[1]) is None:
+                        ok = False
+                        tracing.write_action("pr_sync", "pr_sync.fact", "error", "root_unavailable", trace_id,
+                                             pr=p["number"], event="override_applied")
                 if ok:
                     st["prs"][key] = dict(now, at=int(datetime.datetime.now().timestamp()))
                 if facts:

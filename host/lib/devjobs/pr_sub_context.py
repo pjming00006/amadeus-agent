@@ -8,6 +8,7 @@ current state: a slower event turn must never roll the board back to an older re
 import host_config
 from board import store
 from devjobs import dev_job_cards, loop_content
+from ra_common import loop_events
 from tracing import tracing
 
 EVENTS = {"subscribed": "subscribed", "push": "new commits", "ready": "ready for review",
@@ -30,7 +31,8 @@ def newest_waiting(sub):
     (lib/devjobs/pr_sub_feed.py). Never raises."""
     from devjobs import pr_sub_feed  # lazily: it imports pr_subscriptions
     try:
-        waiting = pr_sub_feed.pending_of(sub)
+        # An owner override says nothing about where the PR stands, so the board never shows one.
+        waiting = [ev for ev in pr_sub_feed.pending_of(sub) if ev["kind"] not in loop_events.OVERRIDE_FACTS]
     except Exception as e:  # noqa: BLE001 (the board's text only)
         host_config.log(f"Subscription {sub.get('id')}: waiting events not read ({type(e).__name__})")
         waiting = []

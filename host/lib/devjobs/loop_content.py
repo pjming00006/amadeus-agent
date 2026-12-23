@@ -7,6 +7,8 @@ reviews(job)               the latest full review and any merge review after it 
 report(job_id, rnd, head)  one round's full report ({"round", "head", "verdict", "findings", ...}), or None
 step(job_id, rnd, head)    one published step ({"round", "stage", "head", "summary", "check", "check_fix"}) from
                            job["step_reports"] (add_step keeps every published step), or None
+overrides(repo, pr)        the PR's owner overrides from root's record (ra_common/overrides.py): the one reader of
+                           their text, for the jobs' prompts, event turns, the PR comment and agent-dev
 summary(job)               {"outcome", "round", "findings"} of a job's result (codes and counts only)
 
 A job keeps every round's report (a review never drops an earlier round), so a delivery that comes after the
@@ -15,7 +17,7 @@ next round still finds its own. Missing content never blocks anything: report() 
 """
 
 import host_config
-from tracing import tracing
+from tracing import tracing, turn_record
 
 REVIEWS = ("approve", "changes")
 RESULTS = ("approve", "changes", "clean", "needs attention", "failed", "accepted")
@@ -46,6 +48,17 @@ def summary(job):
     findings = last.get("findings")
     return {"outcome": verdict, "round": rnd if type(rnd) is int or rnd == "merge" else None,
             "findings": len(findings) if isinstance(findings, list) else None}
+
+
+def overrides(repo, pr, trace_id=None):
+    """(record or None, problem or None): the PR's owner overrides as root keeps them now."""
+    record, problem, _ = turn_record.verify_override(repo, pr, trace_id=trace_id)
+    if problem:
+        log(f"owner overrides of {repo} #{pr}: not read ({problem})")
+        tracing.write_action("pr_override", "pr_override.read", "error", "root_unavailable",
+                             tracing.valid_trace_id(trace_id), pr=pr)
+        return None, problem
+    return record or None, None
 
 
 def load(job_id):

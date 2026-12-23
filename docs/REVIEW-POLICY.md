@@ -115,6 +115,9 @@ For the matching finding, quote the entire instruction verbatim in `accepted_by_
 checks the wording and the exact line outside fenced blocks and block quotes, then caps the grade
 at `followup` even in a strict review. Keep each open accepted risk in the PR's follow-ups.
 
+When the prompt ends with an `[owner-override]` block, those decisions come after this policy and win over its
+grades ([Owner overrides](architecture/dev-jobs.md#owner-overrides)). Merge conflicts still block.
+
 Use `owner_only_rare` when the rare trigger requires the owner's own action on their host. If a
 third party, web content, email, repo content or another agent can trigger it, report `normal` or
 `rare` as usual.

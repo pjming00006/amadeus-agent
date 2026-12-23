@@ -20,10 +20,11 @@ from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
-from devjobs import dev_job_git, loop_controller, loop_recovery, review_policy
+from devjobs import dev_job_git, loop_controller, loop_recovery, pr_overrides, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
-from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
+from devjobs.dev_job_pr import (EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts,
+                                format_findings, set_aside_texts)
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import apply_control, job_action
 from tracing import tracing, turn_record
@@ -71,6 +72,7 @@ class ReviewSteps:
         task = self.job.get("task") or ""
         if policy:
             rules += policy.prompt(selected, task)
+        overrides = self.owner_overrides()  # every round, manual, granted or merge-only: root's record as it is now
         commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
         full = rnd != "merge"
@@ -97,12 +99,16 @@ class ReviewSteps:
                 ask += "\n\n" + self.load("review_diff", pieces=piece_list(pieces), carried=piece_list(carried),
                                           samples="\n".join(f"- {sample}" for sample in samples) or "None.")
                 pieces.extend(carried)
+            if overrides:  # last, after everything the PR's author wrote (review-rules.md)
+                ask += "\n\n" + pr_overrides.render(overrides)
             result, found, missing = self.review_verdict(where, ask, rules, pieces)
             if full:
                 self.unread_patches = [(piece.patch(), piece.files) for piece in missing]
         result.pop("receipts", None)
         if found and policy:
             policy.apply(result, selected, task, self.note)
+        if found and overrides:
+            review_policy.apply_overrides(result, overrides, self.note)
         coverage = {}
         incomplete = bool(found and missing and result["verdict"] == "approve")
         if full:
@@ -179,6 +185,8 @@ class ReviewSteps:
         reviews = list(self.job.get("review_reports") or [])
         review = {"round": rnd, "head": commit, "verdict": result["verdict"],
                   "findings": finding_texts(result["findings"])}
+        if result.get("set_aside"):
+            review["set_aside"] = set_aside_texts(result["set_aside"])
         # Verification or publication can fail after the reviewer has finished.
         self.job.update(review_published=False, review_commit=commit, open_findings=[],
                         review_reports=[*reviews, dict(review, unpublished=True)])
@@ -312,5 +320,7 @@ def format_review(rnd, result, rounds=MAX_ROUNDS):
         lines.append(f"Diff pieces read: {result['pieces_read']} of {result['pieces_total']}")
     if unread:
         lines.append("Unread files\n" + "\n".join(f"- {path}" for path in unread))
+    if lowered := result.get("blockers_lowered"):
+        lines.append(f"{lowered} blocker{'s' if lowered != 1 else ''} lowered by owner overrides")
     lines.append(format_findings(result))
     return "\n\n".join(lines)

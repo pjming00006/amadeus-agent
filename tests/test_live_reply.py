@@ -1061,7 +1061,7 @@ done
                                          why_not=lambda *_: None, prompt=lambda *a, **kw: "Investigate."))
         self.enterContext(patch.object(tb.job_failures.dev_chat, "get", return_value=None))
         sub = tb.pr_sub_turns
-        kept = {"origin": {"chat_id": "42", "conv_id": "c1"}}
+        kept = {"repo": "r", "origin": {"chat_id": "42", "conv_id": "c1"}}
         event = {"kind": "closed", "trace_id": "t_1234567890abcdef"}
         self.enterContext(patch.object(tb.turn_record, "verify_sub", return_value=(kept, None, False)))
         self.enterContext(patch.multiple(sub.feed, take=lambda *_: ({"id": "sub1"}, event), finish=lambda *_: None))

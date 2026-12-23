@@ -6,7 +6,7 @@ import secrets
 
 from devjobs import pr_subscriptions as core
 from devjobs.dev_job_cards import result_words, review_rounds, short_head
-from devjobs import loop_content
+from devjobs import loop_content, pr_overrides
 from devjobs.dev_job_pr import format_review_reports, format_reviews
 from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA
 from ra_common import grants
@@ -40,6 +40,11 @@ def event_words(ev):
         return "initial changes published"
     if ev["kind"] == "review_completed":
         return f"review {ev['round']} completed" if type(ev.get("round")) is int else "review completed"
+    if ev["kind"] in core.OVERRIDE_EVENTS:
+        n = ev.get("decisions") or 0
+        who = f"job {ev['job']}" if ev.get("job") else "the PR's author"
+        done = "recorded" if ev["kind"] == "override_recorded" else f"applied by {who} (self-reported)"
+        return f"owner override {done}, {n} decision{'s' if n != 1 else ''}"
     if ev["kind"] == "job":
         return f"dev job {ev['job']} {job_words(ev)}"
     if ev["kind"] == "ended":
@@ -98,10 +103,22 @@ def fill(path, values):
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), path.read_text())
 
 
-def context(kept, sub, ev, pr=None, job=None, tag=None):
+def overrides_text(ev, read):
+    """The PR's current owner overrides for the facts block. read: loop_content.overrides()'s answer."""
+    record, problem = read
+    if problem:
+        return "Owner overrides: could not be read just now. Say so if your advice depends on them.\n"
+    note = ""
+    if ev.get("override") and ev["override"] != (record or {}).get("id"):
+        note = f"The owner changed the overrides after {ev['override']}. This is the current list.\n"
+    return f"\n{note}{pr_overrides.render(record)}\n" if record else ""
+
+
+def context(kept, sub, ev, pr=None, job=None, tag=None, overrides=(None, None)):
     """(facts, data, counts) for the event turn: the owner's note,
     repo, PR, event, head, author, compare range and pushes (lib/prompts/pr-subscription-facts.md); the PR's title
-    and description, review findings and job errors as untrusted data (pr-subscription-data.md). pr: the PR as GitHub
+    and description, review findings and job errors as untrusted data (pr-subscription-data.md). overrides: the
+    owner's own decisions, from root's record (loop_content.overrides), so they stand with the facts. pr: the PR as GitHub
     shows it now (its author, title and description), else what the subscription last saw."""
     tag = tag or secrets.token_hex(4)
     pr = pr or {}
@@ -158,16 +175,16 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
                          "EVENT": event_words(ev), "HEAD": head if SHA.fullmatch(head) else "-",
                          "AUTHOR": author if GITHUB_LOGIN.fullmatch(author) else "-",
                          "LINK": compare_link(url, first_old(ev), ev.get("head")), "JOB": job_line,
-                         "PUSHES": pushes_text(ev.get("pushes"))})
+                         "PUSHES": pushes_text(ev.get("pushes")), "OVERRIDES": overrides_text(ev, overrides)})
     data = fill(DATA, {"TITLE": untrusted(str(pr.get("title") or rec.get("title") or "-")[:TITLE_CHARS]),
                        "BODY": untrusted(body or "-"), "TAG": tag})
     return facts, data, counts
 
 
-def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None, *, may_extend=False):
+def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None, *, may_extend=False, overrides=(None, None)):
     """The event turn's prompt (lib/prompts/pr-subscription.md, with context()). may_review: the pr.review choice
     (pr-subscription-review.md); may_extend: the loop.extend choice (pr-subscription-extend.md, with its limit)."""
-    facts, data, counts = context(kept, sub, ev, pr, job, tag)
+    facts, data, counts = context(kept, sub, ev, pr, job, tag, overrides)
     review = (PROMPTS / "pr-subscription-review.md").read_text() if may_review else ""
     extend = fill(PROMPTS / "pr-subscription-extend.md", {"ROUNDS": str(kept.get(grants.EXTEND_ROUNDS))}) \
         if may_extend else ""

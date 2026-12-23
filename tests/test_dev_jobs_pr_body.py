@@ -21,6 +21,7 @@ class FakeRunner:
     patch_pr_body = dj.Runner.patch_pr_body
     refresh_pr_body = dj.Runner.refresh_pr_body
     publish_fix = dj.Runner.publish_fix
+    report_overrides = dj.Runner.report_overrides
 
     def __init__(self):
         self.job, self.notes = JOB, []

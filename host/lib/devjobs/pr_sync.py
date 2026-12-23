@@ -83,6 +83,7 @@ from devjobs.github_auth import GitHubRateLimited
 import host_config  # same directory
 from tracing import tracing
 from chat.notice_format import BUTTON, Detailed, notice, sync_button
+from ra_common import overrides
 from ra_common.text import clip_units, one_line
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-sync.json"
@@ -182,7 +183,8 @@ def changed_files(repo_dir, base_ref, ref):
 
 
 def agent_prs(gh):
-    """The open same-repo agent/* PRs: [{"number", "title", "branch", "url", "draft", "created", "head", "state"}]."""
+    """The open same-repo agent/* PRs: [{"number", "title", "branch", "url", "draft", "created", "head", "state",
+    "applied" (the owner override its body says was applied)}]."""
     prefix = dev_jobs().JOB_BRANCH_PREFIX
     out = []
     for pr in gh.open_prs():
@@ -192,7 +194,8 @@ def agent_prs(gh):
             continue
         out.append({"number": pr["number"], "title": pr.get("title") or "", "branch": branch,
                     "url": pr.get("html_url"), "draft": bool(pr.get("draft")), "created": pr.get("created_at") or "",
-                    "head": head.get("sha") or "", "state": "open"})
+                    "head": head.get("sha") or "", "state": "open",
+                    "applied": overrides.applied_in(pr.get("body"))})
     return out
 
 

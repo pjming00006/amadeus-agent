@@ -45,6 +45,7 @@ ID = re.compile(r"[0-9a-f]{8}")
 LIVE = ("new", "active")
 REVIEW_EVENTS = ("push", "ready")  # events whose turn may use pr.review
 PROGRESS_EVENTS = ("dev_completed", "review_completed")
+OVERRIDE_EVENTS = loop_events.OVERRIDE_FACTS  # the owner's decisions about the PR's findings: recorded, applied
 ENDED_KEPT = 7 * 86400
 log = host_config.log
 _lock = threading.Lock()  # the bridge's threads (rescan, main, workers); the file lock covers the worker process

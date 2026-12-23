@@ -224,13 +224,15 @@ class GitHub:
                 return reopened_closures
             page += 1
 
-    def last_comment(self, number):
-        """Body of the newest non-empty review or conversation comment on PR `number`, or None.
+    def last_comment(self, number, skip=None):
+        """Body of the newest non-empty review or conversation comment on PR `number`, or None. One that
+        starts with `skip` doesn't count.
         The newest 100 of each (GitHub lists them oldest first; the last page is enough for a job's PR)."""
         found = []
         for path, stamp in ((f"/pulls/{int(number)}/reviews?per_page=100", "submitted_at"),
                             (f"/issues/{int(number)}/comments?per_page=100", "created_at")):
             for c in self.call("GET", path) or []:
-                if (c.get("body") or "").strip():
-                    found.append((c.get(stamp) or "", c["body"].strip()))
+                body = (c.get("body") or "").strip()
+                if body and not (skip and body.startswith(skip)):
+                    found.append((c.get(stamp) or "", body))
         return max(found)[1] if found else None

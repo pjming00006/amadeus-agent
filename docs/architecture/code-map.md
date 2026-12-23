@@ -105,6 +105,7 @@ wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update f
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 host/rootlib/ra_common/loop_events.py  dev job and Subscription lines in the activity log: the details root writes
                                 (ra-turn note job|sub, end sub, check job) and the Feed's reading of them
+host/rootlib/ra_common/overrides.py  owner overrides on a PR's review findings: root's signed record per clone and PR
 host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review, loop.extend), set at creation.
                                 Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
@@ -132,6 +133,8 @@ host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conve
 host/lib/prompts/pr-subscription.md  a read-only PR Subscription Feed turn: -facts.md (note, PR, event, compare
                             range), -data.md (untrusted PR text and findings)
 host/lib/prompts/pr-subscription-review.md  the exact reply offered only for an eligible pr.review event
+host/lib/prompts/owner-overrides.md  the owner overrides text: the PR comment and the block in dev, review and event turn prompts
+host/lib/prompts/dev-job-overrides-changed.md  the follow-up when the overrides changed during a fix round
 host/lib/prompts/pr-subscription-extend.md  the EXTEND_LOOP choice offered only for an eligible loop.extend event
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
@@ -298,6 +301,8 @@ host/lib/devjobs/pr_sub_context.py    Subscription wording for the Feed and host
 host/lib/devjobs/loop_content.py      the content under the activity log's job and Subscription events: full review
                             findings by job, round and head from the job's review_reports, a step's summary and
                             check from its step_reports; a result's summary
+host/lib/devjobs/pr_overrides.py      records owner overrides (agent-dev override), posts the PR comment, renders the one text
+                            the comment and every prompt use
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
 host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription turns

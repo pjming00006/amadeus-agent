@@ -13,6 +13,7 @@
   agent-dev stop ID now
   agent-dev stop ID after-round
   agent-dev rounds ID N
+  agent-dev override --repo NAME --pr N [--fix TEXT] [--followup TEXT] [--ignore TEXT] [--note TEXT]
 
 Status follows a loop or linked job ID across conversations. Use the active job ID for stop and
 rounds. Use the latest finished development job ID for continue. No Subscription is needed.
@@ -65,6 +66,13 @@ to replace the remaining count (up to five rounds total). For a running developm
 stop ID after-round to finish this round and its review. Use stop ID now for an explicit immediate
 stop. Both cancel a queued job. cancel ID still stops after the current step.
 
+override records what the owner decided in chat about a PR's review findings, one short self-contained line per
+finding (each option repeatable), and an optional scope note. Only in the owner's own chat turn. Root keeps one
+record per PR. It holds for every later commit: dev jobs, reviews (automatic ones too) and Subscription turns on
+the PR get it, and the same text goes on the PR as one comment for outside authors. Repeat a finding in the same
+words to replace its decision. --note replaces the earlier note ('' clears it). With neither, it prints the
+current list (docs/architecture/dev-jobs.md "Owner overrides").
+
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
 --effort requests a native reasoning level for this job only. Omit it to use the
@@ -89,6 +97,7 @@ from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import dev_job_cards, job_queue, loop_status  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_job_routing  # noqa: E402
+from devjobs import loop_content, pr_overrides  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
@@ -189,12 +198,36 @@ def command_trace(action):
         dj.job_action({}, action, "ok")
 
 
-def cmd_continue(a):
+def owner_only(what):
+    """ValueError outside the owner's own chat turn. Root decides again when it signs."""
     kind = turn_record.current(quiet=True)
     if kind == "unknown" and turn_record.sandboxed():
         raise ValueError(turn_record.SANDBOXED.format(cmd="agent-dev"))
     if kind is not None or not turn_record.in_bridge_turn():
-        raise ValueError("only the owner's chat turn can continue a job. Ask the owner in chat.")
+        raise ValueError(f"only the owner's chat turn can {what}. Ask the owner in chat.")
+
+
+def cmd_override(a):
+    if not signed.REPO_NAME(a.repo) or not (dj.WORKSPACE / a.repo / ".git").exists() or a.pr <= 0:
+        raise ValueError("use the exact clone name under ~/workspace and a PR number")
+    if not a.decisions and a.note is None:
+        record, problem = loop_content.overrides(a.repo, a.pr, trace_id=tracing.current_trace_id())
+        if problem:
+            raise ValueError(problem)
+        print(f"Owner overrides {record['id']} on PR #{a.pr} in {a.repo}:\n{pr_overrides.text(record)}" if record
+              else f"No owner overrides on PR #{a.pr} in {a.repo}.")
+        return
+    owner_only("record an owner override")
+    try:
+        record, problem = pr_overrides.record(a.repo, a.pr, a.decisions or [], a.note, os.environ)
+    except subs.Refused as e:
+        raise ValueError(f"nothing recorded: {e}") from None
+    print(f"Recorded owner overrides {record['id']} for PR #{a.pr} in {a.repo}. "
+          f"{problem or 'Posted on the PR.'} Current list:\n{pr_overrides.text(record)}")
+
+
+def cmd_continue(a):
+    owner_only("continue a job")
     jobs = dj.list_jobs()
     target = loop_status.resolve(jobs, a.id, write=True)
     target.continuation(jobs)
@@ -347,7 +380,7 @@ class Once(argparse.Action):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        if len(sys.argv) > 1 and sys.argv[1] in ("status", "continue", "start", "stop", "rounds"):
+        if len(sys.argv) > 1 and sys.argv[1] in ("status", "continue", "start", "stop", "rounds", "override"):
             dj.job_action({}, sys.argv[1], "refused", "usage")
         super().error(message)
 
@@ -397,6 +430,15 @@ def main():
     d = sub.add_parser("rounds", help="replace the remaining rounds at the next step")
     d.add_argument("id")
     d.add_argument("rounds", metavar="N")
+    o = sub.add_parser("override", help="record or show the owner's decisions about a PR's review findings",
+                       allow_abbrev=False)
+    o.add_argument("--repo", action=Once, required=True, help="exact clone name under ~/workspace")
+    o.add_argument("--pr", action=Once, type=int, required=True, metavar="N")
+    for decision, text in (("fix", "fix this finding in the PR"), ("followup", "leave this finding for later"),
+                           ("ignore", "this finding needs no change")):
+        o.add_argument(f"--{decision}", dest="decisions", action="append", metavar="FINDING", help=text,
+                       type=lambda finding, decision=decision: (decision, finding))
+    o.add_argument("--note", action=Once, metavar="TEXT", help="the standing scope note ('' clears it)")
     a = ap.parse_args()
     if a.cmd == "stop" and a.timing not in ("now", "after-round"):
         dj.job_action({"id": a.id}, "cancel", "refused", "invalid_timing")
@@ -438,6 +480,9 @@ def main():
         elif a.cmd == "continue":
             with command_trace("continue"):
                 cmd_continue(a)
+        elif a.cmd == "override":
+            with command_trace("override"):
+                cmd_override(a)
         elif a.cmd == "start":
             cmd_start(a, review_grant)
         elif a.cmd == "list":
@@ -451,7 +496,7 @@ def main():
                 sys.exit(f"agent-dev: refused: {problem}")
             print(message)
     except (ValueError, OSError) as e:
-        if a.cmd in ("status", "continue", "rounds", "stop", "cancel"):
+        if a.cmd in ("status", "continue", "rounds", "stop", "cancel", "override"):
             problem = e if isinstance(e, ValueError) else "cannot read the job. Check agent-dev list."
             sys.exit(f"agent-dev: refused: {problem}")
         sys.exit(f"error: {e if isinstance(e, ValueError) else 'no such job'}")

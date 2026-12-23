@@ -170,7 +170,7 @@ runner, PR sync/validate, the pre-push guard):
   `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.logs`, `github.compare`,
   `github.issues`, `github.issue` (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.continue_job`, `turn.check_job`,
-  `turn.verify_job`, `turn.migrate_job` (ra-turn); `transcript.append` (meta `bytes`: the written line's size,
+  `turn.verify_job`, `turn.migrate_job`, `turn.sign_override`, `turn.verify_override` (ra-turn); `transcript.append` (meta `bytes`: the written line's size,
   `scrubbed`: secret-shape replacements; `days_removed` when it pruned) and `transcript.prune` (ra-transcript); `gateway.secret` (sealed gateway key setup, with the key name only); `homeline.on`,
   `homeline.off`, `laptop_browser.on`, `laptop_browser.off` (meta `via`: telegram / cli),
   `laptop_browser.status`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
@@ -246,6 +246,8 @@ runner, PR sync/validate, the pre-push guard):
   `pr_sub.end` (`sub` and a fixed reason). Never the note, PR text or branch names
   ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
   `finding_chars` at start, the count and total length of the supplied finding texts.
+  Owner overrides: `dev_job.override` (the command) and `pr_override.record` / `pr_override.comment` /
+  `pr_override.fact` / `pr_override.read` (failures only) (meta `pr`, `override`, `decisions`; never a finding or the note).
   `elsewhere.add` (tool `bridge`) tracks each Feed entry the bridge notes from the activity log, including dev
   jobs and Subscriptions (`sub` for a Subscription's); `elsewhere.drop` each queued job entry taken out when the
   job starts or the owner stops it (meta `items`, on the line's trace id). `dev_job.activity` (on the job trace, meta `event`:
