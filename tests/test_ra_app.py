@@ -719,9 +719,14 @@ class WriteTest(Base):
                 with mock.patch.object(ra.sys, "stdin", buffer=io.BytesIO(data)):
                     self.assertEqual(ra.main(args), code)
             run.assert_called_with(self.m, "change", ["--label", label, "--count", "3"], "write")
-            with mock.patch.object(ra.turn, "read_only", return_value="jobfail"):
-                self.assertEqual(ra.main(args), 3)
             self.assertEqual(run.call_count, 4)
+            run.reset_mock(side_effect=True)
+            run.return_value = (0, "done", {})
+            with (mock.patch.object(ra.turn, "read_only", return_value="jobfail"),
+                  mock.patch.object(ra.sys, "stdin", buffer=io.BytesIO(data))):
+                refused = ra.main(args)
+            run.assert_not_called()
+            self.assertEqual(refused, 3)
         self.assertFalse(self.proposals())
         activity = [c.args[0] for c in record.call_args_list]
         self.assertEqual([e["outcome"] for e in activity], ["done", "failed", "failed", "failed", "refused"])
@@ -732,8 +737,9 @@ class WriteTest(Base):
             self.assertEqual(e["details"]["app"], "demo")
             self.assertEqual(e["details"]["conv"], "0a0b0c0d")
             self.assertEqual(e["details"]["trace_id"], "t_0123456789abcdef")
-        events = [json.loads(line) for p in traces.glob("*.jsonl") for line in p.read_text().splitlines()]
+        events = [json.loads(line) for p in sorted(traces.glob("*.jsonl")) for line in p.read_text().splitlines()]
         self.assertEqual([e["outcome"] for e in events], ["ok", "error", "error", "error", "refused"])
+        self.assertEqual(events[-1]["reason"], "read_only_turn")
         for e in events:
             self.assertEqual(e["trace_id"], "t_0123456789abcdef")
             self.assertEqual(e["meta"], {"app": "demo", "verb": "change", "kind": "write"})

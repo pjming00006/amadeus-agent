@@ -373,18 +373,32 @@ class SiteLinksTest(SiteAppTest):
         command = ["sudo", "ra-app", self.app, "create", "--file", str(path)]
         url = self.origin + "/r/ab2345"
         listing = "ab2345 /#projects [application] 示例 Private Role"
+        traces = self.tmp / "actions"
         with (mock.patch.object(ra.Egress, "start"), mock.patch.object(ra.Egress, "stop"),
               mock.patch.object(ra, "execute", side_effect=[(0, url.encode()), (0, b"Disabled /r/ab2345."),
                                                            (0, listing.encode())]) as execute,
               mock.patch.object(ra.activity, "record") as record, mock.patch.object(ra.files, "journal") as journal,
-              mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid())})):
+              mock.patch("ra_common.trace.TRACE_DIR", str(traces)), mock.patch.object(ra.signal, "signal"),
+              mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid()),
+                                           "RA_TRACE_ID": "t_0123456789abcdef"})):
             self.assertEqual(self.main(self.app, "create", *self.fields)[0], 3)
             path.chmod(0o644)
             self.assertEqual(self.main(*command[2:])[0], 3)
             path.chmod(0o600)
-            self.assertEqual(self.ok(*command[2:]).strip(), url)
-            self.assertIn("Disabled", self.ok(self.app, "disable", stdin=b'["--code","ab2345"]'))
+            with redirect_stdout(io.StringIO()) as created:
+                self.assertEqual(ra.main(command[2:]), 0)
+            self.assertEqual(created.getvalue().strip(), url)
+            with (mock.patch.object(ra.sys, "stdin", buffer=io.BytesIO(b'["--code","ab2345"]')),
+                  redirect_stdout(io.StringIO()) as disabled):
+                self.assertEqual(ra.main([self.app, "disable"]), 0)
+            self.assertIn("Disabled", disabled.getvalue())
             self.assertIn(listing, self.ok(self.app, "list"))
+        events = [json.loads(line) for p in sorted(traces.glob("*.jsonl")) for line in p.read_text().splitlines()]
+        for event, verb in zip(events, ("create", "disable"), strict=True):
+            self.assertEqual((event["action"], event["outcome"], event["trace_id"]),
+                             ("app.run", "ok", "t_0123456789abcdef"))
+            self.assertEqual(event["meta"], {"app": self.app, "verb": verb, "kind": "write",
+                                             "egress_allowed": 0, "egress_refused": 0, "exit": 0})
         self.assertEqual(self.proposals(), [pin])
         self.assertEqual([c.args[:3] for c in record.call_args_list][-2:],
                          [("app", "create", "done"), ("app", "disable", "done")])
@@ -399,8 +413,8 @@ class SiteLinksTest(SiteAppTest):
             self.assertIn("proxy_socket", spec)
         logs = (" ".join(command) + pathlib.Path(ra.state_root(), "ra-app.log").read_text()
                 + pathlib.Path(ra.state_dir(self.app), "runs.jsonl").read_text()
-                + str(record.call_args_list) + str(journal.call_args_list))
-        for field in ("Private Role", "/#projects", "ab2345", token):
+                + str(record.call_args_list) + str(journal.call_args_list) + str(events))
+        for field in ("示例", "Private Role", "/#projects", "ab2345", token):
             self.assertNotIn(field, logs)
         self.configure(origin="https://other.example.test")
         self.assertIn("Pinned: nothing yet", self.ok(self.app, "status"))
