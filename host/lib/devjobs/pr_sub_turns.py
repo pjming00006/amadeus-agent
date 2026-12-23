@@ -396,8 +396,8 @@ def owner_controlled(job):
 def may_extend(kept, ev, pr, job):
     """The event may use loop.extend: the final result of the internal dev loop on the PR root knows, ended with
     all rounds used and findings left (not approved, stopped, failed or review-only), no owner stop or rounds
-    change on it, the grant held and not used, and GitHub shows the PR open. Root checks it again
-    (ra_common/signed.py extend_grant)."""
+    change on it, the grant held and not used, and GitHub shows the PR open with the head the loop ended at.
+    Root checks it again (ra_common/signed.py extend_grant)."""
     limit = kept.get(grants.EXTEND_ROUNDS)
     number = ra_signed.bound_pr(kept)
     return bool(ev["kind"] == "job" and ev.get("result") == "findings" and ev.get("phase") == "exhausted"
@@ -407,22 +407,22 @@ def may_extend(kept, ev, pr, job):
                 and not kept.get("extended") and not kept.get("terminal") and type(limit) is int and limit >= 1
                 and pr and pr.get("number") == number and (kept.get("pin") or {}).get("pr") == number
                 and core.job_pr(job) == number and pr.get("state") == "open" and not pr.get("merged")
-                and SHA.fullmatch(str(ev.get("head") or "")))
+                and SHA.fullmatch(str(ev.get("head") or "")) and (pr.get("head") or {}).get("sha") == ev["head"])
 
 
 EXTEND_LINE = re.compile(r"EXTEND_LOOP ([0-9]{1,2})")
 
 
 def extension_ask(reply, kept):
-    """(n, the rest of the reply) when the reply's first line is exactly "EXTEND_LOOP n" with 1 <= n <= the grant's
-    limit; (None, None) for any other reply (a normal message); ("malformed", None) when the first line starts
-    with EXTEND_LOOP but isn't such a request (still sent as it is)."""
-    first, _, rest = (reply or "").strip().partition("\n")
-    match = EXTEND_LINE.fullmatch(first.rstrip())
+    """(n, the rest of the reply) when the reply's first line, as it came (only a CRLF ending allowed), is exactly
+    "EXTEND_LOOP n" with 1 <= n <= the grant's limit; (None, None) for any other reply (a normal message);
+    ("malformed", None) when the reply starts with EXTEND_LOOP but isn't such a request (still sent as it is)."""
+    first, _, rest = (reply or "").partition("\n")
+    match = EXTEND_LINE.fullmatch(first.removesuffix("\r"))
     limit = kept.get(grants.EXTEND_ROUNDS)
     if match and type(limit) is int and 1 <= int(match[1]) <= limit:
         return int(match[1]), rest.strip()
-    return ("malformed" if first.startswith("EXTEND_LOOP") else None), None
+    return ("malformed" if (reply or "").lstrip().startswith("EXTEND_LOOP") else None), None
 
 
 def request_review(kept, ev):

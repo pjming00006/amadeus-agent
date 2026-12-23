@@ -31,7 +31,9 @@ conversation recommends a next step. These read-only assessments use the subscri
 and its usage allowance. The job keeps running even if an update fails.
 
 Follow a branch or job before its PR exists to get one event when the PR opens ready for review.
-With `pr.review`, that event can start a review once per commit SHA. An existing PR waits for the next
+With `pr.review`, that event can start a review once per commit SHA. With `loop.extend`, once, when the PR's
+dev loop ends with all rounds used and findings left, the event can continue that loop for up to your dev review
+rounds setting at the time you subscribed, and those rounds make fixes. An existing PR waits for the next
 change. A draft sends a ready event when it leaves draft. If a running job opens the PR, its first update
 covers the opening without a separate ready event or review.
 
@@ -39,6 +41,7 @@ In chat, ask for it in your own words, for example "follow PR 12 in web-app and 
 The agent runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. Ask "what PRs am I following?"
 for `pr-sub list`.
 
-**Revoke** queues a request for up to 24 hours without waking the host. The Subscription and any review
-grant remain active until the host cancels them. Only a closed card confirms cancellation. If the card
+**Revoke** queues a request for up to 24 hours without waking the host. The Subscription and any review or
+loop extension grant remain active until the host cancels them. Revoking doesn't stop a loop extension that
+already started: stop that job with `/stopjob ID`. Only a closed card confirms cancellation. If the card
 is still open after 24 hours, tap **Revoke** again.

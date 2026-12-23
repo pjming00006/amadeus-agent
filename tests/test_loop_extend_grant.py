@@ -23,7 +23,7 @@ from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from ra_common import grants, signed, turn  # noqa: E402
 from test_job_failures import OWNER, failed_job  # noqa: E402
-from test_pr_subscriptions import HEAD_A, Base, pr  # noqa: E402
+from test_pr_subscriptions import HEAD_A, HEAD_B, Base, pr  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
 BRIDGE, WORKER, TURN = 202, 303, 500
@@ -66,10 +66,10 @@ class RootTest(unittest.TestCase):
                 mock.patch.object(self.rt.turn, "sub_of", return_value=sub):
             yield
 
-    def call(self, name, argv, req, sub_rec=None):
+    def call(self, name, argv, req, sub_rec=None, now=1000):
         with self.origin(name, sub_rec), mock.patch("sys.stdout", io.StringIO()) as out, \
                 mock.patch("sys.stderr", io.StringIO()) as err:
-            code = self.rt.main(argv, stdin=io.BytesIO(json.dumps(req).encode()), now=1000)
+            code = self.rt.main(argv, stdin=io.BytesIO(json.dumps(req).encode()), now=now)
         return code, out.getvalue(), err.getvalue()
 
     def records(self):
@@ -92,7 +92,7 @@ class RootTest(unittest.TestCase):
         self.rt.write_sub(kept)
         return kept
 
-    def finish(self, phase="exhausted", verdict="changes", event="done", head=HEAD, control=None):
+    def finish(self, phase="exhausted", verdict="changes", event="done", head=HEAD, control=None, now=1100):
         """The worker runs the source job (root checks it) and notes its end with its finish snapshot."""
         if control is not None:  # the owner's control while it runs (`agent-dev rounds|stop`)
             req = {"id": self.source["id"], "trace_id": self.source["trace_id"], "rounds": control}
@@ -101,7 +101,7 @@ class RootTest(unittest.TestCase):
         self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({self.source["id"]: 1}))
         note = {"id": self.source["id"], "event": event, "trace_id": self.source["trace_id"], "pr": 49,
                 "round": 3, "verdict": verdict, "findings": 2, "phase": phase, "head": head}
-        code, _, err = self.call("worker", ["note", "job"], note)
+        code, _, err = self.call("worker", ["note", "job"], note, now=now)
         self.assertEqual(code, 0, err)
 
     def extension(self, rounds=2, **changed):
@@ -205,7 +205,7 @@ class RootTest(unittest.TestCase):
         self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({self.source["id"]: 1, other["id"]: 1}))
         note = {"id": other["id"], "event": "done", "trace_id": other["trace_id"], "pr": 50, "verdict": "changes",
                 "phase": "exhausted", "head": HEAD}
-        self.assertEqual(self.call("worker", ["note", "job"], note)[0], 0)
+        self.assertEqual(self.call("worker", ["note", "job"], note, now=1100)[0], 0)
         self.refused(["prsub"], self.extension(owner_continue=other["id"]), "extend_other_pr")
         self.allowed(self.extension())
 
@@ -217,6 +217,16 @@ class RootTest(unittest.TestCase):
                 self.setUp()
                 self.subscription()
                 self.finish(**case)
+                self.refused(["prsub"], self.extension(), "extend_not_eligible")
+
+    def test_finish_from_before_the_subscription(self):
+        """A genuine exhausted finish that predates the Subscription (or ties its second) can't be replayed."""
+        for at in (900, 1000):
+            with self.subTest(finished_at=at):
+                self.setUp()
+                self.finish(now=at)
+                self.subscription()  # signed at 1000
+                self.assertEqual(self.rt.kept_job_file(self.source["id"])[0]["finish"]["at"], at)
                 self.refused(["prsub"], self.extension(), "extend_not_eligible")
 
     def test_unfinished_loop(self):
@@ -246,7 +256,7 @@ class RootTest(unittest.TestCase):
         self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({parent["id"]: 1, "child1": 1}))
         note = {"id": "child1", "event": "done", "trace_id": kept.get("trace_id"), "pr": 49, "verdict": "changes",
                 "phase": "exhausted", "head": HEAD}
-        self.assertEqual(self.call("worker", ["note", "job"], note)[0], 0)
+        self.assertEqual(self.call("worker", ["note", "job"], note, now=1100)[0], 0)
         self.refused(["prsub"], self.extension(), "extend_owner_control")
 
     def test_request_must_be_exactly_the_fixed_continuation(self):
@@ -322,7 +332,7 @@ class BridgeTest(Base):
         (ev,) = self.events(sid)
         self.assertEqual((ev["phase"], ev["result"]), ("exhausted", "findings"))
         with mock.patch.object(turns, "request_extend", return_value="def456") as extend:
-            self.deliver("EXTEND_LOOP 2\nThe remaining finding looks fixable in one more round.")
+            self.deliver("EXTEND_LOOP 2\r\nThe remaining finding looks fixable in one more round.")
         extend.assert_called_once()
         kept, event, rounds = extend.call_args.args
         self.assertEqual((kept["id"], event["job"], event["head"], rounds), (sid, job["id"], HEAD_A, 2))
@@ -336,7 +346,8 @@ class BridgeTest(Base):
 
     def test_decline_and_malformed_replies_are_normal_messages(self):
         for reply in ("Not worth another round: the finding needs your decision.", "EXTEND_LOOP 4\nMore please.",
-                      "EXTEND_LOOP two", "Sure.\nEXTEND_LOOP 2", " EXTEND_LOOP 0"):
+                      "EXTEND_LOOP two", "Sure.\nEXTEND_LOOP 2", " EXTEND_LOOP 0", "\nEXTEND_LOOP 2\nWhy.",
+                      "    EXTEND_LOOP 2\nWhy.", "EXTEND_LOOP 2  \nWhy.", "EXTEND_LOOP 2\t"):
             with self.subTest(reply=reply):
                 support.reset_facts()
                 sid = self.active(grant=["loop.extend"])
@@ -346,7 +357,8 @@ class BridgeTest(Base):
                     self.deliver(reply)
                 extend.assert_not_called()
                 self.assertIn(reply.strip().splitlines()[0], self.sent())
-                refusals = [a["reason"] for a in support.agent_actions("pr_sub.action") if a["trace_id"] == ev["trace_id"]]
+                refusals = [a["reason"] for a in support.agent_actions("pr_sub.action")
+                            if a["trace_id"] == ev["trace_id"]]
                 self.assertEqual(refusals, ["extend_malformed"] if reply.strip().startswith("EXTEND_LOOP") else [])
                 self.tg.sent.clear()
                 self.subs_cancel(sid)
@@ -401,6 +413,18 @@ class BridgeTest(Base):
                 self.assertIn("This event doesn’t allow extending the loop.", self.sent())
                 self.tg.sent.clear()
                 self.subs_cancel(sid)
+
+    def test_push_after_the_loop_ended_offers_no_choice(self):
+        """The live head must be the head the loop ended at: a newer push means another checkout."""
+        sid = self.active(grant=["loop.extend"])
+        self.exhausted()
+        self.gh.prs[7] = pr(head=HEAD_B)
+        with mock.patch.object(turns, "request_extend") as extend:
+            self.deliver("EXTEND_LOOP 1\nAgain.")
+        extend.assert_not_called()
+        self.assertNotIn("EXTEND_LOOP n", self.calls[-1]["text"])
+        self.assertIn("This event doesn’t allow extending the loop.", self.sent())
+        self.subs_cancel(sid)
 
     def test_used_grant_or_closed_pr_offers_no_choice(self):
         sid = self.active(grant=["loop.extend"])
@@ -459,6 +483,8 @@ class AgentDevTest(Base):
 
     def loop(self, sid):
         job = BridgeTest.exhausted(self)
+        # Root noted the finish after it signed the Subscription (both are whole seconds in this fake root).
+        support.SIGNED_COPIES[job["id"]]["finish"]["at"] = support.SIGNED_SUBS[sid]["iat"] + 1
         rec = {"id": sid, "pr": 7, "head": HEAD_A, "turn": "100-1"}
         return job, rec
 

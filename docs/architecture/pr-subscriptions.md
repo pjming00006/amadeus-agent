@@ -205,8 +205,14 @@ An owner decision on 2026-12-22 grades `loop.extend` attached in an owner chat t
 (FYI card with Revoke only) as a followup.
 Owner decisions on 2026-12-19 leave three followups. Restarts, crashes and lost webhooks can lose or repeat
 events. A missing session gets no recovery beyond the notice. An event skipped for a usage limit or provider
-error is not retried. Comments and reviews do not trigger events. Subscriptions never start fixes or make
-decisions.
+error is not retried. Comments and reviews do not trigger events. Without `loop.extend`, Subscriptions never
+start fixes or make decisions. With it, an event turn may decide once to continue an exhausted dev loop, which
+then makes fixes on the PR.
+Follow-ups from review round 2 (owner decisions 2026-12-23): root records the `loop.extend` use when it signs,
+so a failed queue write after signing uses the grant up without an extension (the owner continues by hand).
+Root checks the route's form, not that it is the configured default, and a dev chain whose first profile is
+retired is refused rather than falling back. Jobs that finished before this deploy have no finish snapshot in
+root's copy and can't be extended.
 An owner decision on 2026-12-21 accepts a one-time gap for Subscriptions and queued events that exist at the
 deploy that moved Subscriptions onto facts. Facts that are lost are not rebuilt from GitHub or job files, and a
 PR fact keeps its id when the same head becomes ready or closes twice (the second time is not a new fact).

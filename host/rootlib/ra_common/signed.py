@@ -385,7 +385,8 @@ def extend_grant(sub, job):
       - the turn is about the PR root knows (bound_pr(), and pinned), and so is the loop's last job;
       - that job (sub["source"]: root's kept file of the job the request continues, with the worker's finish
         snapshot) ended "exhausted": a development job whose rounds all ran with findings left (not approved,
-        stopped, failed or review-only), at the head the turn was recorded for (sub["head"]);
+        stopped, failed or review-only), at the head the turn was recorded for (sub["head"]), and root noted
+        that finish after it signed the subscription (a finish from before it can't be replayed);
       - the owner didn't stop it or change its rounds (sub["controlled"]: a root control on it or a job it handed
         off from);
       - the request is exactly extend_request() for it, in the subscription's chat and conversation, with the
@@ -421,7 +422,8 @@ def extend_grant(sub, job):
     if (finish.get("pr") or cont.get("pr")) != pr:
         raise extend_refused("extend_other_pr")
     if (source.get("review_only") or source.get("sync") or finish.get("phase") != "exhausted"
-            or finish.get("verdict") != "changes" or finish.get("head") != sub.get("head")):
+            or finish.get("verdict") != "changes" or finish.get("head") != sub.get("head")
+            or type(finish.get("at")) is not int or type(kept.get("iat")) is not int or finish["at"] <= kept["iat"]):
         raise extend_refused("extend_not_eligible")
     if sub.get("controlled"):
         raise extend_refused("extend_owner_control")

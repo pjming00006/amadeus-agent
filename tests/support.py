@@ -412,8 +412,10 @@ def _note_job(job_id, event, run=None, trace_id=None, **meta):
     JOB_NOTES.append({"job": job_id, "event": event, "trace_id": trace_id,
                       **{k: v for k, v in meta.items() if v is not None}})
     if event in ("done", "failed") and job_id in SIGNED_COPIES:  # root keeps the worker's finish snapshot
+        import time
         finish = {k: meta[k] for k in ("phase", "head", "verdict", "pr") if meta.get(k) is not None}
-        SIGNED_COPIES[job_id] = dict(SIGNED_COPIES[job_id], finished=True, finish=dict(finish, event=event))
+        SIGNED_COPIES[job_id] = dict(SIGNED_COPIES[job_id], finished=True,
+                                     finish=dict(finish, event=event, at=int(time.time())))
     if event in ("done", "failed"):  # the `job finish` line Subscriptions read (root's, from its kept copy)
         from ra_common import activity as ra_activity
         from ra_common import activity_event, loop_events

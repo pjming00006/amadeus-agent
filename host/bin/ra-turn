@@ -560,9 +560,10 @@ def cmd_note_sub(stdin):
     return 0
 
 
-def cmd_note_job(stdin):
+def cmd_note_job(stdin, now=None):
     """One activity line for a dev job's lifecycle (loop_events). queued: anyone may ask, once per job, before it ran,
     and only for a job root signed (the line comes from root's own copy); done / failed: the dev-job worker only."""
+    now = int(time.time()) if now is None else now
     trace.trace("turn.note_job")
     req = read_stdin(stdin)
     jid, trace_id = job_id_of(req), req.get("trace_id")
@@ -597,9 +598,10 @@ def cmd_note_job(stdin):
             raise Failed("the activity log couldn't be written")  # the queued mark stays: the line is best effort
         if event != "queued" and kept:
             # The worker's finish snapshot: loop.extend asks whether the loop ended with all rounds used.
+            # "at": when root noted it, so an extension can't use a finish from before the Subscription.
             finish = {k: meta[k] for k in ("phase", "head", "verdict", "pr") if k in meta}
             files.write_private(os.path.join(KEPT_DIR, f"{jid}.json"),
-                                json.dumps(dict(kept, finished=True, finish=dict(finish, event=event))))
+                                json.dumps(dict(kept, finished=True, finish=dict(finish, event=event, at=int(now)))))
     print(json.dumps({"ok": True}))
     return 0
 
@@ -988,7 +990,7 @@ def run(argv, stdin=None, now=None):
     if cmd == "note":
         if args == ["fact"]:
             return cmd_note_fact(stdin, now)
-        return cmd_note_sub(stdin) if args == ["sub"] else cmd_note_job(stdin)
+        return cmd_note_sub(stdin) if args == ["sub"] else cmd_note_job(stdin, now)
     if cmd == "continue":
         return cmd_continue_job(stdin, now)
     if cmd == "migrate":

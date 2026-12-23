@@ -738,7 +738,8 @@ record:
     task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
   - `sudo ra-turn sign job` (`dev_jobs.queue_job`, including owner continuations and the bridge's Retry and Sync taps):
     Root signs the whole new job record (`ra-dev-job/v2`) only for an interactive owner chat,
-    the bridge itself or the narrow `pr.review` grant. Scheduled tasks cannot start jobs. Before the runner
+    the bridge itself, the narrow `pr.review` grant (one review-only job) or the `loop.extend` grant (one
+    continuation of an exhausted dev loop, which makes fixes). Scheduled tasks cannot start jobs. Before the runner
     starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
     valid stamp, unchanged record (except `status`), and an ID root hasn't checked before. New stamps remain
     valid through long queue waits. Legacy v1 stamps still expire after 14 days. Root keeps checked IDs in
