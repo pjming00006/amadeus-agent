@@ -43,10 +43,10 @@ def github_status(pr):
 
 
 def holds_files(job):
-    """A development run hands its lease to the PR. Automatic reviews never own a hold."""
-    if job.get("expected_head"):
+    """A development run hands its lease to the PR. Reviews (automatic or review-only) never own a hold."""
+    if job.get("expected_head") or not leases.takes_lease(job):
         return False
-    if job.get("sync") or job.get("review_only"):
+    if job.get("sync"):
         return job.get("status") == "failed" or (job.get("status") == "done" and
                 (job.get("continuation_id") or job.get("verdict") in ("changes", "needs attention")))
     return job.get("status") in ("done", "failed", "cancelled")
@@ -231,7 +231,7 @@ def lease_waiters(holder, jobs, state, held=None):
     held = held_leases(jobs, state) if held is None else held
     by_id = {j["id"]: j for j in jobs}
     return [job for job in queue_order(jobs)
-            if job.get("repo") == holder.get("repo") and not leases.same_pr(job, holder)
+            if leases.takes_lease(job) and job.get("repo") == holder.get("repo") and not leases.same_pr(job, holder)
             and not dependency_wait(job, by_id, state)
             and leases.leases_overlap(leases.lease_of(holder), inherited_scope(job, held))]
 

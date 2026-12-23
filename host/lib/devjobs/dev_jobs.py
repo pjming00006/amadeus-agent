@@ -636,7 +636,8 @@ def run_job(job, tg, default_chat, *, legacy_holder=None, recovering=False):
     if not claim(job):
         return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
-    runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
+    if leases.takes_lease(job):
+        runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
     continuation_id = None
     keep_checkout = False
     try:

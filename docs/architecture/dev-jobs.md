@@ -217,7 +217,8 @@ new starts. Jobs run in separate worker threads at `Nice=10`. The memory gate be
   Without a declared or held scope, the job uses `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
   (`git diff --name-only origin/<base>...origin/<branch>`, with `*`, `?`, `[` escaped so each name matches
   only itself, as in a widened lease; none known = the whole repo). Leases are keyed by
-  repo: jobs in different repos never overlap.
+  repo: jobs in different repos never overlap. Review-only jobs never edit or push, so they take no lease:
+  no `lease` field, no `dev_job.lease` events, no hold, and no lease wait for them or behind them.
 - **Globs.** `*`, `?`, `[...]` within a segment, `**` for any number of segments; a plain path also covers what's
   under it. Overlap (`globs_overlap`) is conservative: two wildcard segments overlap unless their literal
   prefixes or suffixes differ, so "unsure" counts as overlap. A wrong guess costs waiting, never a conflict.

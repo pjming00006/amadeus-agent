@@ -575,7 +575,9 @@ class ContinueTest(GitJobTest):
         self.assertEqual((first["loop_id"], self.runner.loop.phase), ("abcdef", "exhausted"))
         self.calls.clear()
         self.steps = [REVIEW_CHANGES]
-        independent = self.run_job(id="review", continues={"pr": 49}, review_only=True)
+        # A review takes minutes; finish it after the first job (review-only jobs have no lease tie-break).
+        with mock.patch.object(dev_jobs, "now_iso", return_value="2099-01-01T00:00:00Z"):
+            independent = self.run_job(id="review", continues={"pr": 49}, review_only=True)
         self.assertEqual(independent["loop_id"], "review")
         self.calls.clear()
         FakeGitHub.by_head = {self.BRANCH: self.pr}

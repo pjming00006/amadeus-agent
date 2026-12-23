@@ -3,7 +3,8 @@
 A job declares the files it expects to touch (agent-dev start --scope GLOB, repeatable): job["scope"], a list of
 globs relative to the repo root, signed with the rest of the record (lib/devjobs/job_queue.py). No --scope =
 ["**"], the whole repo. Sync jobs get the PR's changed files. Leases are keyed by repo, so jobs in different
-repos never overlap.
+repos never overlap. Review-only jobs (job["review_only"]) never edit, commit or push, so they stay out of leases
+entirely (takes_lease()): no lease field, no lease events, no PR hold, and no lease wait in either direction.
 
 Globs: `/`-separated; `*`, `?` and `[...]` within one path segment, `**` for any number of segments; a pattern
 without wildcards also covers everything under it (`host/lib` = `host/lib` and `host/lib/**`). The overlap test
@@ -174,6 +175,11 @@ def leases_overlap(a, b):
 
 # --- Jobs and settings ------------------------------------------------------------------------------------
 
+def takes_lease(job):
+    """Whether the job takes part in leases at all. Review-only jobs don't (module docstring)."""
+    return not job.get("review_only")
+
+
 def scope_of(job):
     """The job's declared scope (old jobs and no --scope: the whole repo)."""
     return list(job.get("scope") or [WHOLE_REPO])
@@ -257,9 +263,9 @@ def blocked(job, running, limit, mem_mb, min_mb):
     count = len(running)
     if count >= limit:
         return "a job is running" if limit == 1 else f"{count} jobs running (limit {limit})"
-    for other in running:
-        if same_pr(job, other) or (other.get("repo") == job.get("repo")
-                                   and leases_overlap(lease_of(other), lease_of(job))):
+    for other in running if takes_lease(job) else ():
+        if takes_lease(other) and (same_pr(job, other) or (other.get("repo") == job.get("repo")
+                                                           and leases_overlap(lease_of(other), lease_of(job)))):
             return f"lease overlap with {other.get('id')} in {job.get('repo')}"
     if running and mem_mb is None:
         return "memory (checked a minute after the last start)"
@@ -270,11 +276,12 @@ def blocked(job, running, limit, mem_mb, min_mb):
 
 def schedule(queued, running, limit, mem_mb=None, min_mb=DEFAULT_MIN_FREE_MB, *, held=()):
     """Which queued jobs (in queue order) may start, as if each started in turn. -> (startable jobs,
-    {job id: why it waits}). A job that can't start never blocks a later one that can."""
+    {job id: why it waits}). A job that can't start never blocks a later one that can. A review-only job skips
+    the lease checks both ways; the limit and memory checks still count it."""
     running, start, waits = list(running), [], {}
     for job in queued:
-        holder = next((other for other in held if other.get("repo") == job.get("repo") and not same_pr(job, other)
-                       and leases_overlap(lease_of(other), lease_of(job))), None)
+        holder = next((other for other in (held if takes_lease(job) else ()) if other.get("repo") == job.get("repo")
+                       and not same_pr(job, other) and leases_overlap(lease_of(other), lease_of(job))), None)
         why = (f"#{holder['pr_number']} not merged (held lease)" if holder
                else blocked(job, running, limit, mem_mb, min_mb))
         if why:
@@ -430,7 +437,7 @@ class LeaseSteps:
             if not outside:
                 return None, ""
             others = [j for j in gates.running_jobs(jobs) if j.get("id") != job["id"]
-                      and j.get("repo") == job.get("repo")]
+                      and j.get("repo") == job.get("repo") and takes_lease(j)]
             for other in others:
                 held = [f for f in outside if covers(lease_of(other), f)]
                 if not held:

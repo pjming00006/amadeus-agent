@@ -19,11 +19,11 @@ import unittest
 from unittest import mock
 
 import support  # (sys.path, env scrub)
-from support import FakeGitHub, notice_sender
+from support import FakeGitHub
 
 support.stub_boto3()
-from devjobs import dev_job_gates, dev_jobs, job_failures, pr_sync  # noqa: E402
-from ra_common import Refused, signed  # noqa: E402
+from devjobs import dev_jobs, job_failures  # noqa: E402
+from ra_common import signed  # noqa: E402
 from tracing import turn_record  # noqa: E402
 from test_dev_jobs_checks import review_reply  # noqa: E402
 from test_dev_jobs_salvage import ContinueCliTest, GitJobTest  # noqa: E402
@@ -201,35 +201,18 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         self.assert_actions(job, "push", ("refused", "review_only", {"stage": "continue"}))
         self.assertIn("--review-only", self.tg.texts()[-1] + job["error"])
 
-    def test_deferral_keeps_the_flag_and_pushes_nothing(self):
+    def test_a_held_pr_on_the_same_files_does_not_defer_the_review(self):
+        # Review-only jobs take no lease, so another PR's hold on f.txt neither defers nor pauses them.
         dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
                            "pr_number": 193, "lease": ["f.txt"]})
-        with mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)), \
-                mock.patch.object(pr_sync, "refresh_dependencies"):
+        self.steps = [REVIEW_CHANGES]
+        with mock.patch.object(dev_jobs.Runner, "lease_check") as lease_check:
             ended = self.review_only(scope=["docs/**"], title="Review outside work")
-        self.assertEqual(ended["verdict"], "waiting for #193")
-        self.assert_review_only(ended, turns=0)
-        (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
-        self.assertTrue(child["review_only"])
-        self.assertEqual((child["continues"], child["after"]), ({"branch": BRANCH, "pr": 49}, ["hold01"]))
-        # Root's check of the continuation: the flag must stay as the original job had it.
-        unsigned = {k: v for k, v in child.items() if k != "signed"}
-        signed.check_continuation(ended, unsigned)
-        for changed in ({k: v for k, v in unsigned.items() if k != "review_only"}, dict(unsigned, review_only=False)):
-            with self.assertRaisesRegex(Refused, "changed the original job"):
-                signed.check_continuation(ended, changed)
-
-        # After the holder merges, the continuation is still a review-only job.
-        dev_job_gates.record_pr_states("r", {193: "merged"}, 1, None)
-        self.calls, self.steps = [], [REVIEW_CHANGES]
-        fake = self.popen()
-        with mock.patch.object(dev_jobs.accounts, "start_chat",
-                               lambda agent, account, session, extra, root: fake([], env=extra)):
-            dev_jobs.run_job(child, notice_sender(self.tg), None)
-        done = dev_jobs.load_job(child["id"])
-        self.assertEqual((done["status"], done["verdict"]), ("done", "changes"))
-        self.assert_review_only(done)
-        self.assertIn("The PR's author pushes the fixes", self.tg.texts()[-1])
+        self.assertEqual((ended["status"], ended["verdict"]), ("done", "changes"))
+        self.assert_review_only(ended)
+        lease_check.assert_not_called()
+        self.assertNotIn("lease", ended)
+        self.assertEqual(dev_jobs.queue_order(dev_jobs.list_jobs()), [])
 
     def test_failure_hint_keeps_the_flag(self):
         self.pr["base"]["ref"] = "release"

@@ -284,7 +284,7 @@ def apply_control(job, *, locked=False, stop_only=False, now_only=False):
 
 def claim(job, locked=False):
     """Mark a job running with its lease (its scope) and marker; main() does it before the job's thread starts,
-    so the next scheduling pass already sees the lease. Idempotent."""
+    so the next scheduling pass already sees the lease. A review-only job gets no lease field. Idempotent."""
     dj = _dj()
     with nullcontext() if locked else job_claim_lock():
         starting = job.get("status") != "running"
@@ -299,8 +299,9 @@ def claim(job, locked=False):
             jobs = dj.list_jobs()
             held = gates.held_leases(jobs, gates.load())
             job["loop_id"] = loop_controller.lineage(job, jobs)
-            job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held),
-                       loop_state={"stage": "starting"})
+            job.update(status="running", started=dj.now_iso(), loop_state={"stage": "starting"})
+            if dj.leases.takes_lease(job):
+                job["lease"] = gates.inherited_scope(job, held)
             key = "dev_job_timeout_minutes"
             job["timeout_minutes"] = host_config.operational_limit(key, REGISTRY[key].default)
             job["hold_minutes"] = dj.leases.auto_release_minutes()
@@ -310,7 +311,8 @@ def claim(job, locked=False):
                 job["review_rounds"] = (budget if type(budget) is int and 1 <= budget <= MAX_DEV_ROUNDS
                                         else default_rounds())
         ensure_job_trace(job)
-        job.setdefault("lease", dj.leases.scope_of(job))
+        if dj.leases.takes_lease(job):
+            job.setdefault("lease", dj.leases.scope_of(job))
         dj.save_job(job)
         dj.leases.mark_active(dj.JOBS_DIR, job["id"])
         if starting:
