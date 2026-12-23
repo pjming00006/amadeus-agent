@@ -132,11 +132,19 @@ Quick start: the two sections below, then [Day to day](docs/setup/day-to-day.md#
 
 ## Prerequisites (laptop)
 
-Only `python3` and `curl`. Every other tool is pinned and installed into `.venv/`:
+Install `curl` and the Python minor version in [`.python-version`](.python-version).
+It matches the host's Python 3.12. Any patch release works.
+On macOS, run `brew install python@3.12`. On Ubuntu 24.04, run
+`sudo apt install python3.12 python3.12-venv`.
 
 ```bash
 make dev    # Python deps from requirements-dev.txt + Terraform (.terraform-version) + AWS CLI v2 + SSM plugin
 ```
+
+Setup looks for `python3.12` on `PATH`, then in Homebrew's usual locations on macOS.
+If `.venv` uses another minor version, setup rebuilds it. For Python tools alone, run
+`make dev-code`. It keeps any existing Terraform, AWS CLI v2 and Session Manager plugin.
+Laptop scripts use `.venv/bin/python` even when you run them outside Make.
 
 Change Python deps in `requirements-dev.in`, then run `make dev-lock` and `make dev`.
 

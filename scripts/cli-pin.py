@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
-"""Pins of the agent CLIs the host installs (host/providers/<name>/cli-pin.json), and their weekly check.
+#!/bin/sh
+# Direct execution checks .venv first. Python reads this shell block as a string.
+""":"
+exec "$(dirname "$0")/dev-python.sh" --run "$0" "$@"
+":"""
+__doc__ = """Pins of the agent CLIs the host installs (host/providers/<name>/cli-pin.json), and their weekly check.
 
     scripts/cli-pin.py pin claude [VERSION]   default: Claude Code's "stable" channel
     scripts/cli-pin.py pin codex [VERSION]    default: the latest Codex release on GitHub

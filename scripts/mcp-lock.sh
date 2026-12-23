@@ -13,6 +13,7 @@
 # Runs on the laptop or the agent host (in your clone, after `make dev`). npm comes from PATH or
 # the host's pinned Node (/opt/ra-mcp/node/<version>).
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 cd "$(dirname "$0")/.."
 name=${1:-}
@@ -33,33 +34,33 @@ pip_lock() { # requirement lines (newline-separated), output file, [extra pip-co
 }
 
 if [ "$name" = bridge ]; then
-  spec=$(python3 -I -c 'import json,sys; b=json.load(open(sys.argv[1]))["bridge"]; print(b["package"] + "==" + b["version"])' host/mcp/runtimes.json)
+  spec=$("$python" -I -c 'import json,sys; b=json.load(open(sys.argv[1]))["bridge"]; print(b["package"] + "==" + b["version"])' host/mcp/runtimes.json)
   pip_lock "$spec" host/mcp/bridge-requirements.txt
   exit 0
 fi
 
 if [ "$name" = gateway ]; then
   # Wheels only: resolving never builds (runs) an sdist of code that will see every prompt.
-  pip_lock "$(python3 -I host/lib/gateway/model_gateway.py lock-input)" host/gateway/requirements.txt \
+  pip_lock "$("$python" -I host/lib/gateway/model_gateway.py lock-input)" host/gateway/requirements.txt \
     --pip-args "--only-binary=:all:"
-  python3 -I host/lib/gateway/model_gateway.py lock-omit host/gateway/requirements.txt
+  "$python" -I host/lib/gateway/model_gateway.py lock-omit host/gateway/requirements.txt
   exit 0
 fi
 
 dir=host/mcp/servers/$name
 [ -f "$dir/server.json" ] || { echo "no $dir/server.json" >&2; exit 1; }
-read -r runtime package < <(python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["runtime"], s.get("package", "-"))' "$dir/server.json")
+read -r runtime package < <("$python" -I -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["runtime"], s.get("package", "-"))' "$dir/server.json")
 case "$runtime" in
   node)
     if ! command -v npm >/dev/null; then
       for d in /opt/ra-mcp/node/*/bin; do [ -x "$d/npm" ] && PATH="$d:$PATH"; done
     fi
     command -v npm >/dev/null || { echo "npm not found (install Node, or run this on the agent host)" >&2; exit 1; }
-    python3 -I host/lib/mcp_host/mcp_runtime.py package-json "$name" >"$tmp/package.json"
+    "$python" -I host/lib/mcp_host/mcp_runtime.py package-json "$name" >"$tmp/package.json"
     (cd "$tmp" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null)
     cp "$tmp/package-lock.json" "$dir/package-lock.json"
     echo "wrote $dir/package-lock.json"
-    python3 -I - "$dir/package-lock.json" "$package" <<'EOF'
+    "$python" -I - "$dir/package-lock.json" "$package" <<'EOF'
 import json, sys
 lock = json.load(open(sys.argv[1]))["packages"]
 p = lock[f"node_modules/{sys.argv[2]}"]
@@ -68,7 +69,7 @@ scripts = [k for k, v in lock.items() if v.get("hasInstallScript")]
 if scripts:
     print(f"note: install scripts (never run here, --ignore-scripts): {', '.join(scripts)}")
 EOF
-    python_pkgs=$(python3 -I host/lib/mcp_host/mcp_registry.py python-packages "$name")
+    python_pkgs=$("$python" -I host/lib/mcp_host/mcp_registry.py python-packages "$name")
     if [ -n "$python_pkgs" ]; then
       pip_lock "$python_pkgs" "$dir/python-requirements.txt"
     elif [ -f "$dir/python-requirements.txt" ]; then
@@ -77,11 +78,11 @@ EOF
     ;;
   python)
     # with its "extras" (flights[mcp]==0.11.1), minus its "omit" packages (declared, never imported)
-    pip_lock "$(python3 -I host/lib/mcp_host/mcp_registry.py requirement "$name")" "$dir/requirements.txt"
-    python3 -I host/lib/mcp_host/mcp_registry.py omit "$name" "$dir/requirements.txt"
+    pip_lock "$("$python" -I host/lib/mcp_host/mcp_registry.py requirement "$name")" "$dir/requirements.txt"
+    "$python" -I host/lib/mcp_host/mcp_registry.py omit "$name" "$dir/requirements.txt"
     ;;
   remote) echo "$name is a remote server: nothing to pin" ;;
   *) echo "unknown runtime $runtime" >&2; exit 1 ;;
 esac
 echo "next: put the version/integrity above into $dir/server.json (if it changed); registry check:"
-python3 -I host/lib/mcp_host/mcp_registry.py check
+"$python" -I host/lib/mcp_host/mcp_registry.py check

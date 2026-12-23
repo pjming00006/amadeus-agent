@@ -13,7 +13,10 @@ label=com.remote-agent.home-proxy
 app="$HOME/Library/Application Support/remote-agent-home-proxy"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/remote-agent-home-proxy.log"
-python=${PYTHON:-/usr/bin/python3}
+launcher="$here/../../scripts/dev-python.sh"
+case ${1:-} in
+  install|status) python=$("$launcher") ;;
+esac
 domain="gui/$(id -u)"
 
 [ "$(uname -s)" = Darwin ] || { echo "error: run this on the Mac that runs the home proxy" >&2; exit 1; }
@@ -21,9 +24,8 @@ domain="gui/$(id -u)"
 case "${1:-}" in
   install)
     [ -f "$app/config.json" ] || { echo "error: no config yet: run make home-line-setup first (README: Home line)" >&2; exit 1; }
-    "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
-      { echo "error: $python is missing or older than 3.9 (xcode-select --install, or PYTHON=/path/to/python3)" >&2; exit 1; }
     install -d -m 700 "$app"
+    checkout=$("$launcher" --install-agent "$app")
     install -m 644 "$here/home_proxy.py" "$here/../../host/lib/sandbox_net.py" "$app/"
     install -d -m 755 "$(dirname "$plist")" "$(dirname "$log")"
     cat >"$plist" <<PLIST
@@ -34,8 +36,9 @@ case "${1:-}" in
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$python</string>
-    <string>-I</string>
+    <string>$app/dev-python.sh</string>
+    <string>--run-agent</string>
+    <string>$checkout</string>
     <string>$app/home_proxy.py</string>
     <string>serve</string>
   </array>
@@ -54,7 +57,7 @@ PLIST
     ;;
   uninstall)
     launchctl bootout "$domain/$label" 2>/dev/null || true
-    rm -f "$plist" "$app/home_proxy.py" "$app/sandbox_net.py"
+    rm -f "$plist" "$app/home_proxy.py" "$app/sandbox_net.py" "$app/dev-python.sh"
     if [ "${PURGE:-0}" = 1 ]; then
       rm -rf "$app"
       echo "home proxy removed, with its config and token (make home-line-setup makes a new one)"

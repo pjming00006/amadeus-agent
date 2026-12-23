@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
-"""Home proxy: the Mac end of the browser's home line (docs/MCP.md "Home line", README "Home line").
+#!/bin/sh
+# Direct execution checks .venv first. Python reads this shell block as a string.
+""":"
+exec "$(dirname "$0")/../../scripts/dev-python.sh" --run "$0" "$@"
+":"""
+__doc__ = """Home proxy: the Mac end of the browser's home line (docs/MCP.md "Home line", README "Home line").
 
 The agent host's browser retries a page a site blocked (many block AWS addresses) once through this proxy, so
 the site sees the owner's home IP. It runs on the owner's Mac as a launchd agent (`make home-proxy-install`),
@@ -31,7 +35,7 @@ What it accepts, checked in this order (anything else is refused and logged):
 Every decision is one line in the log file (LOG, rotated at LOG_MAX). Stopping it (make home-proxy-uninstall,
 or quitting Tailscale) turns the home line off from this side: the host then fails fast and uses only AWS.
 
-Python 3.9+ (macOS's /usr/bin/python3), stdlib only.
+Uses the checkout's .venv Python (.python-version), stdlib only.
 """
 
 import argparse

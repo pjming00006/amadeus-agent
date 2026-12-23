@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Check and apply the same saved prod plan. Run from the current deploy checkout.
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
-tf=$1 tf_dir=$2 python=$3
+tf=$1 tf_dir=$2
 allow=()
 if [ "${ALLOW_HOST_TELEGRAM_ACCESS:-}" = 1 ]; then
   allow+=(--allow-access)

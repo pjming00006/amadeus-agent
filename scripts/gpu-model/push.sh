@@ -10,6 +10,7 @@
 # Uses .venv/bin/aws (make dev) and scripts/ssm-exec.sh. Region: AWS_REGION, else us-west-2.
 # shellcheck disable=SC2016 # the single-quoted commands expand on the box, not here
 set -euo pipefail
+python=$("$(dirname "$0")/../dev-python.sh")
 
 here=$(cd "$(dirname "$0")" && pwd)
 usage() { sed -n '2,9p' "$here/push.sh" >&2; exit 2; }
@@ -33,8 +34,8 @@ case "$cmd" in
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     COPYFILE_DISABLE=1 tar -C scripts -czf "$tmp/bundle.tgz" --exclude __pycache__ gpu-model
-    b64=$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "$tmp/bundle.tgz")
-    sum=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$b64")
+    b64=$("$python" -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "$tmp/bundle.tgz")
+    sum=$("$python" -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$b64")
     run 'systemctl is-active --quiet gpu-model-setup && { echo "setup already running" >&2; exit 1; };
          rm -rf /opt/gpu-model/upload && install -d -m 0700 /opt/gpu-model/upload'
     chunk=16000

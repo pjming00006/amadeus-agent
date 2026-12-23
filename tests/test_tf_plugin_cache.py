@@ -16,22 +16,25 @@ from support import ROOT
 
 import host_config
 
-SHOW = "show-tf-cache:\n\t@echo \"[$$TF_PLUGIN_CACHE_DIR]\"\n"
-
 
 @unittest.skipUnless(shutil.which("make"), "needs make")
 class MakefileCacheTest(unittest.TestCase):
     def setUp(self):
         self.home = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home, True)
-        self.extra = self.home / "show.mk"
-        self.extra.write_text(SHOW)
+        self.terraform = self.home / "terraform"
+        self.terraform.write_text(
+            '#!/bin/sh\n'
+            '[ -z "$TF_PLUGIN_CACHE_DIR" ] || [ -d "$TF_PLUGIN_CACHE_DIR" ] || exit 1\n'
+            'echo "[$TF_PLUGIN_CACHE_DIR]"\n'
+        )
+        self.terraform.chmod(0o755)
 
     def make(self, **env):
         e = {k: v for k, v in os.environ.items() if k != "TF_PLUGIN_CACHE_DIR"}
         e.update(HOME=str(self.home), **env)
-        out = subprocess.run(["make", "--no-print-directory", "-f", "Makefile", "-f", str(self.extra),
-                              "show-tf-cache"], cwd=ROOT, env=e, capture_output=True, text=True, check=True)
+        out = subprocess.run(["make", "-s", "--no-print-directory", "init", f"TERRAFORM={self.terraform}"],
+                             cwd=ROOT, env=e, capture_output=True, text=True, check=True)
         return out.stdout.strip()
 
     def test_default_is_the_hosts_cache_and_is_created(self):

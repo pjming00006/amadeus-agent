@@ -14,20 +14,22 @@ label=com.remote-agent.agent-browser
 app="$HOME/Library/Application Support/remote-agent-agent-browser"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/remote-agent-agent-browser.log"
-python=${PYTHON:-/usr/bin/python3}
+launcher="$here/../../scripts/dev-python.sh"
+case ${1:-} in
+  install|status) python=$("$launcher") ;;
+esac
 domain="gui/$(id -u)"
-files=(agent_browser.py home_proxy.py sandbox_net.py web_rules.py)
+files=(agent_browser.py home_proxy.py sandbox_net.py web_rules.py dev-python.sh)
 
 [ "$(uname -s)" = Darwin ] || { echo "error: run this on the Mac that runs the agent browser" >&2; exit 1; }
 
 case "${1:-}" in
   install)
     [ -f "$app/config.json" ] || { echo "error: no config yet: run make home-line-setup first (docs/setup/laptop-browser.md)" >&2; exit 1; }
-    "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
-      { echo "error: $python is missing or older than 3.9 (xcode-select --install, or PYTHON=/path/to/python3)" >&2; exit 1; }
     [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ] ||
       echo "warning: Google Chrome isn't in /Applications; install it (the agent browser uses its own profile, not yours)"
     install -d -m 700 "$app"
+    checkout=$("$launcher" --install-agent "$app")
     install -m 644 "$here/agent_browser.py" "$here/../home-proxy/home_proxy.py" "$here/../../host/lib/sandbox_net.py" \
       "$here/../../host/lib/web_rules.py" "$app/"
     install -d -m 755 "$(dirname "$plist")" "$(dirname "$log")"
@@ -39,8 +41,9 @@ case "${1:-}" in
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$python</string>
-    <string>-I</string>
+    <string>$app/dev-python.sh</string>
+    <string>--run-agent</string>
+    <string>$checkout</string>
     <string>$app/agent_browser.py</string>
     <string>serve</string>
   </array>

@@ -3,11 +3,12 @@
 # prints its stdout/stderr, and exits non-zero if it failed or is still running after an hour.
 # Usage: ssm-exec.sh <aws-cli> <region> <instance-id> <command...>
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 id=$3; shift 3
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
 cmd="$*"
-params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
+params=$("$python" -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
 
 cid=$("$aws" --region "$region" ssm send-command --instance-ids "$id" \
   --document-name AWS-RunShellScript --parameters "$params" \

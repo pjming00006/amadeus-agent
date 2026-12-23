@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
-"""Agent browser: a separate Chrome on the owner's Mac that host agents drive at the DOM level
+#!/bin/sh
+# Direct execution checks .venv first. Python reads this shell block as a string.
+""":"
+exec "$(dirname "$0")/../../scripts/dev-python.sh" --run "$0" "$@"
+":"""
+__doc__ = """Agent browser: a separate Chrome on the owner's Mac that host agents drive at the DOM level
 (docs/architecture/laptop-browser.md, docs/setup/laptop-browser.md).
 
 Some sites block the host's headless browser even through the home line: they look at the browser's
@@ -43,7 +47,7 @@ What it accepts from the host (checked in this order; everything else is refused
 - Bot checks and CAPTCHAs come back as "blocked" (web_rules.detect_block): never solved, never retried here.
 Every decision is one line in the log file (LOG, rotated at LOG_MAX), with the site's host name only.
 
-Python 3.9+ (macOS's /usr/bin/python3), stdlib only.
+Uses the checkout's .venv Python (.python-version), stdlib only.
 """
 
 import argparse

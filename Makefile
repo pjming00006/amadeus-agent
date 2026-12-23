@@ -15,7 +15,14 @@ RUFF       := $(VENV)/bin/ruff
 # pr_validate set it too). A TF_PLUGIN_CACHE_DIR already set (even empty) wins; the lock files are checked as usual.
 TF_PLUGIN_CACHE_DIR ?= $(HOME)/.cache/remote-agent/terraform-plugins
 export TF_PLUGIN_CACHE_DIR
-$(if $(TF_PLUGIN_CACHE_DIR),$(shell mkdir -p "$(TF_PLUGIN_CACHE_DIR)"))
+
+# Order the check before cache creation even under make -j. Terraform-only
+# commands can still use their cache without a working Python environment.
+.PHONY: python-tf-cache
+python-tf-cache: check-python
+.PHONY: tf-cache
+python-tf-cache tf-cache:
+	@if [ -n "$$TF_PLUGIN_CACHE_DIR" ]; then mkdir -p "$$TF_PLUGIN_CACHE_DIR"; fi
 
 # Files `make validate` lints, so a new script needs no registering: *.sh / *.py by extension,
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
@@ -57,14 +64,23 @@ define ssm_run
 	  --parameters '{"command":["$(1)"]}'
 endef
 
-# Fails fast with a clear message instead of running aws with empty --target/--region.
+# AWS-only targets (including stop and shell) still work during a Python upgrade.
+# Both rules check the Terraform outputs before calling AWS.
 .PHONY: host-ids
-host-ids:
+host-ids: python-tf-cache
+.PHONY: aws-host-ids
+aws-host-ids: tf-cache
+host-ids aws-host-ids:
 	@[ -n "$(INSTANCE_ID)" ] && [ -n "$(REGION)" ] || { \
 	  echo "error: could not read instance_id/region from Terraform outputs." >&2; \
 	  echo "       check .env (AWS_PROFILE), run 'make whoami' and 'make init'." >&2; exit 1; }
 
 ##@ Dev environment
+# Check before make expands any recipes that read Terraform outputs or call Python.
+.PHONY: check-python
+check-python:
+	$(if $(shell ./scripts/dev-python.sh 2>/dev/null),,$(error Run 'make dev-code' or 'make dev' to set up Python in .venv))
+
 .PHONY: dev
 dev: ## Create/refresh .venv with pinned tools: Python packages, Terraform, AWS CLI, SSM plugin (run first)
 	./scripts/dev-setup.sh
@@ -74,7 +90,7 @@ dev-code: ## Python packages only (enough for make validate-code): no Terraform,
 	./scripts/dev-setup.sh --code-only
 
 .PHONY: dev-lock
-dev-lock: ## Re-pin requirements-dev.txt from requirements-dev.in
+dev-lock: check-python ## Re-pin requirements-dev.txt from requirements-dev.in
 	$(VENV)/bin/pip-compile --quiet --strip-extras --output-file requirements-dev.txt requirements-dev.in
 
 .PHONY: whoami
@@ -83,27 +99,27 @@ whoami: ## Show which AWS identity make will use
 
 ##@ Public export
 .PHONY: export
-export: ## On the host: build the sanitized public copy + report in ~/export-build (OUT=dir; export/README.md)
+export: check-python ## On the host: build the sanitized public copy + report in ~/export-build (OUT=dir; export/README.md)
 	$(VENV)/bin/python export/build.py $(if $(OUT),--out "$(OUT)")
 
 ##@ Infrastructure
 .PHONY: bootstrap
-bootstrap: ## One-time: create the S3 bucket for Terraform state
+bootstrap: tf-cache ## One-time: create the S3 bucket for Terraform state
 	$(TERRAFORM) -chdir=terraform/bootstrap init
 	$(TERRAFORM) -chdir=terraform/bootstrap apply
 
 .PHONY: init
-init: ## terraform init against the remote backend (needs backend.hcl)
+init: tf-cache ## terraform init against the remote backend (needs backend.hcl)
 	$(TF) init -backend-config=backend.hcl
 
 .PHONY: plan
-plan: ## terraform plan
+plan: tf-cache ## terraform plan
 	$(TF) plan
 
 .PHONY: apply
-apply: ## terraform apply (infra + upload host/ bundle + config)
+apply: $(if $(filter prod deploy,$(ENV) $(MAKECMDGOALS)),python-tf-cache,tf-cache) ## terraform apply (infra + upload host/ bundle + config)
 ifeq ($(ENV),prod)
-	bash ./scripts/apply-prod.sh "$(TERRAFORM)" "$(TF_DIR)" "$(VENV)/bin/python"
+	bash ./scripts/apply-prod.sh "$(TERRAFORM)" "$(TF_DIR)"
 	$(DEPLOY_SETUP) sync --if-enabled "$(TF_DIR)/terraform.tfvars"
 else
 	$(TF) apply
@@ -115,32 +131,32 @@ deploy: apply host-ids ## Apply, then make the running host pull the new bundle/
 
 ##@ Power (instance stops; data volume and logins persist)
 .PHONY: start
-start: host-ids ## Start the instance
+start: aws-host-ids ## Start the instance
 	$(AWS) ec2 start-instances --instance-ids $(INSTANCE_ID) --query 'StartingInstances[0].CurrentState.Name' --output text
 
 .PHONY: stop
-stop: host-ids ## Stop the instance (compute billing stops; ~$3/mo for disks remains)
+stop: aws-host-ids ## Stop the instance (compute billing stops; ~$3/mo for disks remains)
 	$(AWS) ec2 stop-instances --instance-ids $(INSTANCE_ID) --query 'StoppingInstances[0].CurrentState.Name' --output text
 
 .PHONY: state
-state: host-ids ## Show instance power state
+state: aws-host-ids ## Show instance power state
 	@$(AWS) ec2 describe-instances --instance-ids $(INSTANCE_ID) --query 'Reservations[0].Instances[0].State.Name' --output text
 
 ##@ Agent
 .PHONY: login
-login: host-ids ## Interactive one-time subscription login for the current provider
+login: aws-host-ids ## Interactive one-time subscription login for the current provider
 	$(call ssm_run,sudo agentctl login)
 
 .PHONY: status
-status: host-ids ## Service + provider auth status
+status: aws-host-ids ## Service + provider auth status
 	$(call ssm_run,sudo agentctl status)
 
 .PHONY: attach
-attach: host-ids ## Attach to the agent's tmux session (detach: Ctrl-b d)
+attach: aws-host-ids ## Attach to the agent's tmux session (detach: Ctrl-b d)
 	$(call ssm_run,sudo agentctl attach)
 
 .PHONY: logs
-logs: host-ids ## Recent service logs
+logs: aws-host-ids ## Recent service logs
 	$(call ssm_run,sudo agentctl logs)
 
 .PHONY: repo-add
@@ -149,7 +165,7 @@ repo-add: host-ids ## Give the agent one GitHub repo: REPO=owner/name (deploy ke
 	./scripts/repo-add.sh "$(EXEC)" "$(REPO)"
 
 .PHONY: shell
-shell: host-ids ## Plain shell on the host via SSM
+shell: aws-host-ids ## Plain shell on the host via SSM
 	$(AWS) ssm start-session --target $(INSTANCE_ID)
 
 ##@ Apps with secrets (host/apps/<app>.json, run by ra-app; README: "Apps with secrets")
@@ -175,10 +191,8 @@ gateway-secret: host-ids ## Store a model provider key root-only on the host, se
 	./scripts/gateway-secret.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(NAME)" "$(FILE)"
 
 .PHONY: gpu-key
-gpu-key: host-ids ## Copy the GPU box's vLLM API key to the gateway (vllm_api_key), sealed box -> host; the box must run
-	@box=$$($(TF_ENV) $(TF) output -json gpu_model 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v or {}).get("instance_id", ""))' 2>/dev/null); \
-	[ -n "$$box" ] || { echo "error: no GPU box in the Terraform outputs (gpu_model_enabled = true? make init?)" >&2; exit 1; }; \
-	./scripts/gpu-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$$box"
+gpu-key: gpu-ids ## Copy the GPU box's vLLM API key to the gateway (vllm_api_key), sealed box -> host; the box must run
+	./scripts/gpu-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(GPU_BOX)"
 
 .PHONY: gateway-status
 gateway-status: host-ids ## Model gateway: units, health, aliases, which keys are set (names only)
@@ -186,7 +200,7 @@ gateway-status: host-ids ## Model gateway: units, health, aliases, which keys ar
 
 ##@ GPU model box from the laptop (docs/setup/gpu-model.md; bypasses the host's ra-gpu and its daily cap)
 # The box's instance id from the gpu_model output (empty when gpu_model_enabled = false).
-GPU_BOX = $(eval GPU_BOX := $(shell $(TF_ENV) $(TF) output -json gpu_model 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v or {}).get("instance_id", ""))' 2>/dev/null))$(GPU_BOX)
+GPU_BOX = $(eval GPU_BOX := $(shell $(TF_ENV) $(TF) output -json gpu_model 2>/dev/null | "$(VENV)/bin/python" -c 'import json,sys; v=json.load(sys.stdin); print((v or {}).get("instance_id", ""))' 2>/dev/null))$(GPU_BOX)
 # Running On-Demand G and VT instances, in vCPUs (a g6.xlarge needs 4; new accounts have 0).
 GPU_QUOTA = --service-code ec2 --quota-code L-DB2E81BA
 
@@ -208,7 +222,7 @@ gpu-status: gpu-ids ## The GPU box's EC2 state (vLLM's health: sudo ra-gpu statu
 	  --query 'Reservations[0].Instances[0].[InstanceId,InstanceType,State.Name,LaunchTime]'
 
 .PHONY: gpu-quota
-gpu-quota: host-ids ## The account's vCPU quota for G instances (a g6.xlarge needs 4) and its increase requests
+gpu-quota: aws-host-ids ## The account's vCPU quota for G instances (a g6.xlarge needs 4) and its increase requests
 	@echo "Quota (vCPUs):"; $(AWS) service-quotas get-service-quota $(GPU_QUOTA) --query 'Quota.Value' --output text \
 	  || echo "  not applied yet: the default, 0 for a new account"
 	@echo "Increase requests (created, vCPUs, status):"; \
@@ -259,7 +273,7 @@ github-webhook: host-ids ## Create the GitHub webhook secret and show the webhoo
 	WEBHOOK_REPOS="$(call tf_output,wake_github_webhook_repos)" $(WAKE) github-webhook "$(REPO)" $(FLAGS)
 
 .PHONY: wake-logs
-wake-logs: host-ids ## Recent wake bot logs
+wake-logs: aws-host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
 	  | tr '\t' '\n' | grep -vE '^(START|END|REPORT|Duration|Billed|Memory|Max Memory|Init Duration|$$)'
@@ -272,7 +286,7 @@ home-line-setup: host-ids ## Join the host to your tailnet + pair it with this M
 	./scripts/home-line-setup.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID)
 
 .PHONY: home-proxy-install
-home-proxy-install: ## On the Mac: install/update the home-line proxy (launchd agent, starts at login)
+home-proxy-install: check-python ## On the Mac: install/update the home-line proxy (launchd agent, starts at login)
 	./laptop/home-proxy/home-proxy.sh install
 
 .PHONY: home-proxy-uninstall
@@ -280,12 +294,12 @@ home-proxy-uninstall: ## On the Mac: stop and remove the home-line proxy (PURGE=
 	PURGE=$(PURGE) ./laptop/home-proxy/home-proxy.sh uninstall
 
 .PHONY: home-proxy-status
-home-proxy-status: ## On the Mac: is the home-line proxy running, its config (no token), last log lines
+home-proxy-status: check-python ## On the Mac: is the home-line proxy running, its config (no token), last log lines
 	./laptop/home-proxy/home-proxy.sh status
 
 ##@ Laptop agent browser (docs/setup/laptop-browser.md; run these on the Mac, after make home-line-setup)
 .PHONY: agent-browser-install
-agent-browser-install: ## On the Mac: install/update the agent Chrome daemon (launchd agent, own Chrome profile)
+agent-browser-install: check-python ## On the Mac: install/update the agent Chrome daemon (launchd agent, own Chrome profile)
 	./laptop/agent-browser/agent-browser.sh install
 
 .PHONY: agent-browser-uninstall
@@ -293,7 +307,7 @@ agent-browser-uninstall: ## On the Mac: stop and remove the agent Chrome daemon 
 	PURGE=$(PURGE) ./laptop/agent-browser/agent-browser.sh uninstall
 
 .PHONY: agent-browser-status
-agent-browser-status: ## On the Mac: is the agent Chrome daemon running, its config (no token), profile checks, log
+agent-browser-status: check-python ## On the Mac: is the agent Chrome daemon running, its config (no token), profile checks, log
 	./laptop/agent-browser/agent-browser.sh status
 
 .PHONY: agent-browser-reset
@@ -323,18 +337,18 @@ deploy-mark: host-ids ## After a laptop deploy of a rewritten main: Telegram /de
 	$(DEPLOY_SETUP) mark $(SHA)
 
 ##@ Quality
-cli-pin: ## Pin an agent CLI's version + sha256: CLI=claude|codex [VERSION=x.y.z] (default: newest; README "Agent CLI versions")
+cli-pin: check-python ## Pin an agent CLI's version + sha256: CLI=claude|codex [VERSION=x.y.z] (default: newest; README "Agent CLI versions")
 	@[ -n "$(CLI)" ] || { echo "usage: make cli-pin CLI=claude|codex [VERSION=x.y.z]" >&2; exit 2; }
 	$(VENV)/bin/python -I scripts/cli-pin.py pin $(CLI) $(VERSION)
 
 LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
 
 .PHONY: lock
-lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
+lock: tf-cache ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
 	for d in terraform/bootstrap terraform/envs/*/; do $(TERRAFORM) -chdir=$$d init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$d providers lock $(LOCK_PLATFORMS) >/dev/null || exit 1; done
 
 .PHONY: fmt
-fmt: ## terraform fmt
+fmt: tf-cache ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
 validate_step = $(if $(filter 1,$(V)),,@./scripts/validate-step.sh "$(1)")
@@ -359,21 +373,21 @@ endef
 
 # The dev job runner looks for a literal `validate:` rule (host/lib/devjobs/dev_job_sync.py repo_check): keep it.
 .PHONY: validate
-validate: ## Full check: validate-terraform, then validate-code (needs make dev)
+validate: python-tf-cache ## Full check: validate-terraform, then validate-code (needs make dev)
 	$(validate_terraform_steps)
 	$(validate_code_steps)
 
 .PHONY: validate-terraform
-validate-terraform: ## fmt check + validate every root module (no backend needed) + offline plan tests (needs make dev)
+validate-terraform: tf-cache ## fmt check + validate every root module (no backend needed) + offline plan tests (needs make dev)
 	$(validate_terraform_steps)
 
 .PHONY: validate-code
-validate-code: ## Unlinted-file check, ShellCheck, Python syntax, Ruff, offline tests (no Terraform; make dev-code is enough)
+validate-code: check-python ## Unlinted-file check, ShellCheck, Python syntax, Ruff, offline tests (no Terraform; make dev-code is enough)
 	$(validate_code_steps)
 
 .PHONY: test
 test: export T := $(T)
-test: ## Offline Python tests (T="files, dotted names, or patterns" to select tests)
+test: check-python ## Offline Python tests (T="files, dotted names, or patterns" to select tests)
 	set -f; $(test_command) $$T
 
 .PHONY: help

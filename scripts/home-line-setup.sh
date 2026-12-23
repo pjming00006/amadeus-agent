@@ -15,6 +15,7 @@
 # MAC_IP= overrides this Mac's Tailscale address, PORT= the proxy port (8787).
 # Usage: home-line-setup.sh <aws-cli> <region> <instance-id>
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 id=$3
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
@@ -27,7 +28,7 @@ port=${PORT:-8787}
 echo "This Mac's Tailscale address: $mac_ip (proxy port $port)"
 read -rsp "Tailscale auth key for the host (tskey-auth-..., tagged tag:ra-host; Enter if the host already joined): " key
 echo
-HOME_LINE_AUTH_KEY=$key python3 -I - "$here" "$aws" "$region" "$id" "$mac_ip" "$port" <<'PY'
+HOME_LINE_AUTH_KEY=$key "$python" -I - "$here" "$aws" "$region" "$id" "$mac_ip" "$port" <<'PY'
 import importlib.machinery, importlib.util, os, re, subprocess, sys
 
 here, aws, region, iid, mac_ip, port = sys.argv[1:]

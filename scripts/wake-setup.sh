@@ -11,6 +11,7 @@
 #        wake-setup.sh <aws-cli> <region> <function-url> <wake-secrets-prefix> github-webhook owner/name [--rotate]
 #          (WEBHOOK_REPOS: the bot's allowlist, comma-separated, from `terraform output wake_github_webhook_repos`)
 set -euo pipefail
+python=$("$(dirname "$0")/dev-python.sh")
 
 aws=$1 region=$2 url=${3%/} prefix=$4 cmd=${5:-} flag=${6:-}
 export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
@@ -26,7 +27,7 @@ get_secret() {
 put_secret() {
   local name=$1 tmp rc=0
   tmp=$(umask 077; mktemp)
-  python3 -c 'import json,sys; print(json.dumps({"Name": sys.argv[1], "Type": "SecureString", "Overwrite": True, "Value": sys.stdin.read().rstrip("\n")}))' \
+  "$python" -c 'import json,sys; print(json.dumps({"Name": sys.argv[1], "Type": "SecureString", "Overwrite": True, "Value": sys.stdin.read().rstrip("\n")}))' \
     "$prefix/$name" >"$tmp"
   "$aws" --region "$region" ssm put-parameter --cli-input-json "file://$tmp" >/dev/null || rc=$?
   rm -f "$tmp"
@@ -34,11 +35,11 @@ put_secret() {
   echo "stored $prefix/$name"
 }
 
-random_secret() { python3 -c 'import secrets; print(secrets.token_urlsafe(32))'; }
+random_secret() { "$python" -c 'import secrets; print(secrets.token_urlsafe(32))'; }
 
 # The token and webhook secret stay off argv.
 telegram_api() {
-  printf '%s\n%s' "$1" "$3" | python3 -I "$(dirname "$0")/../host/lib/chat/telegram_failures.py" "$2"
+  printf '%s\n%s' "$1" "$3" | "$python" -I "$(dirname "$0")/../host/lib/chat/telegram_failures.py" "$2"
 }
 
 setup_telegram() {
@@ -67,7 +68,7 @@ setup_telegram() {
   telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message","callback_query","message_reaction","my_chat_member","stopped_message_generation"],"drop_pending_updates":true}' \
     "$url" "$webhook_secret")" >/dev/null
   # The menu comes from MENU in the Lambda's commands.py (stdlib only, so -I is safe).
-  telegram_api "$token" setMyCommands "$(python3 -I "$(dirname "$0")/../terraform/modules/wake-bot/src/commands.py")" >/dev/null
+  telegram_api "$token" setMyCommands "$("$python" -I "$(dirname "$0")/../terraform/modules/wake-bot/src/commands.py")" >/dev/null
   echo "webhook registered for @$me"
 
   # The allowlist steps are only needed the first time (no user IDs yet).
