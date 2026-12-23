@@ -303,6 +303,8 @@ host/lib/devjobs/loop_content.py      the content under the activity log's job a
                             check from its step_reports; a result's summary
 host/lib/devjobs/pr_overrides.py      records owner overrides (agent-dev override), posts the PR comment, renders the one text
                             the comment and every prompt use
+host/lib/devjobs/outside_review.py    takes a marked GitHub review by an agent outside this host: checks the head, grades the
+                            findings, keeps the record and logs the fact
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
 host/lib/devjobs/pr_sub_prompt.py     formats PR events, job progress and review reports for subscription turns

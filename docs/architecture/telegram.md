@@ -340,7 +340,8 @@ groups. Both default to `on`. Platforms without an adapter get no Feed.
   cancelled, deploy result and rollback, email sent / discarded, Drive share done, calendar change approved,
   repo created, ra-app request approved, dev jobs queued / done / failed, and [Subscription](pr-subscriptions.md)
   starts, delivered events and endings, and the latest [owner override](dev-jobs.md#owner-overrides) recorded or
-  applied per PR (id and count, never its text). Each Subscription appears only outside its own conversation. A queued
+  applied per PR (id and count, never its text), and the latest [outside review](dev-jobs.md#outside-reviews) per PR
+  (outcome and count, marked self-reported). Each Subscription appears only outside its own conversation. A queued
   job's entry goes once it starts or the owner stops it, and nothing shows for either.
 - **Not repeated here:** a request made in this conversation (its decision lines say it) and anything
   `chat_decisions` put in this conversation as a line (e.g. a deploy result in the owner's current one).

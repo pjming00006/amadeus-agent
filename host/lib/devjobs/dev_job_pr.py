@@ -15,7 +15,7 @@ message had none. With no block anywhere the Runner asks the same review session
 import json
 import re
 
-from ra_common import overrides
+from ra_common import loop_events, overrides
 
 PR_SECTIONS = ("Why", "What", "Validation", "Deployment")
 TASK_BLOCK_START = "<details><summary>Task (dev job "
@@ -164,6 +164,14 @@ def set_aside_texts(findings):
                                              f"(\"{f['owner_decision']}\")" for f in findings)] if findings else []
 
 
+def review_report(rnd, head, result):
+    """One graded review as kept in review_reports (lib/devjobs/loop_content.py reads it)."""
+    report = {"round": rnd, "head": head, "verdict": result["verdict"], "findings": finding_texts(result["findings"])}
+    if result.get("set_aside"):
+        report["set_aside"] = set_aside_texts(result["set_aside"])
+    return report
+
+
 def format_findings(result, *, blocking_only=False):
     findings = blocking_findings(result) if blocking_only else result["findings"]
     out = [f"Reviewer summary: {result['summary']}", ""] if findings == result["findings"] else []
@@ -181,7 +189,8 @@ def format_reviews(reviews, job, legacy=False):
         if not findings and not review.get("head"):
             continue
         rnd = review.get("round", job.get("round", "?"))
-        label = "Merge review" if rnd == "merge" else f"Review round {rnd}"
+        label = {"merge": "Merge review", loop_events.OUTSIDE: "Outside review (self-reported)"}.get(
+            rnd, f"Review round {rnd}")
         if review.get("unpublished"):
             label += " (not published to GitHub)"
         if legacy:

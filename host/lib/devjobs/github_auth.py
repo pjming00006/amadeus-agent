@@ -184,6 +184,9 @@ class GitHub:
     def get_pr(self, number):
         return self.call("GET", f"/pulls/{int(number)}")
 
+    def get_review(self, number, review_id):
+        return self.call("GET", f"/pulls/{int(number)}/reviews/{int(review_id)}")
+
     def open_pr_for(self, branch):
         """The open PR whose head is `branch` of this repo (not a fork), or None."""
         owner = self.repo.split("/", 1)[0]

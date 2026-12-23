@@ -86,6 +86,10 @@ failed, with a try count) and its binding and push accounting.
   PR's author, a dev job or not, says it applied it) reach every Subscription on the PR by repo and PR, like a finished
   review. The fact carries an id and a count, and the turn gets the text from root's record
   ([Owner overrides](dev-jobs.md#owner-overrides)). Neither can request a review or an extension.
+- **Outside reviews.** A review an agent outside this host left on the PR is a `review_completed` fact too, with round
+  `outside`. The chat bridge logs it after grading the findings, and they are read from the review's own record. The
+  event is labelled self-reported and, like any finished review, can't request a review or an extension
+  ([Outside reviews](dev-jobs.md#outside-reviews)).
 - **Matching.** A PR fact counts for a Subscription by repo and pinned PR, after the scan that pinned it (that
   scan's own facts are its baseline). A job fact counts through its job: the job the Subscription was set for, or
   the PR the job works on (its record, or the `job_pr` link when the record is gone), as
@@ -217,8 +221,8 @@ or publishing a review of another head. A granted review leaves the PR's file le
 | `/run/remote-agent/turns/*.json`, root 0644 | `ra-turn begin` | Root tools and `turn_record.current` |
 
 Only the bridge process may use `sudo ra-turn verify sub`, `pin sub` and `note sub`, and `note fact` for PR facts
-(job facts: the dev-job worker only; `override_applied`: either; `override_recorded`: the owner's chat turn that
-recorded it). `note job` (dev jobs'
+(job facts: the dev-job worker only, except an outside review: the bridge only; `override_applied`: either;
+`override_recorded`: the owner's chat turn that recorded it). `note job` (dev jobs'
 lifecycle lines) is described in [Loop events](activity-log.md#loop-events). Root accepts `end sub`
 from the bridge or a cancellation from the owner's chat turn. In a normal Codex chat the `pr-sub` prefix rule
 lets the CLI run outside the sandbox.
@@ -229,7 +233,8 @@ An owner decision on 2026-12-22 grades `loop.extend` attached in an owner chat t
 (FYI card with Revoke only) as a followup.
 Owner decisions on 2026-12-19 leave three followups. Restarts, crashes and lost webhooks can lose or repeat
 events. A missing session gets no recovery beyond the notice. An event skipped for a usage limit or provider
-error is not retried. Comments and reviews do not trigger events. Without `loop.extend`, Subscriptions never
+error is not retried. Comments and reviews do not trigger events, except an [outside
+review](dev-jobs.md#outside-reviews). Without `loop.extend`, Subscriptions never
 start fixes or make decisions. With it, an event turn may decide once to continue an exhausted dev loop, which
 then makes fixes on the PR.
 Follow-ups from review rounds 2 and 3 (owner decisions 2026-12-22): root records the `loop.extend` use when it

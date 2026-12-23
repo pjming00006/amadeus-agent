@@ -10,6 +10,7 @@ review, ends the job "needs attention", never "ready to merge".
 from dataclasses import asdict
 
 from chat.notice_format import shorten
+from ra_common import loop_events
 from ra_common.text import one_line
 from devjobs import loop_content, loop_controller, loop_facts, loop_recovery, pr_overrides, pr_subscriptions
 from devjobs.dev_job_cards import followups_line, review_rounds
@@ -313,8 +314,9 @@ class JobSteps:
         return last_comment
 
     def open_review(self):
-        """Reuse only the latest authenticated review on the exact live checkout."""
-        candidates = (j for j in self._list_jobs() if j["id"] != self.job["id"] and j.get("review_commit")
+        """Reuse only the latest authenticated review on the exact live checkout, a job's or an outside one."""
+        candidates = (j for j in (*self._list_jobs(), *loop_content.outside_reviews())
+                      if j["id"] != self.job["id"] and j.get("review_commit")
                       and j.get("repo") == self.job["repo"] and j.get("pr_number") == self.pr_number
                       and j.get("finished"))
         prior = max(candidates, key=lambda j: (j["finished"], j.get("lease_decided_at", 0), j.get("created", "")),
@@ -494,9 +496,11 @@ class JobSteps:
 
         rounds = review_rounds(self.job)
         review_round = rnd or self.job["previous_round"]
-        label = "the merge review" if review_round == "merge" else f"review round {review_round}"
+        label = {"merge": "the merge review", loop_events.OUTSIDE: "an outside review"}.get(
+            review_round, f"review round {review_round}")
+        source = label if review_round == loop_events.OUTSIDE else f"{label} of the previous job"
         position = (f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}."
-                    if rnd else f"The owner queued this fix after {label} of the previous job.")
+                    if rnd else f"The owner queued this fix after {source}.")
         return (
             f"Task:\n{self.job['task']}\n\n"
             f"{position} "

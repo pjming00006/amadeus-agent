@@ -47,7 +47,8 @@ flowchart LR
     `job finish` (done or failed), see
     [Loop events](#loop-events);
   - `ra-turn note fact` (root) for the loop's facts: `github pr_push|pr_ready|pr_merged|pr_closed` from the chat
-    bridge, `job dev_completed|review_completed|job_pr` from the dev-job worker (outcome done, actor system),
+    bridge, `job dev_completed|review_completed|job_pr` from the dev-job worker (outcome done, actor system; an outside
+    review's `review_completed` from the bridge),
     `github override_recorded` from the owner's chat turn and `github override_applied` from the worker or the bridge,
     each fact once (see [Loop events](#loop-events));
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
@@ -140,14 +141,15 @@ details root writes and how readers take them.
 | `github unsubscribe` | root itself (`end sub`) | `active: true` when the card had gone out |
 | `github pr_push` / `pr_ready` / `pr_merged` / `pr_closed` done (facts) | the chat bridge after each PR scan (`loop_facts.observe_prs`: the open agent PRs `pr_sync` lists and every subscribed PR) | repo, PR, head; a push's job and a ready's `opened` |
 | `job dev_completed` / `review_completed` done (facts, request id: the job id) | the dev-job worker after a published step or a finished review (`pr_subscriptions.job_progress`) | root signed the job; repo, origin and producer (the job's agent) from root's copy; PR, round, head, verdict, findings checked |
+| `job review_completed` done with round `outside` (fact, `self_reported`, request id: `gh-<GitHub's review id>`) | the chat bridge, once it graded an [outside review](dev-jobs.md#outside-reviews) | the caller; repo, PR, head, verdict and findings checked; producer `outside`. There is no job or origin behind it |
 | `github override_recorded` done (fact) | the owner's chat turn that recorded it (`agent-dev override`) | an owner chat turn; the override id is the one in root's current record, and the count and origin come from it |
 | `github override_applied` done (fact, `self_reported`) | the dev-job worker after publishing a fix, or the chat bridge when a scanned PR's body has an outside author's "Owner overrides seen/applied" line | root has overrides for that PR; the override id; the count and origin come from root's record (an earlier record's count is the author's). For a job, as for `dev_completed`, with `job` in the details. It is the author's claim, not a check |
 | `job job_pr` done (fact) | the dev-job worker when the job opens or adopts its PR (`record_pr`) | as above; a continuation's PR must be the one root signed |
 
 - **Details.** The origin (`chat`, `conv`) and the clone (`repo`) come from root's own signed copy of the job or the
   Subscription, never from the request. The caller passes only fixed codes, ids and counts, which root checks:
-  `pr`, `round` (0-99 or `merge`), `verdict` (approve, changes, clean, needs_attention, accepted, failed, pr_wait,
-  unknown), `findings` (a count). A queued job's PR (`pr` once it has one, `continues` for a continuation) comes
+  `pr`, `round` (0-99, `merge` or `outside`), `verdict` (approve, changes, clean, needs_attention, accepted,
+  failed, pr_wait, unknown), `findings` (a count). A queued job's PR (`pr` once it has one, `continues` for a continuation) comes
   from root's copy too. On finish the worker can include the last known `head`, `reviewed_head`
   and `phase` (ended, exhausted, stopped or unpublished). Root checks commit IDs and phase codes.
   A Subscription delivery stores these three values in order in one `finish` list, with `-` for
@@ -177,7 +179,8 @@ details root writes and how readers take them.
   including the lines of jobs linked to it (`loop_events.about_pr()`: a job line naming the PR or a `job_pr`
   fact). Individual facts stay out of the ordinary Feed, except `override_recorded` and `override_applied`: the
   Feed shows the latest of them per PR with its count. The text stays in root's record
-  ([Owner overrides](dev-jobs.md#owner-overrides)).
+  ([Owner overrides](dev-jobs.md#owner-overrides)). An outside review's `review_completed` shows the same way, with its
+  outcome and finding count, marked self-reported.
 - **Content.** `host/lib/devjobs/loop_content.py` reads what a line points at: `report(job, round, head)` from the
   job's `review_reports`, which keeps every round (a later round never drops an earlier one), `step(job, round,
   head)` from its `step_reports` (each published step's summary and check), and `reviews(job)`, the latest full

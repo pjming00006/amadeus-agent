@@ -101,6 +101,23 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
   for later commits. Read it again before each push. When the change follows it, put its "Owner overrides
   seen/applied" line in the PR body before you push: the host logs it. Dev jobs and reviews on the host get the same
   text in their prompt ([Owner overrides](docs/architecture/dev-jobs.md#owner-overrides)).
+- **Outside reviews (reviewers that aren't a dev job here):** review an `agent/*` PR with one GitHub PR review: event
+  `COMMENT`, `commit_id` the PR's current head, and `[outside-review]` as the body's first line. Read the diff and grade
+  by the [review policy](docs/REVIEW-POLICY.md) and the newest `[owner-override]` comment. Below the marker, write what
+  you like and end with one block in the format our review jobs use:
+
+  ```json
+  {"verdict": "approve" | "changes", "summary": "one paragraph",
+    "findings": [{"file": "path", "line": 0, "issue": "...", "fix": "...",
+      "effect": "...", "trigger": "...", "trigger_reason": "...", "rule": "...", "policy_case": "...",
+      "accepted_by_brief": "...", "owner_override": "..."}]}
+  ```
+
+  `host/lib/prompts/review-rules.md` explains each field (skip its `receipts`). The host computes the severity and the
+  verdict from `effect`, `trigger` and `policy_case`; a finding without `effect`, `trigger` and `rule` counts as at
+  least major. A review without the marker, without a readable block or on an older commit is ignored, so review again
+  after a push. The latest one counts, and the next dev job continuing the PR fixes its blockers and majors first
+  ([Outside reviews](docs/architecture/dev-jobs.md#outside-reviews)).
 - **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
   outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently

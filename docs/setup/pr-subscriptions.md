@@ -16,13 +16,13 @@ A Subscription lets one conversation follow a PR of any repo cloned in `~/worksp
    From the repo root on the laptop, run `make deploy` to update the webhook and the host's copy of the
    allowlist.
 3. Create its webhook: `make github-webhook REPO=owner/web-app` prints the payload URL, content type and secret to
-   enter in GitHub (repo Settings → Webhooks → Add webhook), with the events **Pushes** and **Pull requests**. One
-   webhook secret serves every repo.
+   enter in GitHub (repo Settings → Webhooks → Add webhook), with the events **Pushes**, **Pull requests** and
+   **Pull request reviews**. One webhook secret serves every repo.
 
 Without a webhook, subscribed PRs are checked only when the chat bridge starts (it scans every repo a dev job ran on
 or a live Subscription follows). There is no polling timer. For same-repo `agent/*` PRs, the PR Subscription Feed reports new
 commits, readiness, merges, closures and dev job progress and results. CI results, PR comments
-and GitHub reviews alone don't trigger events.
+and GitHub reviews alone don't trigger events, except a marked [review from outside](dev-jobs.md).
 
 During a dev job, the conversation gets each published change with its check result and commit,
 plus the findings from each review. It can stay silent when work is on track or flag drift and

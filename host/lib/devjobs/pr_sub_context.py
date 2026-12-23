@@ -71,7 +71,8 @@ def words(event, *, board=False):
         if result == "failed":
             outcome = "job failed"
         rnd, count = event.get("round"), event.get("findings")
-        label = f"review round {rnd}" if type(rnd) is int else "merge review" if rnd == "merge" else "review"
+        label = f"review round {rnd}" if type(rnd) is int else {
+            "merge": "merge review", loop_events.OUTSIDE: "outside review (self-reported)"}.get(rnd, "review")
         if (rnd or count) and outcome == "review approved":
             outcome = "approved"  # the round label already says review
         if type(count) is int and count > 0:

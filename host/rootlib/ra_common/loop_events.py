@@ -18,6 +18,9 @@ and content), so the same fact written or read twice is one fact; root writes ea
                              already ready)
   job dev_completed | review_completed               the dev-job worker published a step or finished a review
                              (job, repo, pr, round, head, verdict, findings, producer: the job's agent)
+  job review_completed       with round "outside": the chat bridge took a review an agent outside this host left on the
+                             PR (host/lib/devjobs/outside_review.py). Its job is that review's record (OUTSIDE_ID),
+                             its producer "outside", and root adds "self_reported": true
   job job_pr                 the dev-job worker opened or adopted the job's PR (job, repo, pr)
   github override_recorded   the owner recorded overrides for a PR in chat (repo, pr, override: the record's id,
                              decisions: how many stand now); its text stays in root's record (overrides.py)
@@ -26,7 +29,8 @@ and content), so the same fact written or read twice is one fact; root writes ea
                              author's line in the PR body. The author's own claim: root adds "self_reported": true
 Root takes the origin (chat, conversation) and the clone's name from its own signed copy (of the job or the
 Subscription), never from the request. The rest are fixed codes, ids and counts the caller passes and root checks:
-pr, continues (the PR a continuation picks up), round (a number or "merge"), verdict (VERDICTS), findings (a count).
+pr, continues (the PR a continuation picks up), round (a number, "merge" or "outside"), verdict (VERDICTS),
+findings (a count).
 
 The readers take these events as they are: feed_item() maps one to the Feed's item fields
 (host/lib/chat/chat_elsewhere.py).
@@ -55,6 +59,8 @@ GITHUB_FACTS = (*PR_FACTS, *OVERRIDE_FACTS)  # the facts with source "github"; t
 FACTS = (*GITHUB_FACTS, *JOB_FACTS)
 FACT_ID = re.compile(r"f_[0-9a-f]{16}").fullmatch
 ROUND_MAX = 99
+OUTSIDE = "outside"  # the round and the producer of a review from outside this host
+OUTSIDE_ID = re.compile(r"gh-[1-9][0-9]{0,15}").fullmatch  # its record's id: GitHub's review id
 PR_MAX = 10**9
 
 
@@ -73,7 +79,7 @@ def pr_number(value):
 
 
 def round_value(value):
-    return value if (type(value) is int and 0 <= value <= ROUND_MAX) or value == "merge" else None
+    return value if (type(value) is int and 0 <= value <= ROUND_MAX) or value in ("merge", OUTSIDE) else None
 
 
 def count(value):
@@ -170,7 +176,7 @@ def event_trace(fid, sub_id):
 def checked_fact(req, kept_job=None):
     """A fact request checked field by field -> (kind, fields) or (None, the bad field). PR facts: repo, pr, head
     (40 or 64 hex), job (a push only), opened (a ready only). Job facts: the job (its kept copy gives repo and
-    origin), pr, round, head, verdict, findings."""
+    origin), pr, round, head, verdict, findings; an outside review (round "outside") names its repo and record."""
     kind = req.get("kind") if isinstance(req.get("kind"), str) else None
     if kind not in FACTS:
         return None, "kind"
@@ -207,10 +213,16 @@ def checked_fact(req, kept_job=None):
     if kind == "job_pr" and (meta or head is not None):
         return None, "round" if meta else "head"
     if kind == "dev_completed" and (head is None or "verdict" in meta or "findings" in meta
-                                    or meta.get("round") == "merge"):
+                                    or meta.get("round") in ("merge", OUTSIDE)):
         return None, "head" if head is None else "verdict"
     if kind == "review_completed" and (head is None or "round" not in meta):
         return None, "head" if head is None else "round"
+    if meta.get("round") == OUTSIDE:
+        if not (isinstance(req.get("repo"), str) and signed.REPO_NAME(req["repo"])):
+            return None, "repo"
+        if not (isinstance(req.get("job"), str) and OUTSIDE_ID(req["job"])):
+            return None, "job"
+        out.update(repo=req["repo"], job=req["job"])
     status = req.get("review_status")
     if status is not None:
         if kind != "review_completed" or status not in ("published", "local", "final_published", "final_local"):
@@ -225,7 +237,8 @@ def fact_details(fields, fid, kept_job, trace_id, kept_override=None):
     producer from root's copy of the job (job facts; an override's origin: from root's record), then the checked
     fields."""
     job = kept_job if isinstance(kept_job, dict) else {}
-    agent = str(job.get("agent") or "")
+    outside = fields.get("round") == OUTSIDE
+    agent = OUTSIDE if outside else str(job.get("agent") or "")
     # An override record's origin has a Subscription's shape.
     origin_ = sub_origin(kept_override) if kept_override else job_origin(job)
     details = {"fact": fid, **origin_, "repo": fields.get("repo") or repo_of(job),
@@ -234,7 +247,7 @@ def fact_details(fields, fid, kept_job, trace_id, kept_override=None):
                "round": fields.get("round"), "verdict": fields.get("verdict"), "findings": fields.get("findings"),
                "review_status": fields.get("review_status"), "override": fields.get("override"),
                "decisions": fields.get("decisions"),
-               "self_reported": True if fields.get("kind") == OVERRIDE_APPLIED else None,
+               "self_reported": True if outside or fields.get("kind") == OVERRIDE_APPLIED else None,
                "opened": fields.get("opened"), "producer": agent if signed.NAME_PART(agent) else None,
                "trace_id": trace_id}
     return {k: v for k, v in details.items() if v is not None}
@@ -341,6 +354,10 @@ def is_override(ev):
     return ev.get("action") in OVERRIDE_FACTS and fact(ev) is not None
 
 
+def is_outside_review(ev):
+    return ev.get("action") == "review_completed" and (fact(ev) or {}).get("round") == OUTSIDE
+
+
 def event_key(ev):
     """What tells two Subscription events apart beyond the log's own fields (one second, one Subscription, one
     outcome): the event's own trace id and kind; two override facts: their id. "" for any other event."""
@@ -365,10 +382,12 @@ JOB_WORDS = {"started": "queued", "done": "done", "failed": "failed"}
 
 
 def feed_item(ev):
-    """The Feed's fields for one job, Subscription or override event, or None when it doesn't count (or isn't one):
+    """The Feed's fields for one job, Subscription, override or outside review event, or None when it doesn't
+    count (or isn't one):
     a job queued / done / failed; a Subscription's start, each delivered event and its end once its card was out;
-    an owner override recorded or applied ("src": "override", "decisions": the count; the latest one per PR). Its
-    delivery to a Subscription isn't a second entry.
+    an owner override recorded or applied ("src": "override", "decisions": the count; the latest one per PR); an
+    outside review ("src": "outside_review", the fields of a delivered review; the latest one per PR). The delivery of
+    those two to a Subscription isn't a second entry.
     A job's start or the owner's stop of it -> {"key", "drop": True}: its queued entry goes, and nothing shows
     (the Feed only ever said queued, done or failed).
     -> {"src", "rid", "key", "word" (jobs), "pr", and for a Subscription "sub", "kind", "reason", "outcome",
@@ -387,7 +406,11 @@ def feed_item(ev):
         return {"src": "override", "rid": f["override"], "key": f"override:{f['repo']}#{f['pr']}",
                 "word": "recorded" if f["kind"] == OVERRIDE_RECORDED else "applied (self-reported)",
                 "pr": f["pr"], "repo": f["repo"], "decisions": f["decisions"]}
-    if not is_sub_event(ev) or not rid or d.get("event") in OVERRIDE_FACTS:
+    if is_outside_review(ev):
+        f = fact(ev)
+        return {"src": "outside_review", "rid": rid, "key": f"outside:{f['repo']}#{f['pr']}", "kind": f["kind"],
+                "pr": f["pr"], "repo": f["repo"], "outcome": f["verdict"], "round": OUTSIDE, "findings": f["findings"]}
+    if not is_sub_event(ev) or not rid or d.get("event") in OVERRIDE_FACTS or d.get("round") == OUTSIDE:
         return None
     if ev["action"] == "unsubscribe":
         if d.get("active") is not True:

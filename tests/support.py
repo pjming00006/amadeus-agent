@@ -1101,6 +1101,7 @@ class FakeGitHub:
     fail_comments = False
     open_list = []  # open_prs() (lib/devjobs/pr_sync.py)
     ready_times = {}  # PR number -> ready_for_review_times() (lib/devjobs/pr_sync.py)
+    reviews = {}  # GitHub's review id -> get_review()
     head_sha = None  # optional lookup of the current remote branch tip
     last = None
 
@@ -1132,6 +1133,9 @@ class FakeGitHub:
         if self.head_sha and pr.get("state") == "open":
             return {**pr, "head": {**pr["head"], "sha": self.head_sha(pr["head"]["ref"])}}
         return pr
+
+    def get_review(self, number, review_id):
+        return self.reviews[review_id]
 
     def open_pr_for(self, branch):
         self.calls.append(("open_pr_for", branch))

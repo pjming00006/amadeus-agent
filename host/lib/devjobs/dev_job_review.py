@@ -23,8 +23,8 @@ import host_config
 from devjobs import dev_job_git, loop_controller, loop_recovery, pr_overrides, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
-from devjobs.dev_job_pr import (EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts,
-                                format_findings, set_aside_texts)
+from devjobs.dev_job_pr import (EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review,
+                                format_findings, review_report)
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import apply_control, job_action
 from tracing import tracing, turn_record
@@ -46,21 +46,10 @@ class ReviewSteps:
         return rules
 
     def load_review_policy(self, base, changed_paths):
-        """Read the base policy so a proposed edit cannot change its own review rules."""
-        path = review_policy.POLICY_PATH
-        if not self._git(self.review_dir, "ls-tree", base, "--", path):
-            return None, ()
-        source = self._git(self.review_dir, "show", f"{base}:{path}")
-        if not review_policy.POLICY_BLOCK.search(source):
-            return None, ()  # the base may still have only the prose policy
         try:
-            policy = review_policy.ReviewPolicy(source)
+            return review_policy.load(lambda *args: self._git(self.review_dir, *args), base, "HEAD", changed_paths)
         except (ValueError, KeyError, TypeError):
             self.fail("The review policy on the base branch is invalid.")
-        if changed_paths is None:
-            paths = self._git(self.review_dir, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
-            changed_paths = paths.split("\0")[:-1]
-        return policy, policy.select(changed_paths)
 
     def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None):
         """Run a review in the existing session and post its verdict."""
@@ -183,10 +172,7 @@ class ReviewSteps:
         # Keep every round in full: the activity log points at them (loop_content.report), so a delivery after
         # the next round still finds its own. A job's result reports the latest round and later merge reviews.
         reviews = list(self.job.get("review_reports") or [])
-        review = {"round": rnd, "head": commit, "verdict": result["verdict"],
-                  "findings": finding_texts(result["findings"])}
-        if result.get("set_aside"):
-            review["set_aside"] = set_aside_texts(result["set_aside"])
+        review = review_report(rnd, commit, result)
         # Verification or publication can fail after the reviewer has finished.
         self.job.update(review_published=False, review_commit=commit, open_findings=[],
                         review_reports=[*reviews, dict(review, unpublished=True)])
