@@ -121,6 +121,64 @@ need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo agentctl $1)"; }
 # lib/mcp_host/mcp_runtime.py APT_ENV.
 apt_get() { NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
 
+# Mark each enabled bundle beside config.json on the root disk. A config refresh or failed
+# deploy must not lose track of a pending purge. Only the shipped table supplies package names.
+ensure_host_tools() {
+  local plan action name marker packages pkg rc
+  local -a listed missing
+  # Protect the base image and the packages installed separately by agentctl, even if a future
+  # bundle lists one of them. The caller supplies the core Python and build packages.
+  local core="git tmux jq unzip curl bubblewrap build-essential tailscale python3-websockets $*"
+  plan=$(jq -er --slurpfile table "$RA_ROOT/lib/host-tools.json" --arg core "$core" '
+    $table[0] as $tools |
+    (if .settings | has("host_tools") then .settings.host_tools else [] end) as $want |
+    if ($want | type) != "array" or ($want - ($tools | keys)) != [] then
+      error("agent_settings.host_tools must be a list of known bundles (\($tools | keys | join(", ")))")
+    else
+      (($core | split(" ")) + [$want[] as $n | $tools[$n][]]) as $keep |
+      ($want | unique) as $enabled |
+      ( $enabled[] as $n | ["install", $n] + $tools[$n] ),
+      ( (($tools | keys) - $enabled)[] as $n | ["purge", $n] + ($tools[$n] - $keep) )
+      | join(" ")
+    end' "$CONFIG") || {
+    trace_agentctl_action host_tools.validate 1
+    log "error: invalid agent_settings.host_tools"
+    return 1
+  }
+
+  while read -r action name packages; do
+    marker="${CONFIG%/*}/host-tool-$name"
+    read -r -a listed <<<"$packages"
+    rc=0
+    if [ "$action" = install ]; then
+      missing=()
+      for pkg in "${listed[@]}"; do
+        # dpkg -s also succeeds for packages with only configuration files left.
+        dpkg -s "$pkg" 2>/dev/null | grep -E '^Status: [^ ]+ ok installed$' >/dev/null || missing+=("$pkg")
+      done
+      if [ "${#missing[@]}" -eq 0 ] && [ -f "$marker" ]; then continue; fi
+      # A failed install can still unpack some packages. Remember the opt-in before apt runs.
+      if [ ! -f "$marker" ]; then touch "$marker" || rc=1; fi
+      if [ "$rc" = 0 ] && [ "${#missing[@]}" -gt 0 ]; then
+        apt_get install -y -q --no-install-recommends --no-remove "${missing[@]}" >/dev/null || rc=1
+      fi
+    else
+      [ -f "$marker" ] || continue
+      # dpkg purges only the named packages. It refuses to break reverse dependencies
+      # instead of scheduling additional removals or an autoremove.
+      if [ "${#listed[@]}" -gt 0 ]; then
+        DEBIAN_FRONTEND=noninteractive dpkg --purge "${listed[@]}" >/dev/null || rc=1
+      fi
+      if [ "$rc" = 0 ]; then rm -f "$marker" || rc=1; fi
+    fi
+    trace_agentctl_action "host_tools.$action" "$rc" bundle "$name"
+    if [ "$rc" != 0 ]; then
+      log "error: could not $action host tool bundle $name"
+      return 1
+    fi
+  done <<<"$plan"
+}
+
 # lib/needrestart.conf -> NEEDRESTART_CONF: needrestart never restarts remote-agent*, ra-mcp@* or
 # ra-app-* units. Installed before any apt run of the deploy.
 NEEDRESTART_CONF=/etc/needrestart/conf.d/remote-agent.conf
@@ -667,6 +725,10 @@ remove_disabled_memory_backup() {
 }
 
 trace_memory_action() {
+  trace_agentctl_action "$1" "$2" unit "${3:-}"
+}
+
+trace_agentctl_action() {
   python3 -I - "$RA_ROOT/rootlib" "$@" <<'EOF' || true
 import sys
 
@@ -674,7 +736,7 @@ sys.path.insert(0, sys.argv[1])
 from ra_common import trace
 
 trace.trace_write("agentctl", int(sys.argv[3]), action=sys.argv[2],
-                  meta={"unit": sys.argv[4]} if len(sys.argv) > 4 else {})
+                  meta={sys.argv[4]: sys.argv[5]} if len(sys.argv) > 5 and sys.argv[5] else {})
 EOF
 }
 
@@ -707,14 +769,7 @@ remove_disabled_channels() {
 }
 
 trace_channel_stop() {
-  python3 -I - "$RA_ROOT/rootlib" "$1" "$2" <<'EOF' || true
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from ra_common import trace
-
-trace.trace_write("agentctl", int(sys.argv[3]), action="channel.stop", meta={"unit": sys.argv[2]})
-EOF
+  trace_agentctl_action channel.stop "$2" unit "$1"
 }
 
 install_chat_units() {
@@ -1104,8 +1159,8 @@ cmd_install() {
   check_telegram_iam || return 1
   set_hostname
   # python3-jwt + python3-cryptography: dev jobs sign GitHub App JWTs (lib/devjobs/dev_jobs.py).
-  dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
-    apt_get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
+  local python_packages=(python3-boto3 python3-jwt python3-cryptography)
+  dpkg -s "${python_packages[@]}" >/dev/null 2>&1 || apt_get install -y -q "${python_packages[@]}" >/dev/null
   refresh_owner_timezone || return 1
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   local packages=(make python3-venv)
@@ -1117,6 +1172,7 @@ cmd_install() {
   ensure_bwrap
   ensure_sandbox
   ensure_swap
+  ensure_host_tools "${python_packages[@]}" "${packages[@]}" || return 1
   ensure_no_sshd
   ensure_user
   ensure_apps

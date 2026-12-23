@@ -15,7 +15,8 @@ module "agent_host" {
   host_source_dir = "${path.root}/../../../host"
 
   agent_provider       = var.agent_provider
-  agent_settings       = var.agent_settings
+  agent_settings       = { for k, v in var.agent_settings : k => v if k != "host_tools" }
+  host_tools           = try(var.agent_settings.host_tools, [])
   github_owner         = local.github_owner
   github_webhook_repos = local.github_webhook_repos
   instance_type        = var.instance_type

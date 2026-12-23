@@ -118,6 +118,7 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
                             chat_users), time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
+host/lib/host-tools.json    optional command-line bundles and their Ubuntu packages, read by Terraform and agentctl
 host/rootlib/ra_common/instance_switches.py root-owned per-install module policy for host and root tools
 host/systemd/remote-agent-channel-check@.service checks channel policy before systemd loads channel credentials
 host/lib/prompts/channel-independent.md host tool guidance when Telegram is explicitly off

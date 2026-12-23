@@ -14,10 +14,22 @@ variable "agent_provider" {
   default     = "claude"
 }
 
+locals {
+  host_tool_names = keys(jsondecode(file("${path.module}/../../../host/lib/host-tools.json")))
+}
+
 variable "agent_settings" {
-  description = "Provider settings, passed through to the host as JSON."
-  type        = map(string)
+  description = "Host and provider settings. Values are strings except for host_tools, a list of bundle names."
+  type        = any
   default     = {}
+
+  validation {
+    condition = can(keys(var.agent_settings)) && try(alltrue([
+      for name in tolist(try(var.agent_settings.host_tools, [])) :
+      contains(local.host_tool_names, name)
+    ]), false)
+    error_message = "agent_settings must be an object. host_tools must be a list of known bundles (${join(", ", local.host_tool_names)})."
+  }
 }
 
 variable "instance_type" {

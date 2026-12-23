@@ -51,7 +51,7 @@ resource "aws_ssm_parameter" "config" {
   type = "String"
   value = jsonencode({
     provider               = var.agent_provider
-    settings               = var.agent_settings
+    settings               = merge(var.agent_settings, length(var.host_tools) > 0 ? { host_tools = var.host_tools } : {})
     github_owner           = var.github_owner
     github_webhook_repos   = var.github_webhook_repos
     host_telegram_access   = var.host_telegram_access

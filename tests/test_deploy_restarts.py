@@ -82,6 +82,7 @@ for fn in need_root log load_channel_switches remove_disabled_channels remove_di
   eval "$fn() { :; }"
 done
 systemctl() { echo "$*"; }
+ensure_host_tools() { echo "host tools $*"; }
 provider_name() { echo codex; }
 running_jobs() { return 1; }
 agent_quiet() { return 1; }
@@ -107,6 +108,7 @@ cmd_install
             result = subprocess.run(["bash", "-e", "-c", script, "_", str(bundle), str(units)],
                                     capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("host tools"), 3)
         self.assertEqual(notice.host_notes(result.stdout)["unchanged"], ["remote-agent.service"])
         self.assertIn("RA_DEPLOY deferred remote-agent.service", result.stdout)
         self.assertIn("RA_DEPLOY restarted remote-agent.service", result.stdout)

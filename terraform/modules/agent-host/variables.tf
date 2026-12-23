@@ -38,6 +38,12 @@ variable "agent_settings" {
   default     = {}
 }
 
+variable "host_tools" {
+  description = "Optional command-line tool bundles to install on the host."
+  type        = list(string)
+  default     = []
+}
+
 variable "github_webhook_repos" {
   description = "GitHub owner/name pairs allowed for PR subscriptions, shared with the wake bot."
   type        = list(string)
