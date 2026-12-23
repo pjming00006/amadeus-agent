@@ -108,6 +108,29 @@ class TakeTest(PullRequest):
         self.assertEqual(self.roles(), ["review"])
         self.assertEqual(len([f for f in outside_facts(self.rt) if f["request_id"] == "gh-31"]), 1)
 
+    def test_a_missing_fact_or_a_task_quote_never_lowers_a_grade(self):
+        quote = "Accept doc gaps as followup."
+        docs = {**WRONG_TOTAL, "effect": "docs", "severity": "blocker"}
+        without = [{k: v for k, v in docs.items() if k != fact} for fact in ("effect", "trigger", "rule")]
+        security = {k: v for k, v in REPEATS.items() if k not in ("rule", "owner_override")}
+        accepted = {**WRONG_TOTAL, "accepted_by_brief": quote}
+        dev_jobs.save_job({"id": "abcdef", "repo": "r", "task": quote, "pr_number": 49, "status": "done",
+                           "created": dev_jobs.now_iso()})
+        self.assertEqual(self.submit(review(self.tip, marked(
+            docs, *without, {**docs, "rule": ""}, {**docs, "effect": "invented"}, dict(security, severity="minor"),
+            accepted))), ("ok", None))
+        self.assertEqual([text.split(" ")[1] for text in loop_content.report("gh-31", "outside", self.tip)["findings"]],
+                         ["[minor", "[major", "[major", "[major", "[major", "[major", "[blocker", "[major"])
+
+    def test_another_target_branch_or_a_base_without_a_policy_is_refused(self):
+        submitted = review(self.tip, marked(WRONG_TOTAL))
+        self.pr["base"]["ref"] = "release"
+        self.assertEqual(self.submit(submitted), ("refused", "pr_base_mismatch"))
+        self.pr["base"]["ref"] = "main"
+        self.move_main("# Only prose\n", "docs/REVIEW-POLICY.md")
+        self.assertEqual(self.submit(submitted), ("refused", "no_policy"))
+        self.assertEqual((loop_content.outside_reviews(), outside_facts(self.rt), self.waiting()), ([], [], []))
+
     def test_an_edited_record_supplies_no_fix(self):
         self.submit(review(self.tip, marked(WRONG_TOTAL)))
         kept = loop_content.load("gh-31")
@@ -178,6 +201,7 @@ class FeedTest(Base):
         self.enterContext(mock.patch.object(dev_jobs, "JOBS_DIR", self.tmp / "jobs"))
         self.enterContext(mock.patch.object(outside_review, "grade"))
         sid = self.active()
+        self.gh.prs[7]["base"]["ref"] = "main"
         self.gh.get_review = lambda number, rid: review(HEAD_A, marked({**WRONG_TOTAL, "severity": "major"}))
         self.assertEqual(outside_review.take("r", self.tmp, self.gh, 7, 31, HEAD_A, tracing.new_trace_id())[0], "ok")
         self.deliver("One finding to fix.")

@@ -143,9 +143,18 @@ Run the command with only `--repo` and `--pr` to see the current list.
 
 **Reviews from outside.** Another agent, one that isn't a dev job here, can review an `agent/*` PR on GitHub in the
 format AGENTS.md gives. The host grades its findings and shows the review, marked self-reported. Then start a
-continuation of the PR (`agent-dev start --repo NAME --continue 49`): it fixes the blockers and majors first, as long as
-nobody pushed after the review. The repo's webhook needs the event **Pull request reviews**: on an existing hook, tick
-it under Settings → Webhooks → Edit.
+continuation of the PR: it fixes the blockers and majors first, as long as nobody pushed after the review. For a PR
+written outside the host, store its brief first, or pass `--task TEXT` instead:
+
+```bash
+agent-dev brief --repo NAME --branch agent/SLUG --file PATH
+agent-dev start --repo NAME --continue 49
+```
+
+A PR with an earlier job here needs neither: the continuation uses that job's task.
+
+The repo's webhook needs the event **Pull request reviews**: on an existing hook, tick it under Settings → Webhooks →
+Edit.
 
 **PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
 `agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it

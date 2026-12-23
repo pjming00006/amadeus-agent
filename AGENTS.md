@@ -110,13 +110,14 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
   {"verdict": "approve" | "changes", "summary": "one paragraph",
     "findings": [{"file": "path", "line": 0, "issue": "...", "fix": "...",
       "effect": "...", "trigger": "...", "trigger_reason": "...", "rule": "...", "policy_case": "...",
-      "accepted_by_brief": "...", "owner_override": "..."}]}
+      "owner_override": "..."}]}
   ```
 
-  `host/lib/prompts/review-rules.md` explains each field (skip its `receipts`). The host computes the severity and the
-  verdict from `effect`, `trigger` and `policy_case`; a finding without `effect`, `trigger` and `rule` counts as at
-  least major. A review without the marker, without a readable block or on an older commit is ignored, so review again
-  after a push. The latest one counts, and the next dev job continuing the PR fixes its blockers and majors first
+  `host/lib/prompts/review-rules.md` explains each field (skip its `receipts` and `accepted_by_brief`). The host
+  computes the severity and the verdict from `effect`, `trigger` and `policy_case`; a finding without `effect`,
+  `trigger` or `rule` counts as at least major, and only an owner override lowers a grade. A review without the marker,
+  without a readable block, on an older commit or on a PR that doesn't target the default branch is ignored, so review
+  again after a push. The latest one counts, and the next dev job continuing the PR fixes its blockers and majors first
   ([Outside reviews](docs/architecture/dev-jobs.md#outside-reviews)).
 - **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
   outside GitHub (laptop or Telegram `/deploy`).

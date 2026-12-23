@@ -694,12 +694,14 @@ the format). The host records it and uses it like a published review of its own 
   before it acknowledges the message, and the scan hands them to `outside_review.take()` after it logged the PR's
   push facts. A review that GitHub, git or root couldn't answer for waits for the next scan.
 - **What counts.** A `COMMENTED` review whose body starts with the line `[outside-review]`, on the commit that is the
-  open PR's head at that moment, with a readable verdict block. Anything else is only an action event:
-  `pr_sync.review` `noop` (`no_marker`, `already_taken`) or `refused` (`stale_head`, `wrong_pr`, `no_verdict`,
+  open PR's head at that moment, with a readable verdict block. The PR must target the default branch, and that branch
+  must have a machine-readable review policy. Anything else is only an action event: `pr_sync.review` `noop`
+  (`no_marker`, `already_taken`) or `refused` (`stale_head`, `wrong_pr`, `pr_base_mismatch`, `no_verdict`, `no_policy`,
   `invalid_policy`). Our own review comments come through here too and end as `no_marker`.
 - **Grading** is the host's, never the reviewer's word: the review jobs' parser, the base branch's review policy for the
-  changed paths, then the owner overrides in root's record. An `accepted_by_brief` quote is checked against the task
-  of the newest job on the PR. Where the policy applies, a finding without its facts is at least major.
+  changed paths, then the owner overrides in root's record. The reviewer's `severity` is dropped, and a finding without
+  `effect`, `trigger` or `rule` is at least major. Only an override lowers a grade: `accepted_by_brief` and a task's
+  strict marker don't count here, since the job records with the task can be edited by an agent.
 - **Record.** `~/.local/state/remote-agent/jobs/outside/gh-<review id>.json` has the shape of a finished review-only
   job, with the round `outside`. It is no job: no queue, `/jobs` list or loop sees it. `loop_content` reads it. Root keeps
   its digest in the same place as a job review's (`ra-turn review job`, recorded by the bridge), so the latest review
