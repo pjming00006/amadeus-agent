@@ -1,13 +1,14 @@
 """Branch briefs for the first development continuation of an outside PR."""
 
-from contextlib import redirect_stderr
 import io
 import json
+from contextlib import redirect_stderr
 from unittest import mock
 
 import support
 import test_loop_status as loops
 from devjobs import dev_jobs as dj
+from ra_common import instance_switches
 from tracing import turn_record
 
 BRANCH = "agent/topic/changes"
@@ -109,6 +110,28 @@ class BriefTest(loops.LoopCliCase):
         self.cli_call(*START, BRANCH)
         self.assertEqual(dj.list_jobs()[0]["task"], TASK)
         self.auth.assert_not_called()
+
+    def test_disconnected_vault_refuses_pr_lookup_before_authentication(self):
+        self.brief()
+        for clone, remote in (("r", "example/notes"), ("notes", "example/r")):
+            vault = {"enabled": False, "repo": remote, "clone_path": str(dj.WORKSPACE / clone)}
+            with (self.subTest(clone=clone),
+                  mock.patch.object(instance_switches, "load", return_value={"vault": vault})):
+                with self.assertRaisesRegex(SystemExit, "vault is disabled"):
+                    self.cli_call(*START, "7")
+                self.auth.assert_not_called()
+                self.gh.get_pr.assert_not_called()
+                self.assertFalse(dj.list_jobs())
+                self.assertEqual(support.agent_actions("dev_job.start")[-1]["reason"], "brief_lookup")
+
+    def test_unreadable_vault_policy_stops_pr_lookup(self):
+        self.brief()
+        with (mock.patch.object(instance_switches, "disconnected_vault", side_effect=OSError("private")),
+              self.assertRaisesRegex(SystemExit, "couldn't check the vault policy")):
+            self.cli_call(*START, "7")
+        self.auth.assert_not_called()
+        self.gh.get_pr.assert_not_called()
+        self.assertFalse(dj.list_jobs())
 
     def test_missing_task_with_no_brief_or_only_another_branch(self):
         for other in (False, True):

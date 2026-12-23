@@ -1,5 +1,6 @@
 """Resolve a controller snapshot for an owner request. Feed events never select a job."""
 
+import subprocess
 from dataclasses import dataclass
 
 from devjobs import dev_job_cards as cards, dev_job_gates as gates, dev_job_leases as leases
@@ -200,8 +201,15 @@ def continuation_brief(repo, cont):
 
     # Normally the worker resolves a PR number. Pin the same repository and branch
     # in the signed request so the worker checks both again before using this task.
+    repo_dir = dj.WORKSPACE / repo
     try:
-        remote = dj.dev_job_git.target_repo(dj.WORKSPACE / repo, None)
+        disabled = dj.dev_job_git.vault_git_disabled(repo_dir)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ValueError("couldn't check the vault policy for this clone") from None
+    if disabled:
+        raise ValueError("the personal knowledge vault is disabled on this install")
+    try:
+        remote = dj.dev_job_git.target_repo(repo_dir, None)
         auth = dj.GitHubAuth(remote, lambda _: None, polling=True)
         pr = dj.GitHub(auth, remote).get_pr(cont["pr"]) if auth.mode else None
     except Exception:  # noqa: BLE001 (never print GitHub or credential errors)
