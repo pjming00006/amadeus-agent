@@ -128,7 +128,9 @@ task it moves, or `move_chat refused` (reason `not confirmed`) per task on the o
 Dev jobs and [Subscriptions](pr-subscriptions.md) have one record: these activity events. The
 [Feed](telegram.md#feed) and every Subscription read only them; full review findings and step summaries stay in
 the job's own record and are read through one content reader. `host/rootlib/ra_common/loop_events.py` defines the
-details root writes and how readers take them.
+details root writes and how readers take them. Push summary, pull detail: any owner conversation can read the
+findings behind an event with `agent-dev findings ID [--round N|merge]` (read only, no Subscription; see
+[dev-jobs.md](dev-jobs.md)).
 
 | Event | Who asks root | What root checks |
 | --- | --- | --- |

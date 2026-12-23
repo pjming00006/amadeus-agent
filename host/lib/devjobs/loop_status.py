@@ -12,6 +12,7 @@ ACTIVE = ("running", "queued")
 AMBIGUOUS = "multiple loops match. Check agent-dev list and specify a job ID."
 CONFLICT = "conflicting jobs on this PR. Check agent-dev list before changing a job."
 STALE = "the target changed. Check agent-dev status again before acting."
+NO_MATCH = "no matching loop. Check agent-dev list for the repo and job ID."
 
 
 def root_id(job, jobs):
@@ -91,7 +92,7 @@ def resolve(jobs, jid=None, *, repo=None, pr=None, write=False):
         matches = {roots[j["id"]] for j in jobs if j.get("repo") == repo and job_pr(j) == pr
                    and loop_controller.mode(j) == "development"}
     if not matches:
-        raise ValueError("no matching loop. Check agent-dev list for the repo and job ID.")
+        raise ValueError(NO_MATCH)
     if len(matches) != 1:
         raise ValueError(AMBIGUOUS)
     loop = matches.pop()

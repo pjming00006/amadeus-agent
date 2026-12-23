@@ -77,6 +77,15 @@ its own review. Only an observed merge confirms a merge.
   that repository and any PR before checkout and all push destinations again under the Git lock.
   Neither Feed issues controls.
 
+**Findings from any owner chat.** The Feed and the activity log carry one line per review: push summary,
+pull detail. `agent-dev findings ab12cd [--round N|merge [--head SHA]] [--json]` (or `--repo example --pr 42`)
+prints that job's full stored review reports through `loop_content` (`reviews()` without `--round`, else
+`report()`): job, PR, round, reviewed head, verdict and each finding with every stored field, then the PR's owner
+overrides, labelled as owner decisions. A linked job ID names that job. A loop ID or `--repo/--pr` takes the latest
+job with stored reviews (on the PR also its review-only and sync jobs). Older jobs show their last digest. It is
+read only: no job record writes, no GitHub call, no Activity event, one `dev_job.findings` trace action (job id,
+round, outcome). A missing job or round is a one-line refusal that lists the job's rounds.
+
 **Worker restart.** The worker saves `loop_state` in the atomic job record. It includes the
 controller phase, step, round, head and remaining work. A local review is marked unpublished
 before the GitHub call. Only a successful response lets the worker save a published review.
@@ -762,7 +771,7 @@ a matching message. Root still decides every request.
 - **Jobs worker:** `continue job` (a lease handoff or conflict continuation of a checked job, with the signed task,
   checkout and settings), `check job`, `take job` and `boundary job`. It can't start a job or request a control.
 - **Outside a chat turn:** a dev job, a Remote Control session or any process not under a bridge turn.
-- **Status** (`agent-dev status`, `list`, `show`) is read-only and works from any turn that has tools.
+- **Status** (`agent-dev status`, `findings`, `list`, `show`) is read-only and works from any turn that has tools.
 - Every refusal writes its trace and Activity event with fixed reason codes, no request text.
   Tests: `tests/test_dev_job_authorization.py`.
 
