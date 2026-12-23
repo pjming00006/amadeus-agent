@@ -396,8 +396,9 @@ def owner_controlled(job):
 def may_extend(kept, ev, pr, job):
     """The event may use loop.extend: the final result of the internal dev loop on the PR root knows, ended with
     all rounds used and findings left (not approved, stopped, failed or review-only), no owner stop or rounds
-    change on it, the grant held and not used, and GitHub shows the PR open with the head the loop ended at.
-    Root checks it again (ra_common/signed.py extend_grant)."""
+    change on it, the grant held and not used, root's eligibility for this event (recorded when it was matched),
+    and GitHub shows the PR open with the head the loop ended at. Root checks it again (ra_common/signed.py
+    extend_grant)."""
     limit = kept.get(grants.EXTEND_ROUNDS)
     number = ra_signed.bound_pr(kept)
     return bool(ev["kind"] == "job" and ev.get("result") == "findings" and ev.get("phase") == "exhausted"
@@ -405,20 +406,23 @@ def may_extend(kept, ev, pr, job):
                 and not job.get("review_only") and not job.get("sync") and not owner_controlled(job)
                 and "loop.extend" in grants.grants_of(kept, grants.SUBSCRIPTION)
                 and not kept.get("extended") and not kept.get("terminal") and type(limit) is int and limit >= 1
+                and ev.get("head") not in (kept.get("extend_decided") or [])
                 and pr and pr.get("number") == number and (kept.get("pin") or {}).get("pr") == number
                 and core.job_pr(job) == number and pr.get("state") == "open" and not pr.get("merged")
-                and SHA.fullmatch(str(ev.get("head") or "")) and (pr.get("head") or {}).get("sha") == ev["head"])
+                and SHA.fullmatch(str(ev.get("head") or "")) and (pr.get("head") or {}).get("sha") == ev["head"]
+                and ra_signed.extend_eligible(kept, ev["job"], ev["head"], ev.get("trace_id")))
 
 
 EXTEND_LINE = re.compile(r"EXTEND_LOOP ([0-9]{1,2})")
 
 
 def extension_ask(reply, kept):
-    """(n, the rest of the reply) when the reply's first line, as it came (only a CRLF ending allowed), is exactly
-    "EXTEND_LOOP n" with 1 <= n <= the grant's limit; (None, None) for any other reply (a normal message);
-    ("malformed", None) when the reply starts with EXTEND_LOOP but isn't such a request (still sent as it is)."""
-    first, _, rest = (reply or "").partition("\n")
-    match = EXTEND_LINE.fullmatch(first.removesuffix("\r"))
+    """reply: the provider's final text before display cleanup (run_agent final_out). -> (n, the rest of the reply)
+    when its first line, as it came (only a CRLF ending allowed), is exactly "EXTEND_LOOP n" with 1 <= n <= the
+    grant's limit; (None, None) for any other reply (a normal message); ("malformed", None) when the reply starts
+    with EXTEND_LOOP but isn't such a request (still sent as it is)."""
+    first, newline, rest = (reply or "").partition("\n")
+    match = EXTEND_LINE.fullmatch(first.removesuffix("\r") if newline else first)
     limit = kept.get(grants.EXTEND_ROUNDS)
     if match and type(limit) is int and 1 <= int(match[1]) <= limit:
         return int(match[1]), rest.strip()
@@ -595,9 +599,10 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
     trace_turn = {"trace_id": trace_id, "entry": core.KIND, "task_id": task_id(sub["id"]), "attachments": 0}
     core.trace("turn", "ok", "started", trace_id, sub=sub["id"], event=ev["kind"], grant=may_review,
                extend=extendable, **counts)
+    final = {}  # the provider's own final text: EXTEND_LOOP is matched there, before display cleanup
     new_session, reply, limit = tb.run_agent(dest.agent, session, text, chat_id, owner, account=dest.account,
                                              trace=trace_turn, task_kind=core.KIND, conv_id=cid, model=dest.alias,
-                                             **options)
+                                             final_out=final, **options)
 
     def record(outcome=None, sent=None, conv_id=cid):
         unattended_turn.record_result(notices, chat_id, core.KIND, trace_turn, text, agent=dest.agent,
@@ -616,7 +621,7 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
         core.note(sub, ev, "silent", "no_update")
         outcome = "delivered"
     else:
-        rounds, rest = extension_ask(reply, kept)
+        rounds, rest = extension_ask(final.get("text"), kept)
         if (reply or "").strip() == "REQUEST_PR_REVIEW":
             if may_review:
                 job_id = request_review(kept, ev)
@@ -627,7 +632,12 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
         elif rounds == "malformed":
             core.trace("action", "refused", "extend_malformed", trace_id, grant="loop.extend", pr=number)
         elif rounds:
-            if extendable:
+            # The decision is bound to the head it was made on: GitHub must still show it when the bridge runs it.
+            live = current_pr(sub, kept, dict(ev), job)[1] if extendable else None
+            if extendable and (live or {}).get("head", {}).get("sha") != ev["head"]:
+                core.trace("action", "refused", "head_changed", trace_id, grant="loop.extend", pr=number)
+                head = "The PR changed after the loop ended, so the loop wasn’t extended."
+            elif extendable:
                 job_id = request_extend(kept, ev, rounds)
                 head = (f"Queued job {job_id} to continue the loop for {rounds} more "
                         f"round{'s' if rounds != 1 else ''}." if job_id

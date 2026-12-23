@@ -500,7 +500,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
             log(f"job {job_id} not retried: {problem}")
             return refused("unverified" if root_said_no else "root_unavailable", problem, job_id=job_id)
         account = dj.job_account(kept)
-        if not kept.get("route_id") and not kept.get("expected_head"):
+        if not kept.get("route_id") and not kept.get("expected_head") and not kept.get("start_head"):
             try:
                 accounts.require_logged_in(kept.get("agent") or "", account)
             except ValueError as e:
@@ -522,7 +522,8 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
         new = dj.new_job(kept["repo"], kept["task"], kept.get("title"), kept.get("agent"), account,
                          kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id,
                          after=kept.get("after"), keep_hold=kept.get("keep_hold"), review_only=kept.get("review_only"),
-                         expected_head=kept.get("expected_head"), expected_repo=kept.get("expected_repo"),
+                         expected_head=kept.get("expected_head"), start_head=kept.get("start_head"),
+                         expected_repo=kept.get("expected_repo"),
                          max_rounds=kept.get("max_rounds"), target_repo=kept.get("target_repo"),
                          **dj.route_fields(kept))
         try:

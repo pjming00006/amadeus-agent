@@ -97,7 +97,7 @@ from chat import board_share, live_reply, recall_shadow
 from board import context as board_context
 from chat import chat_idle, chat_selection, chat_titles, conversations
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
-from chat.chat_reply import profile_error, start_failure, unavailable_before_dispatch
+from chat.chat_reply import final_text, profile_error, start_failure, unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_stay, load_route_state, plan_route, ran,
                             provider_result, run_with_typing)
@@ -226,9 +226,10 @@ def chat_line(chat_id, platform=DEFAULT_PLATFORM):
 @host_config.turn_settings()
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
               task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False,
-              replay_check=None, sandbox=None, reply_texts=False):
+              replay_check=None, sandbox=None, reply_texts=False, final_out=None):
     """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace. reply_texts: an
-    owner chat turn, whose reply has every assistant message of the turn (RA_REPLY_TEXTS, chat_reply.Reply)."""
+    owner chat turn, whose reply has every assistant message of the turn (RA_REPLY_TEXTS, chat_reply.Reply).
+    final_out: a dict that gets "text", the provider's own final text before display cleanup (or None)."""
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.default(), RA_ROOT),
                                 message_chars=len(text or ""))
@@ -272,6 +273,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["requested_model"] = model
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
+    if final_out is not None:
+        final_out["text"] = final_text(out) if outcome == "ok" else None
     if preview and (turn.aborted or result[2] is not None):
         live_reply.discard(turn, continuing=not turn.aborted)
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,

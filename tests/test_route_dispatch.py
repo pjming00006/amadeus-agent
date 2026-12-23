@@ -143,7 +143,6 @@ CALL_SITES = {
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.saved"): ("dev",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.dispatch"): ("dev",),
     ("bin/agent-dev", "cmd_start", "route_dispatch.plan"): ("dev",),
-    ("bin/agent-dev", "granted_extend", "route_dispatch.plan"): ("dev",),
     ("lib/chat/chat_turn.py", "dispatch", "route_dispatch.dispatch"): ("chat",),
 }
 # Callers of unattended_turn.run: each must be one of the listed entries.

@@ -195,6 +195,8 @@ class BridgeBase(Isolated):
                                                                        "mid-job (a deploy). Retry.", "ok")
         if trace is not None:
             trace.update(outcome=outcome)
+        if route.get("final_out") is not None:  # the provider's final text, as chat_reply.final_text reads it
+            route["final_out"]["text"] = reply if outcome == "ok" else None
         return sid, reply, None
 
     def work_once(self):

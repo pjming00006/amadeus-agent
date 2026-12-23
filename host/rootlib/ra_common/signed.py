@@ -39,7 +39,7 @@ import secrets
 
 from ra_common.trace import current_trace_id
 from ra_common.user_settings import MAX_DEV_ROUNDS
-from ra_common import Refused, destinations, grants, turn
+from ra_common import Refused, grants, turn
 
 TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
@@ -63,7 +63,8 @@ AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9._/-]{1,200}").fullmatch
 NAME_PART = re.compile(r"[a-z][a-z0-9_-]{0,31}").fullmatch
 SUB_NOTE_MAX = 1000
 SUB_CONFIG = "/etc/remote-agent/config.json"
-SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed", "observed", "eligible", "terminal", "active", "extended")
+SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed", "observed", "eligible", "terminal", "active", "extended",
+                   "extend_decided")
 # Fields root sets: whatever the client sent for them is dropped first.
 TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
@@ -71,7 +72,8 @@ JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "sta
 # signed, and the new job is built from root's copy of them.
 JOB_ROUTE_FIELDS = ("profile_id", "route_id", "route_mode", "route_remaining", "reasoning_effort")
 RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues", "after",
-                "keep_hold", "review_only", "expected_head", "expected_repo", "target_repo", "max_rounds", *JOB_ROUTE_FIELDS)
+                "keep_hold", "review_only", "expected_head", "start_head", "expected_repo", "target_repo", "max_rounds",
+                *JOB_ROUTE_FIELDS)
 NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "
             "(no chains). Suggest it to the owner instead")
 
@@ -181,7 +183,8 @@ def check_rounds(job):
 def check_continuation(source, child, *, allocation=None):
     """A worker may continue the same task and checkout after one other job."""
     fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection", "sync",
-              "keep_hold", "review_only", "expected_head", "expected_repo", "target_repo", *JOB_ROUTE_FIELDS)
+              "keep_hold", "review_only", "expected_head", "start_head", "expected_repo", "target_repo",
+              *JOB_ROUTE_FIELDS)
     check_rounds(child)
     limit = allocation or source.get("max_rounds", MAX_DEV_ROUNDS)
     if (child.get("max_rounds", MAX_DEV_ROUNDS) > limit or
@@ -328,12 +331,12 @@ EXTEND_CODES = {
     "extend_other_pr": "this turn isn't about the PR and loop the subscription follows",
     "extend_closed": "the PR has closed",
     "extend_used": "the subscription already used loop.extend (once per subscription)",
+    "extend_decided": "a loop.extend decision was already recorded for this head",
     "extend_rounds": "the extension asks for more rounds than the grant allows",
     "extend_not_eligible": "the loop didn't end with all rounds used and findings left",
     "extend_owner_control": "the owner stopped the loop or changed its rounds",
     "extend_request": "the loop.extend grant allows only the fixed continuation of the same loop",
 }
-EXTEND_ROUTE = ("agent", "account", "route_id", "route_mode", "route_remaining")
 
 
 def extend_refused(code):
@@ -347,34 +350,49 @@ def extend_branch(source):
     return cont.get("branch") or (None if cont.get("pr") else job_branch(source))
 
 
-def extend_request(source, pr, rounds, full_name):
+def extend_request(source, pr, rounds, full_name, head):
     """The work fields of a loop extension: `source` (the loop's last job, as root signed it) continued on PR `pr`
-    with `rounds` more rounds, its own task, title and hold. The client builds its job from this and root compares
-    against it, so no PR or model text becomes a task, option or argument."""
+    with `rounds` more rounds, its own task, title and hold, starting from `head` (the head the loop ended at:
+    the worker checks the PR, origin and checkout against it before the continuation starts; its own fixes may
+    then move the branch on). No routing fields: the worker resolves the dev default and fallback at launch, as for
+    a granted review. The client builds its job from this and root compares against it, so no PR or model text
+    becomes a task, option or argument."""
     branch = extend_branch(source)
     out = {"repo": source.get("repo"), "task": source.get("task"), "title": source.get("title") or "",
            "continues": {"pr": pr, **({"branch": branch} if branch else {})}, "owner_continue": source.get("id"),
-           "source_trace_id": source.get("trace_id"), "target_repo": full_name, "max_rounds": rounds}
+           "source_trace_id": source.get("trace_id"), "target_repo": full_name, "max_rounds": rounds,
+           "start_head": head}
     if source.get("keep_hold"):
         out["keep_hold"] = True
     return out
 
 
-def extend_route(job):
-    """The route fields of an extension request (the routing default and fallback agent-dev picked, never a pin
-    or an effort) when well-formed, else None."""
-    route = {k: job[k] for k in EXTEND_ROUTE if k in job}
-    try:
-        destinations.chain_ids([route.get("route_id"), *(route.get("route_remaining") or [])])
-    except ValueError:
+def extend_eligible(kept, job_id, head, trace_id):
+    """Whether root's copy of the subscription holds a live loop.extend eligibility for this event: the one
+    `ra-turn note sub` recorded when the bridge matched the job event (eligible_job()), for job `job_id` ending at
+    `head` under this event's trace id. The same slot as pr.review's (kept["eligible"]); ending the event (any later
+    step under its trace) retires it."""
+    claim = kept.get("eligible") or {}
+    return bool(trace_id and claim.get("event") == "job" and claim.get("trace_id") == trace_id
+                and claim.get("job") == job_id and claim.get("head") == head)
+
+
+def eligible_job(kept, source_file, job_id, trace_id):
+    """kept["eligible"] for a matched job event when the event may use loop.extend (the caller holds the
+    subscription lock): the card went out (active), the grant is held and unused, the PR isn't closed, and root's
+    kept file of that job holds an exhausted finish on the PR the subscription follows, noted after the
+    subscription was signed. None otherwise (nothing is recorded)."""
+    source = (source_file or {}).get("job") if isinstance((source_file or {}).get("job"), dict) else {}
+    finish = (source_file or {}).get("finish") if isinstance((source_file or {}).get("finish"), dict) else {}
+    cont = source.get("continues") if isinstance(source.get("continues"), dict) else {}
+    if not (trace_id and kept.get("active") and not kept.get("ended") and not kept.get("terminal")
+            and not kept.get("extended") and "loop.extend" in grants.grants_of(kept, grants.SUBSCRIPTION)
+            and source.get("id") == job_id and finish.get("phase") == "exhausted"
+            and finish.get("verdict") == "changes" and isinstance(finish.get("head"), str)
+            and GIT_OID(finish["head"]) and finish["head"] not in (kept.get("extend_decided") or []) and (finish.get("pr") or cont.get("pr")) == bound_pr(kept)
+            and type(finish.get("at")) is int and type(kept.get("iat")) is int and finish["at"] > kept["iat"]):
         return None
-    agent, account = route.get("agent"), route.get("account")
-    if (route.get("route_mode") not in ("down", "top", "none")
-            or ("route_remaining" in route and not route["route_remaining"])
-            or not (isinstance(agent, str) and NAME_PART(agent))
-            or not (account is None or (isinstance(account, str) and NAME_PART(account)))):
-        return None
-    return route
+    return {"head": finish["head"], "trace_id": trace_id, "event": "job", "job": job_id}
 
 
 def extend_grant(sub, job):
@@ -387,10 +405,12 @@ def extend_grant(sub, job):
         snapshot) ended "exhausted": a development job whose rounds all ran with findings left (not approved,
         stopped, failed or review-only), at the head the turn was recorded for (sub["head"]), and root noted
         that finish after it signed the subscription (a finish from before it can't be replayed);
+      - this event holds root's eligibility for that job and head (extend_eligible(), recorded when the bridge
+        matched the event, retired when it ends), under this turn's trace id;
       - the owner didn't stop it or change its rounds (sub["controlled"]: a root control on it or a job it handed
         off from);
-      - the request is exactly extend_request() for it, in the subscription's chat and conversation, with the
-        routing default (no profile pin, no effort) and this event's trace id.
+      - the request is exactly extend_request() for it, starting at that head, in the subscription's chat and
+        conversation, with no routing fields, profile pin or effort, and this event's trace id.
     The caller holds the subscription lock and records the use after signing. ExtendRefused (a fixed code)
     otherwise."""
     kept = sub.get("kept") if isinstance(sub, dict) else None
@@ -405,6 +425,8 @@ def extend_grant(sub, job):
         raise extend_refused("extend_closed")
     if kept.get("extended"):
         raise extend_refused("extend_used")
+    if sub.get("head") in (kept.get("extend_decided") or []):
+        raise extend_refused("extend_decided")  # once per head, like pr.review's `reviewed`: extend or decline
     limit, rounds = kept.get(grants.EXTEND_ROUNDS), job.get("max_rounds")
     if type(limit) is not int or not 1 <= limit <= MAX_DEV_ROUNDS or type(rounds) is not int or not 1 <= rounds:
         raise extend_refused("extend_request")
@@ -427,14 +449,17 @@ def extend_grant(sub, job):
         raise extend_refused("extend_not_eligible")
     if sub.get("controlled"):
         raise extend_refused("extend_owner_control")
-    origin = dict(kept["origin"], kind=grants.SUB_KIND)
-    expected = dict(extend_request(source, pr, rounds, kept.get("full_name")), chat_id=origin.pop("chat_id"),
-                    origin=origin, loop_id=job.get("loop_id"), **(extend_route(job) or {}))
-    fields = {k: v for k, v in job.items() if k not in ("id", "status", "created", "trace_id", "origin_trace_id")}
     trace_id = current_trace_id()
-    if (not extend_route(job) or not JOB_ID(str(job.get("loop_id") or "")) or not source.get("task")
-            or not source.get("trace_id") or not trace_id or job.get("origin_trace_id") != trace_id
-            or canonical(fields) != canonical(expected)):
+    if not extend_eligible(kept, source["id"], sub.get("head"), trace_id):
+        raise extend_refused("extend_not_eligible")
+    origin = dict(kept["origin"], kind=grants.SUB_KIND)
+    expected = dict(extend_request(source, pr, rounds, kept.get("full_name"), sub["head"]),
+                    chat_id=origin.pop("chat_id"), origin=origin, loop_id=job.get("loop_id"))
+    optional = {"agent": origin.get("agent"), "account": origin.get("account")}  # as review_grant: the conversation's
+    expected.update({key: value for key, value in optional.items() if key in job})
+    fields = {k: v for k, v in job.items() if k not in ("id", "status", "created", "trace_id", "origin_trace_id")}
+    if (not JOB_ID(str(job.get("loop_id") or "")) or not source.get("task") or not source.get("trace_id")
+            or job.get("origin_trace_id") != trace_id or canonical(fields) != canonical(expected)):
         raise extend_refused("extend_request")
 
 

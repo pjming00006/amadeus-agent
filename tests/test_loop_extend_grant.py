@@ -19,10 +19,14 @@ from unittest import mock
 import support
 
 support.stub_boto3()
+from chat import chat_reply, turn_core as tb  # noqa: E402
+from devjobs import dev_job_git, dev_job_routing  # noqa: E402
 from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from ra_common import grants, signed, turn  # noqa: E402
 from test_job_failures import OWNER, failed_job  # noqa: E402
+from test_dev_jobs_review_only import BRANCH, ReviewOnlyRepo  # noqa: E402
+from test_dev_jobs_sessions import REVIEW_APPROVE  # noqa: E402
 from test_pr_subscriptions import HEAD_A, HEAD_B, Base, pr  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
@@ -34,7 +38,6 @@ ORIGINS = {"owner": (None, True, False, TURN), **{k: (k, True, False, TURN) for 
            "prsub": ("prsub", True, False, TURN), "detached": (None, False, True, TURN),
            "outside": (None, False, False, TURN), "bridge": (None, False, False, BRIDGE),
            "worker": (None, False, False, WORKER)}
-ROUTE = {"route_id": "claude-main", "route_mode": "down"}
 
 
 class RootTest(unittest.TestCase):
@@ -90,10 +93,25 @@ class RootTest(unittest.TestCase):
         kept = self.rt.read_sub(SID)
         kept["pin"] = signed.pin_sub(kept, 49, signed.job_branch(self.source))
         self.rt.write_sub(kept)
-        return kept
+        self.note_sub("subscribed", "notice")  # its card went out: root marks it active
+        return self.rt.read_sub(SID)
 
-    def finish(self, phase="exhausted", verdict="changes", event="done", head=HEAD, control=None, now=1100):
-        """The worker runs the source job (root checks it) and notes its end with its finish snapshot."""
+    def note_sub(self, event, step, trace_id=None, **fields):
+        """The bridge notes a step of a subscription event (`ra-turn note sub`)."""
+        req = {"id": SID, "event": event, "step": step, **fields}
+        if trace_id:
+            req["trace_id"] = trace_id
+        code, _, err = self.call("bridge", ["note", "sub"], req)
+        self.assertEqual(code, 0, err)
+
+    def match(self, job=None, trace_id=TRACE):
+        """The bridge matched the job's final result: root records this event's eligibility (pr.review's slot)."""
+        self.note_sub("job", "matched", trace_id, job=job or self.source["id"], pr=49)
+
+    def finish(self, phase="exhausted", verdict="changes", event="done", head=HEAD, control=None, now=1100,
+               match=True):
+        """The worker runs the source job (root checks it) and notes its end with its finish snapshot; then the
+        bridge matches that event for this Subscription (unless match=False)."""
         if control is not None:  # the owner's control while it runs (`agent-dev rounds|stop`)
             req = {"id": self.source["id"], "trace_id": self.source["trace_id"], "rounds": control}
             self.rt.files.write_private(self.rt.CHECKED_FILE, json.dumps({self.source["id"]: 1}))
@@ -103,13 +121,15 @@ class RootTest(unittest.TestCase):
                 "round": 3, "verdict": verdict, "findings": 2, "phase": phase, "head": head}
         code, _, err = self.call("worker", ["note", "job"], note, now=now)
         self.assertEqual(code, 0, err)
+        if match:
+            self.match()
 
     def extension(self, rounds=2, **changed):
         """What agent-dev continue builds in the event turn (granted_extend)."""
-        request = signed.extend_request(self.source, 49, rounds, REPO)
+        request = signed.extend_request(self.source, 49, rounds, REPO, HEAD)
         job = dj.new_job("r", request["task"], request["title"], "claude", "main", "11",
                          origin={"conv_id": "aaaa1111", "agent": "claude", "account": "main", "kind": "prsub"},
-                         continues=request["continues"], max_rounds=rounds, **ROUTE)
+                         continues=request["continues"], max_rounds=rounds, start_head=request["start_head"])
         job.update(owner_continue=self.source["id"], source_trace_id=self.source["trace_id"], target_repo=REPO,
                    loop_id=self.source["id"], origin_trace_id=TRACE, trace_id="t_00000000000000c1")
         job.update(changed)
@@ -148,6 +168,8 @@ class RootTest(unittest.TestCase):
         self.assertEqual(event["details"], {"sub": SID, "pr": 49, "grant": "loop.extend", "job": self.source["id"],
                                             "rounds": 2, "trace_id": TRACE})
         self.assertNotIn("Private task", json.dumps(self.activity()))
+        self.assertNotIn("eligible", self.rt.read_sub(SID), "the event's eligibility is used up")
+        self.assertEqual(self.rt.read_sub(SID)["extend_decided"], [HEAD], "the decision is recorded for its head")
         # Second use, even with another id or fewer rounds.
         self.refused(["prsub"], self.extension(rounds=1), "extend_used")
 
@@ -224,13 +246,73 @@ class RootTest(unittest.TestCase):
         for at in (900, 1000):
             with self.subTest(finished_at=at):
                 self.setUp()
-                self.finish(now=at)
+                self.finish(now=at, match=False)
                 self.subscription()  # signed at 1000
+                self.match()
                 self.assertEqual(self.rt.kept_job_file(self.source["id"])[0]["finish"]["at"], at)
                 self.refused(["prsub"], self.extension(), "extend_not_eligible")
 
     def test_unfinished_loop(self):
         self.subscription()
+        self.refused(["prsub"], self.extension(), "extend_not_eligible")
+
+    def test_eligibility_lasts_only_while_its_event_does(self):
+        """pr.review's protected eligibility, reused: a matched job event under this turn's trace, retired by any
+        later step under that trace, so the request can't be replayed after the event ended."""
+        for step in ("delivered", "silent", "failed", "skipped"):
+            with self.subTest(ended_by=step):
+                self.setUp()
+                self.subscription()
+                self.finish()
+                self.note_sub("job", step, TRACE, job=self.source["id"], pr=49)
+                self.assertNotIn("eligible", self.rt.read_sub(SID))
+                # An answered turn also recorded its decision for the head (test_one_decision_per_head).
+                self.refused(["prsub"], self.extension(),
+                             "extend_decided" if step in ("delivered", "silent") else "extend_not_eligible")
+        self.setUp()
+        self.subscription()
+        self.finish(match=False)  # no matched event for this subscription
+        self.refused(["prsub"], self.extension(), "extend_not_eligible")
+        self.match(trace_id="t_00000000000000e1")  # another event's match doesn't serve this turn
+        self.refused(["prsub"], self.extension(), "extend_not_eligible")
+        self.match()
+        self.allowed(self.extension())
+
+    def test_one_decision_per_head(self):
+        """Bound to the head it was decided on (pr.review's once-per-SHA): a turn that answered without extending
+        records a decline for that head, so a replay on the same head in a later event is refused. A turn that
+        never answered (failed or skipped delivery) decided nothing."""
+        for step in ("delivered", "silent"):
+            with self.subTest(declined_by=step):
+                self.setUp()
+                self.subscription()
+                self.finish()
+                self.note_sub("job", step, TRACE, job=self.source["id"], pr=49)
+                self.assertEqual(self.rt.read_sub(SID)["extend_decided"], [HEAD])
+                self.match(trace_id="t_00000000000000e1")  # the same job and head in a later event
+                self.assertNotIn("eligible", self.rt.read_sub(SID))
+                with mock.patch.dict(os.environ, RA_TRACE_ID="t_00000000000000e1"):
+                    self.refused(["prsub"], self.extension(origin_trace_id="t_00000000000000e1"),
+                                 "extend_decided")
+        for step in ("failed", "skipped"):
+            with self.subTest(undecided=step):
+                self.setUp()
+                self.subscription()
+                self.finish()
+                self.note_sub("job", step, TRACE, job=self.source["id"], pr=49)
+                self.assertNotIn("extend_decided", self.rt.read_sub(SID))
+                self.match()
+                self.allowed(self.extension())
+
+    def test_match_before_the_card_went_out_records_nothing(self):
+        req = {"id": SID, "repo": "r", "full_name": REPO, "bind": {"pr": 49}, "note": "n", "grants": ["loop.extend"],
+               "origin": {"chat_id": "11", "conv_id": "aaaa1111", "agent": "claude", "account": "main"}}
+        self.assertEqual(self.call("owner", ["sign", "sub"], req)[0], 0)
+        kept = self.rt.read_sub(SID)
+        kept["pin"] = signed.pin_sub(kept, 49, signed.job_branch(self.source))
+        self.rt.write_sub(kept)
+        self.finish()
+        self.assertNotIn("eligible", self.rt.read_sub(SID))
         self.refused(["prsub"], self.extension(), "extend_not_eligible")
 
     def test_owner_rounds_change_or_stop_wins(self):
@@ -267,7 +349,8 @@ class RootTest(unittest.TestCase):
                         {"reasoning_effort": "high"}, {"chat_id": "43"}, {"review_only": True},
                         {"expected_head": HEAD}, {"target_repo": "other/repo"}, {"continues": {"pr": 49}},
                         {"source_trace_id": "t_00000000000000d1"}, {"origin_trace_id": "t_fedcba9876543210"},
-                        {"route_mode": "sideways"}, {"route_id": "../x"}, {"extra": 1}, {"loop_id": "x"},
+                        {"route_id": "claude-main"}, {"route_mode": "down"}, {"start_head": "c" * 40},
+                        {"start_head": None}, {"extra": 1}, {"loop_id": "x"},
                         {"origin": {"conv_id": "aaaa1111", "kind": "prsub"}}):
             self.refused(["prsub"], self.extension(**changed), "extend_request")
         self.allowed(self.extension())
@@ -363,6 +446,45 @@ class BridgeTest(Base):
                 self.tg.sent.clear()
                 self.subs_cancel(sid)
 
+    def deliver_raw(self, final):
+        """Deliver with the provider's raw final text going through the real chat_reply steps that turn_core.run_agent
+        runs: parse_reply cleans it for display, final_text keeps it as the provider wrote it (final_out)."""
+        stdout = json.dumps({"session_id": "s-sub2", "text": final})
+
+        def agent(*args, final_out=None, trace=None, **kw):
+            self.calls.append({"text": args[2]})
+            if trace is not None:
+                trace.update(outcome="ok")
+            if final_out is not None:
+                final_out["text"] = chat_reply.final_text(stdout)
+            session, display, limit = chat_reply.parse_reply("claude", 0, stdout, "")
+            return session, display, limit
+
+        turns.tick(self.bridge, self.now)
+        with mock.patch.object(tb, "run_agent", agent):
+            return self.work_once()
+
+    def test_command_checked_against_the_providers_own_text(self):
+        """Display cleanup drops an echoed [Chat: …] line; the command is read before it, so a command on the line
+        after metadata extends nothing. A bare CR isn't a line ending; CRLF is."""
+        for final, extends in (("[Chat: owner]\nEXTEND_LOOP 2\nWhy.", False), ("EXTEND_LOOP 2\r", False),
+                               ("EXTEND_LOOP 2\rWhy.", False), ("EXTEND_LOOP 2\r\nWhy.", True),
+                               ("EXTEND_LOOP 2", True)):
+            with self.subTest(final=final):
+                support.reset_facts()
+                sid = self.active(grant=["loop.extend"])
+                self.exhausted(job_id=f"k{len(final):05}")
+                with mock.patch.object(turns, "request_extend", return_value="def456") as extend:
+                    self.deliver_raw(final)
+                self.assertEqual(extend.called, extends)
+                if extends:
+                    self.assertEqual(extend.call_args.args[2], 2)
+                    self.assertNotIn("EXTEND_LOOP", self.sent())
+                else:
+                    self.assertIn("EXTEND_LOOP 2", self.sent())
+                self.tg.sent.clear()
+                self.subs_cancel(sid)
+
     def subs_cancel(self, sid):
         from devjobs import pr_subscriptions as subs
         subs.cancel(sid)
@@ -426,6 +548,39 @@ class BridgeTest(Base):
         self.assertIn("This event doesn’t allow extending the loop.", self.sent())
         self.subs_cancel(sid)
 
+    def test_push_during_the_turn_extends_nothing(self):
+        """The decision is bound to the head it was made on: GitHub is read again before the command runs."""
+        sid = self.active(grant=["loop.extend"])
+        self.exhausted()
+        agent = tb.run_agent
+
+        def pushed_while_deciding(*args, **kw):
+            self.gh.prs[7] = pr(head=HEAD_B)
+            return agent(*args, **kw)
+        with mock.patch.object(turns, "request_extend") as extend, \
+                mock.patch.object(tb, "run_agent", pushed_while_deciding):
+            self.deliver("EXTEND_LOOP 1\nAgain.")
+        extend.assert_not_called()
+        self.assertIn("EXTEND_LOOP n", self.calls[-1]["text"], "the choice was offered at the loop's head")
+        self.assertIn("The PR changed after the loop ended, so the loop wasn’t extended.", self.sent())
+        self.assertIn("head_changed", [a["reason"] for a in support.agent_actions("pr_sub.action")])
+        self.subs_cancel(sid)
+
+    def test_a_decline_is_recorded_for_its_head(self):
+        """A reply that doesn't extend is a decision for that head: a later match of the same job and head
+        records no eligibility, so no later event on that head offers the choice."""
+        sid = self.active(grant=["loop.extend"])
+        job = self.exhausted()
+        self.deliver("Not worth another round.")
+        kept = support.SIGNED_SUBS[sid]
+        self.assertEqual(kept["extend_decided"], [HEAD_A])
+        support._note_sub(sid, "job", "matched", trace_id="t_00000000000000e9", job=job["id"], pr=7)
+        self.assertNotIn("eligible", kept)
+        self.assertFalse(turns.may_extend(kept, {"kind": "job", "result": "findings", "phase": "exhausted",
+                                                 "job": job["id"], "head": HEAD_A,
+                                                 "trace_id": "t_00000000000000e9"}, pr(head=HEAD_A), job))
+        self.subs_cancel(sid)
+
     def test_used_grant_or_closed_pr_offers_no_choice(self):
         sid = self.active(grant=["loop.extend"])
         support.SIGNED_SUBS[sid]["extended"] = {"job": "zzz999"}
@@ -472,6 +627,66 @@ class BridgeTest(Base):
         self.assertEqual((seen["env"]["RA_TASK_KIND"], seen["env"]["RA_CHAT_ID"]), ("prsub", kept["origin"]["chat_id"]))
 
 
+class WorkerTest(ReviewOnlyRepo):
+    """The worker runs an extension like a granted review: it starts only at the signed start head, and its profile
+    comes from the dev routing default and fallback (route_dispatch.plan at the first turn), not the request."""
+
+    def setUp(self):
+        super().setUp()
+        self.pr["base"]["repo"] = {"full_name": "owner/repo"}
+        self.enterContext(mock.patch.object(dev_job_git, "subscription_repo", return_value="owner/repo"))
+        self.enterContext(mock.patch.object(dev_job_routing.host_config, "default_agent", return_value="claude"))
+        self.tried = []
+
+        def problem(sel, root):
+            self.tried.append(sel.candidate.id)
+            return (None, None)
+        self.problem = self.enterContext(mock.patch.object(dev_job_routing, "route_problem", side_effect=problem))
+        self.steps = [REVIEW_APPROVE]
+
+    def extend(self, **extra):
+        return self.run_job(**{"continues": {"pr": 49}, "start_head": self.tip, "max_rounds": 1,
+                               "expected_repo": "owner/repo", **extra})
+
+    def assert_not_started(self, job):
+        self.assertEqual(job["status"], "failed", job)
+        self.assertIn("changed after the loop ended", job["error"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.gh.comments(), [])
+        self.assertEqual([ev for ev in support.agent_actions("dev_job.push")
+                          if ev["trace_id"] == job["trace_id"] and ev["outcome"] == "ok"], [])
+
+    def test_starts_at_the_signed_head_with_the_configured_dev_route(self):
+        job = self.extend()
+        self.assertEqual(job["status"], "done", job.get("error"))
+        self.assertEqual(job["initial_head"], self.tip)
+        self.assertEqual(job.get("run_profile_id"), "claude-main")
+
+    def test_push_after_queueing_stops_it_before_any_work(self):
+        self.sh(self.clone, "fetch", "--quiet", "origin", BRANCH)
+        self.sh(self.clone, "switch", "--quiet", "-c", "pushed", f"origin/{BRANCH}")
+        (self.clone / "f.txt").write_text("someone else's push\n")
+        self.sh(self.clone, "commit", "--quiet", "-am", "pushed after the loop ended")
+        self.sh(self.clone, "push", "--quiet", "origin", f"pushed:{BRANCH}")
+        self.sh(self.clone, "switch", "--quiet", "main")
+        self.assert_not_started(self.extend())
+
+    def test_github_head_moved_stops_it_before_any_work(self):
+        with mock.patch.object(support.FakeGitHub, "head_sha", return_value="c" * 40):
+            self.assert_not_started(self.extend())
+
+    def test_retired_first_profile_falls_back_to_the_ready_second(self):
+        self.problem.side_effect = lambda sel, root: (
+            self.tried.append(sel.candidate.id)
+            or (("the profile was retired", "retired") if sel.candidate.id == "claude-main" else (None, None)))
+        with mock.patch.object(dev_job_routing.job_routes, "load",
+                               return_value={"chain": ["claude-main", "codex-main"], "rules": {}}):
+            job = self.extend()
+        self.assertEqual(job["status"], "done", job.get("error"))
+        self.assertEqual(self.tried, ["claude-main", "codex-main"])
+        self.assertEqual(job.get("run_profile_id"), "codex-main")
+
+
 class AgentDevTest(Base):
     """agent-dev continue in the event turn builds exactly what root signs."""
 
@@ -483,9 +698,10 @@ class AgentDevTest(Base):
 
     def loop(self, sid):
         job = BridgeTest.exhausted(self)
-        # Root noted the finish after it signed the Subscription (both are whole seconds in this fake root).
-        support.SIGNED_COPIES[job["id"]]["finish"]["at"] = support.SIGNED_SUBS[sid]["iat"] + 1
         rec = {"id": sid, "pr": 7, "head": HEAD_A, "turn": "100-1"}
+        # The bridge matched that job event for this turn (its trace): root records the eligibility.
+        support._note_sub(sid, "job", "matched", trace_id="t_00000000000000f1", job=job["id"], pr=7)
+        self.assertEqual(support.SIGNED_SUBS[sid]["eligible"]["job"], job["id"])
         return job, rec
 
     def run_continue(self, rec, *argv, trace_id="t_00000000000000f1"):

@@ -606,7 +606,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                         selection=job.get("selection"), **route_fields(job), after=[holder["id"]], continuation_of=jid,
                         sync=job.get("sync"), merge_review=sync, keep_hold=job.get("keep_hold"),
                         review_only=job.get("review_only"), expected_repo=job.get("expected_repo"),
-                        expected_head=job.get("expected_head"), target_repo=job.get("target_repo"))
+                        expected_head=job.get("expected_head"), start_head=job.get("start_head"),
+                        target_repo=job.get("target_repo"))
 
         def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
             if not job.get("review_only"):

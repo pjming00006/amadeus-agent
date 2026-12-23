@@ -328,6 +328,12 @@ def owner_controlled(jid):
     return False
 
 
+def decided(kept, head):
+    """root's copy's loop.extend decisions (extend or decline), one per head, as pr.review's `reviewed`."""
+    heads = kept.get("extend_decided") or []
+    return heads if head in heads else [*heads, head]
+
+
 def sign_granted(req, kind, now):
     """sign job in a prsub turn: the pr.review grant (signed.review_grant: its head recorded) or the loop.extend
     grant (signed.extend_grant: its use recorded), checked and recorded under the subscription lock, so two
@@ -350,9 +356,10 @@ def sign_granted(req, kind, now):
         if extend:
             kept["extended"] = {"job": req["id"], "source": req["owner_continue"], "rounds": req["max_rounds"],
                                 "trace_id": trace.current_trace_id()}
+            kept["extend_decided"] = decided(kept, sub["head"])
         else:
             kept["reviewed"] = [*(kept.get("reviewed") or []), sub["head"]]
-            kept.pop("eligible", None)
+        kept.pop("eligible", None)  # the event's eligibility is used up either way
         write_sub(kept)
     trace.trace(sub=sub["id"], **({"rounds": req["max_rounds"]} if extend else {}))
     if extend:
@@ -541,9 +548,22 @@ def cmd_note_sub(stdin):
             raise Refused("root has no copy of this subscription")
         changed = False
         if step != "matched" and trace_id and (kept.get("eligible") or {}).get("trace_id") == trace_id:
-            # A silent, skipped or failed event doesn't leave a reusable review request behind.
-            kept.pop("eligible")
+            # A silent, skipped or failed event doesn't leave a reusable review (or loop extension) request behind.
+            claim = kept.pop("eligible")
+            if claim.get("event") == "job" and step in ("delivered", "silent"):
+                # The turn answered without extending: a decline, recorded for that head (once per head).
+                kept["extend_decided"] = decided(kept, claim.get("head"))
             changed = True
+        elif step == "matched" and event == "job" and job and "loop.extend" in (kept.get("grants") or []):
+            # The bridge matched a dev job's final result: it may use loop.extend only while this event lasts
+            # (signed.eligible_job: an exhausted finish root kept for this PR, after the subscription began).
+            try:
+                claim = signed.eligible_job(signed.check_sub(load_key(), kept), kept_job_file(job)[0], job, trace_id)
+            except Refused:
+                claim = None  # an ended or unverifiable subscription grants nothing; the note is still written
+            if claim and kept.get("eligible") != claim:
+                kept["eligible"] = claim
+                changed = True
         if (event == "subscribed" or step == "delivered") and not kept.get("active"):
             kept["active"] = True  # its card went out (a delivery says so too): its ending shows in the Feed
             changed = True

@@ -664,8 +664,12 @@ a matching message. Root still decides every request.
   continuation. Under the verified `loop.extend` grant (`signed.extend_grant`), once per Subscription: the fixed
   continuation (`agent-dev continue JOB --rounds n`, run by the bridge) of the loop on the bound PR whose last
   job ended with all rounds used and findings left at the recorded head, with n up to the limit root signed
-  into the Subscription. It carries that job's own signed task, the dev routing default and nothing from the
-  turn. An owner stop or rounds change on that job (or the job it handed off from) refuses it.
+  into the Subscription. It carries that job's own signed task and the finish head as `start_head` (the worker
+  starts only there), no routing fields (the worker resolves the dev default and fallback, as for a granted
+  review) and nothing from the turn. It needs this event's eligibility, which root records when the bridge notes
+  the matched job event and retires when the event ends, and one decision per head: an extension or a decline
+  for a head ends the choice for that head. An owner stop or rounds change on that job (or the job
+  it handed off from) refuses it.
 - **Bridge tap:** the bridge's own main process, not a turn, acting on the owner's Retry or Sync button or stop
   command. It can sign a Retry (`retry_of`, rebuilt from root's copy after `verify job`) or a Sync (`sync`), and
   request a plain stop. Nothing else.

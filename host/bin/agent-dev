@@ -151,21 +151,16 @@ def granted_extend(a):
     try:
         target = loop_status.resolve(jobs, a.id, write=True)
         target.continuation(jobs)
-        candidates = route_dispatch.plan("dev", host_config.default_agent(), root=dj.RA_ROOT,
-                                         profiles=named_profiles.load())
     except ValueError:
         action("refused", "extend_target")
         raise
-    except (job_routes.RouteError, named_profiles.Failed):
-        job_routes.record(None, "error", "rules_unreadable", tool="agent-dev")
-        action("error", "rules_unreadable")
-        raise ValueError("the routing rules can't be read; nothing queued") from None
-    sel, *remaining = candidates
-    request = signed.extend_request(target.job, target.pr, a.rounds, os.environ.get("RA_PR_REPO"))
-    job = dj.new_job(target.job["repo"], request["task"], request["title"], sel.agent, sel.account,
-                     os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(), continues=request["continues"],
-                     keep_hold=request.get("keep_hold"), max_rounds=a.rounds, route_id=sel.candidate.id,
-                     route_mode=sel.mode, route_remaining=[candidate.candidate.id for candidate in remaining])
+    # No routing fields: like a granted review, the worker resolves the dev default and fallback at launch.
+    request = signed.extend_request(target.job, target.pr, a.rounds, os.environ.get("RA_PR_REPO"),
+                                    os.environ.get("RA_PR_HEAD"))
+    job = dj.new_job(target.job["repo"], request["task"], request["title"], agent=os.environ.get("RA_AGENT") or None,
+                     account=os.environ.get("RA_ACCOUNT") or None, chat_id=os.environ.get("RA_CHAT_ID"),
+                     origin=dj.origin_from_env(), continues=request["continues"], keep_hold=request.get("keep_hold"),
+                     max_rounds=a.rounds, start_head=request["start_head"])
     try:
         loop_status.queue_continuation(target, job)
     except ValueError:

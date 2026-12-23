@@ -313,6 +313,8 @@ def _sign(what, obj, run=None, trace_id=None):
         if sub and "owner_continue" in obj:
             SIGNED_SUBS[rec["id"]]["extended"] = {"job": obj["id"], "source": obj["owner_continue"],
                                                   "rounds": obj["max_rounds"]}
+            SIGNED_SUBS[rec["id"]].setdefault("extend_decided", []).append(rec["head"])
+            SIGNED_SUBS[rec["id"]].pop("eligible", None)
             ROOT_NOTES.append({"action": "loop_extend", "job": obj["id"], "sub": rec["id"], "pr": rec["pr"]})
         elif sub:
             SIGNED_SUBS[rec["id"]]["reviewed"] = SIGNED_SUBS[rec["id"]].get("reviewed", []) + [rec["head"]]
@@ -399,6 +401,18 @@ def _note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
         return None, "root has no copy of this subscription", True
     ROOT_NOTES.append({"action": "pr_event", "sub": sub_id, "event": event, "step": step, "trace_id": trace_id,
                        **{k: v for k, v in meta.items() if v is not None}})
+    kept = SIGNED_SUBS[sub_id]  # as ra-turn cmd_note_sub: activation and loop.extend eligibility
+    if event == "subscribed" or step == "delivered":
+        kept["active"] = True
+    claim = kept.get("eligible") or {}
+    if step != "matched" and trace_id and claim.get("event") == "job" and claim.get("trace_id") == trace_id:
+        kept.pop("eligible")
+        if step in ("delivered", "silent") and claim["head"] not in kept.setdefault("extend_decided", []):
+            kept["extend_decided"].append(claim["head"])  # a decline, recorded for that head
+    elif step == "matched" and event == "job" and meta.get("job") and "loop.extend" in (kept.get("grants") or []):
+        claim = ra_common.signed.eligible_job(kept, SIGNED_COPIES.get(meta["job"]), meta["job"], trace_id)
+        if claim:
+            kept["eligible"] = claim
     return {"ok": True}, None, False
 
 
@@ -415,7 +429,8 @@ def _note_job(job_id, event, run=None, trace_id=None, **meta):
         import time
         finish = {k: meta[k] for k in ("phase", "head", "verdict", "pr") if meta.get(k) is not None}
         SIGNED_COPIES[job_id] = dict(SIGNED_COPIES[job_id], finished=True,
-                                     finish=dict(finish, event=event, at=int(time.time())))
+                                     # a second later than anything this fake root signed in the same second
+                                     finish=dict(finish, event=event, at=int(time.time()) + 1))
     if event in ("done", "failed"):  # the `job finish` line Subscriptions read (root's, from its kept copy)
         from ra_common import activity as ra_activity
         from ra_common import activity_event, loop_events

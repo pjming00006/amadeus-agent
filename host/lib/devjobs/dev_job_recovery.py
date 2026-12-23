@@ -229,6 +229,12 @@ def continued_review_prompt(job, branch, pr_number, summary, last_comment, round
 class ContinueSteps:
     """Check out a continued job and find or open its PR before review."""
 
+    def starts_at(self):
+        """A loop extension's signed start_head (ra_common/signed.py extend_request): the PR, origin and checkout
+        must be at it before the continuation starts. A lease handoff of the extension (continuation_of) resumes
+        later work, so it isn't held to it; nor are later fixes in the extension."""
+        return None if self.job.get("continuation_of") else self.job.get("start_head")
+
     def checkout_continued(self, repo_dir, gh, base, dev_dir, cont):
         """Check out an existing branch on origin. Return the branch and its open PR, if named."""
         pr = None
@@ -244,6 +250,8 @@ class ContinueSteps:
             if self.job.get("expected_head") and (pr.get("number") != cont["pr"]
                                                   or pr.get("head", {}).get("sha") != self.job["expected_head"]):
                 self.fail(f"PR #{cont['pr']} changed before the review started.", reason="pr_head_changed")
+            if self.starts_at() and pr.get("head", {}).get("sha") != self.starts_at():
+                self.fail(f"PR #{cont['pr']} changed after the loop ended.", reason="pr_head_changed")
             if pr.get("state") != "open":
                 self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
             if ((pr.get("head", {}).get("repo") or {}).get("full_name") or "").lower() != gh.repo.lower():
@@ -259,9 +267,15 @@ class ContinueSteps:
         remote_head = self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False)
         if not remote_head:
             self.fail(f"branch {branch} isn't on origin")
+        if self.starts_at() and remote_head != self.starts_at():
+            self.fail(f"origin/{branch} changed after the loop ended.", reason="pr_head_changed")
         self.job["initial_head"] = remote_head  # the default branch tip isn't a continuation's starting point
         local = f"refs/heads/{branch}"
         if self._git(repo_dir, "rev-parse", "--verify", "--quiet", local, check=False):
+            if self.starts_at() and not is_ancestor(repo_dir, local, remote):
+                # A loop extension starts exactly where the loop ended: no unpublished local commits ride along.
+                self.fail(f"local branch {branch} has commits that aren't on origin; sort it out by hand first",
+                          reason="pr_head_changed")
             # A local branch left by an earlier job (e.g. a failed push): keep its extra commits, never drop them.
             if is_ancestor(repo_dir, local, remote):  # behind (or equal): move it up to origin's tip
                 self._git(repo_dir, "branch", "--force", branch, remote)
