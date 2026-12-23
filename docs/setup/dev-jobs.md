@@ -135,6 +135,12 @@ attention with the files: the author merges the default branch in. The flag stay
 held PR and when you tap Retry. A later `--continue` without it is a normal continuation. `/jobs` and
 `agent-dev show` say `review only`.
 
+**Decide review findings.** After a review, tell the chat what to fix, leave for later or ignore, for example "fix 1,
+2 can wait, ignore 3". The agent runs `agent-dev override --repo NAME --pr 49 --fix "..." --followup "..."
+--ignore "..."` (add `--note` for a scope note). Your decisions hold for that PR until you change them. Every later
+dev job and review gets them, automatic reviews too, and they go on the PR as a comment for authors outside the host.
+Run the command with only `--repo` and `--pr` to see the current list.
+
 **PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
 `agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it
 something changed (the repo's webhook: a push to the default branch, or an agent PR opened, reopened, marked

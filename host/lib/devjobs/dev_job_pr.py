@@ -15,6 +15,8 @@ message had none. With no block anywhere the Runner asks the same review session
 import json
 import re
 
+from ra_common import overrides
+
 PR_SECTIONS = ("Why", "What", "Validation", "Deployment")
 TASK_BLOCK_START = "<details><summary>Task (dev job "
 PR_FOOTER = "Opened by the remote-agent dev job runner. A reviewer agent posts its reviews below."
@@ -57,15 +59,20 @@ def extract_pr_body(text):
 def pr_body(reply, job, note=None):
     """The full PR description: the agent's four-section body (or its reply wrapped under ## What with
     placeholders when it didn't follow the format), then the task in a collapsed block and the footer.
-    A note goes on top as a quote (dropped again by extract_pr_body)."""
+    A note goes on top as a quote (dropped again by extract_pr_body). The owner overrides the job applied get one
+    line before the footer."""
     body = extract_pr_body(reply)
     if body is None:
         note = "_The dev agent didn't use the PR body format; its reply is under What._"
         body = (f"## Why\n\n{note}\n\n## What\n\n{(reply or '').strip() or '(empty reply)'}\n\n"
                 "## Validation\n\n_Not provided._\n\n## Deployment\n\n_Not provided._")
     top = f"> {note}\n\n" if note else ""
+    line = ""
+    if applied := job.get("overrides_applied"):
+        body = overrides.APPLIED.sub("", body).rstrip()  # the runner's line replaces one the agent copied
+        line = overrides.applied_line(applied["id"], applied["decisions"]) + "\n\n"
     return (f"{top}{body}\n\n{TASK_BLOCK_START}{job['id']})</summary>\n\n{job['task']}\n\n"
-            f"</details>\n\n{PR_FOOTER}")
+            f"</details>\n\n{line}{PR_FOOTER}")
 
 
 VERDICTS = ("approve", "changes")

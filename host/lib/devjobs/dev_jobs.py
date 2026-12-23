@@ -325,6 +325,7 @@ REVIEW_RULES_FILE = RA_ROOT / "lib/prompts/review-rules.md"
 # Prompts for sync, check fixes, and reviews, including the re-ask when the reviewer gives no verdict.
 PROMPT_FILES = {"sync": RA_ROOT / "lib/prompts/dev-job-sync.md", "check_fix": RA_ROOT / "lib/prompts/dev-job-check-fix.md",
                 "turn_check_fix": RA_ROOT / "lib/prompts/dev-job-turn-check-fix.md",
+                "overrides_changed": RA_ROOT / "lib/prompts/dev-job-overrides-changed.md",
                 "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md",
                 "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md",
                 "review_diff": RA_ROOT / "lib/prompts/review-diff.md",

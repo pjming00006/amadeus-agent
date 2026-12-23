@@ -182,6 +182,7 @@ def _kill_strays(trace_id=None, find=None, kill=None):
 turn_record.kill_strays = _kill_strays
 
 # Root's signatures (ra_common.signed, `sudo ra-turn sign/check`): in-process with a test key.
+import ra_common.overrides  # noqa: E402
 import ra_common.signed  # noqa: E402
 
 SIGN_KEY = bytes(range(32))
@@ -198,6 +199,7 @@ def isolated_sub_root(test, path):
     rt.SECRETS_DIR, rt.SUB_DIR, rt.SUB_LOCK = map(str, (path, path / "subs", path / "subs.lock"))
     rt.KEPT_DIR = str(path / "kept")
     rt.CHECKED_LOCK, rt.CHECKED_FILE = str(path / "lock"), str(path / "checked")
+    rt.OVERRIDE_DIR, rt.OVERRIDE_LOCK = str(path / "overrides"), str(path / "overrides.lock")
     rt.FACTS_LOCK, rt.FACTS_FILE = str(path / "facts.lock"), str(path / "facts.json")
     rt.load_key = lambda: SIGN_KEY
     test.enterContext(mock.patch.object(rt.activity, "ACTIVITY_DIR", str(path / "activity")))
@@ -207,9 +209,9 @@ def isolated_sub_root(test, path):
 
 
 def root_activity(test, path):
-    """Run the real turn_record wrappers (`note sub`, `end sub`, `note job`, `note fact`) and the real ra-turn with
-    its activity writer (under path/activity); only the sudo subprocess is faked: it checks the command and hands
-    the request to ra-turn's own command. SIGNED_SUBS / SIGNED_COPIES / SIGNED_JOBS are root's records (copied in
+    """Run the real turn_record wrappers (`note sub`, `end sub`, `note job`, `note fact`, `sign override`,
+    `verify override`) and the real ra-turn with its activity writer (under path/activity); only the sudo subprocess is
+    faked: it checks the command and hands the request to ra-turn's own command. SIGNED_SUBS / SIGNED_COPIES / SIGNED_JOBS are root's records (copied in
     before each call and back after it). Every call is kept in ROOT_RUNS as (argv after ra-turn, request).
     The dev-job worker and the chat bridge are both process 101. -> ra-turn's module."""
     import io
@@ -266,8 +268,10 @@ def root_activity(test, path):
 
     test.enterContext(mock.patch.object(turn_record.subprocess, "run", sudo))
     for name, real in (("note_sub", _real_note_sub), ("end_sub", _real_end_sub), ("note_job", _real_note_job),
-                       ("note_fact", _real_note_fact)):
+                       ("note_fact", _real_note_fact), ("verify_override", _real_verify_override)):
         test.enterContext(mock.patch.object(turn_record, name, real))
+    test.enterContext(mock.patch.object(turn_record, "sign", lambda what, *a, **k: (
+        _real_sign if what == "override" else _sign)(what, *a, **k)))
     return rt
 
 
@@ -276,6 +280,7 @@ ROOT_RUNS = []  # root_activity: (ra-turn argv after the tool name, the request)
 
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
+SIGNED_OVERRIDES = {}  # (clone, PR) -> root's record of its owner overrides (the root-only pr-overrides/)
 SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
 ROOT_NOTES = []  # the activity lines root writes for PR subscriptions (ra-turn note sub, sign_granted)
 ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under test asked root for
@@ -302,6 +307,11 @@ def _sign(what, obj, run=None, trace_id=None):
                                             lambda: _quota_approval.quota_values(None, "dev_review_rounds")[0])
             SIGNED_SUBS[out["id"]] = dict(out)
             return out, None, False
+        if what == "override":
+            where = obj["repo"], obj["pr"]
+            out = ra_common.overrides.sign(SIGN_KEY, SIGNED_OVERRIDES.get(where), obj, time.time())
+            SIGNED_OVERRIDES[where] = out
+            return dict(out), None, False
         sub = None
         if kind == "prsub":  # ra-turn sign_granted: the grant checked and its use recorded under one lock
             rec = ra_common.turn.sub_of() or {}
@@ -454,7 +464,7 @@ def _note_fact(kind, run=None, trace_id=None, **fields):
     ROOT_CALLS.append(("note_fact", trace_id))
     req = dict(fields, kind=kind, trace_id=trace_id)
     kept = None
-    if kind in loop_events.JOB_FACTS:
+    if kind in loop_events.JOB_FACTS or (kind == loop_events.OVERRIDE_APPLIED and fields.get("job")):
         kept = (SIGNED_COPIES.get(fields.get("job")) or {}).get("job")
         if not kept:  # a test's job saved straight to the queue: its record stands in for root's copy
             from devjobs import job_failures
@@ -464,15 +474,22 @@ def _note_fact(kind, run=None, trace_id=None, **fields):
     checked, bad = loop_events.checked_fact(req)
     if bad:
         return None, f"not a fact note ({bad})", True
+    record = None
     if kept:
         checked.update(repo=kept["repo"], job=fields["job"])
+    if kind in loop_events.OVERRIDE_FACTS:
+        record = SIGNED_OVERRIDES.get((checked["repo"], checked["pr"]))
+        if not record:
+            return None, "root has no such owner override", True
+        checked["decisions"] = len(record["findings"])
     fid = loop_events.fact_id(kind, checked["repo"], checked["pr"], checked.get("head"), checked.get("job"),
-                              checked.get("round"))
+                              checked.get("round"), checked.get("override"))
     if fid in FACT_IDS:
         return {"ok": True, "fact": fid, "duplicate": True}, None, False
-    ev = activity_event.make("job" if kept else "github", kind, "done", checked.get("job") if kept else None, "system",
+    source = "github" if kind in loop_events.GITHUB_FACTS else "job"
+    ev = activity_event.make(source, kind, "done", checked.get("job") if source == "job" else None, "system",
                              f"{checked['repo']} #{checked['pr']}",
-                             loop_events.fact_details(checked, fid, kept, trace_id))
+                             loop_events.fact_details(checked, fid, kept, trace_id, record))
     ra_activity.write_local(ev, str(FACT_LOG))
     FACT_IDS.add(fid)
     return {"ok": True, "fact": fid, "duplicate": False}, None, False
@@ -491,6 +508,14 @@ def _migrate_job(checkpoint, trace_id=None):
 
 
 turn_record.migrate_job = _migrate_job
+
+
+def _verify_override(repo, pr, run=None, trace_id=None):
+    return dict(SIGNED_OVERRIDES.get((repo, pr)) or {}), None, False
+
+
+_real_verify_override = turn_record.verify_override
+turn_record.verify_override = _verify_override
 
 
 # Worker commands normally use sudo. Keep their state in memory for offline runner tests.
@@ -680,6 +705,7 @@ def reset_facts():
     from devjobs import loop_facts
     shutil.rmtree(FACT_LOG, ignore_errors=True)
     FACT_IDS.clear()
+    SIGNED_OVERRIDES.clear()
     loop_facts.STATE.unlink(missing_ok=True)
     loop_facts._pending.clear()
     loop_facts._cache.clear()
@@ -1111,7 +1137,7 @@ class FakeGitHub:
         self.calls.append(("open_pr_for", branch))
         return self.by_head.get(branch)
 
-    def last_comment(self, number):
+    def last_comment(self, number, skip=None):
         return self.comment_text
 
     def open_prs(self):

@@ -47,8 +47,9 @@ flowchart LR
     `job finish` (done or failed), see
     [Loop events](#loop-events);
   - `ra-turn note fact` (root) for the loop's facts: `github pr_push|pr_ready|pr_merged|pr_closed` from the chat
-    bridge and `job dev_completed|review_completed|job_pr` from the dev-job worker (outcome done, actor
-    system), each fact once (see [Loop events](#loop-events));
+    bridge, `job dev_completed|review_completed|job_pr` from the dev-job worker (outcome done, actor system),
+    `github override_recorded` from the owner's chat turn and `github override_applied` from the worker or the bridge,
+    each fact once (see [Loop events](#loop-events));
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
   - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other
@@ -139,6 +140,8 @@ details root writes and how readers take them.
 | `github unsubscribe` | root itself (`end sub`) | `active: true` when the card had gone out |
 | `github pr_push` / `pr_ready` / `pr_merged` / `pr_closed` done (facts) | the chat bridge after each PR scan (`loop_facts.observe_prs`: the open agent PRs `pr_sync` lists and every subscribed PR) | repo, PR, head; a push's job and a ready's `opened` |
 | `job dev_completed` / `review_completed` done (facts, request id: the job id) | the dev-job worker after a published step or a finished review (`pr_subscriptions.job_progress`) | root signed the job; repo, origin and producer (the job's agent) from root's copy; PR, round, head, verdict, findings checked |
+| `github override_recorded` done (fact) | the owner's chat turn that recorded it (`agent-dev override`) | an owner chat turn; the override id is the one in root's current record, and the count and origin come from it |
+| `github override_applied` done (fact, `self_reported`) | the dev-job worker after publishing a fix, or the chat bridge when a scanned PR's body has an outside author's "Owner overrides seen/applied" line | root has overrides for that PR; the override id; the count and origin come from root's record (an earlier record's count is the author's). For a job, as for `dev_completed`, with `job` in the details. It is the author's claim, not a check |
 | `job job_pr` done (fact) | the dev-job worker when the job opens or adopts its PR (`record_pr`) | as above; a continuation's PR must be the one root signed |
 
 - **Details.** The origin (`chat`, `conv`) and the clone (`repo`) come from root's own signed copy of the job or the
@@ -160,19 +163,21 @@ details root writes and how readers take them.
 - **Facts.** What happened, never what to do next: `review_completed` only says a review finished (the dev-job
   runner and a Subscription's `REQUEST_PR_REVIEW` still decide a next round). A fact is logged once, when it
   happens, whether or not anything follows the PR. Its id (`fact`, `loop_events.fact_id()`) comes from its
-  content: a PR fact's kind, clone, PR and head; a job fact's kind, job, round and head (`job_pr`: job and PR).
-  Root keeps the ids it wrote for 30 days (`/srv/agent/secrets/loop-facts.json`) and writes each once; readers take
-  each id once (`loop_events.loop_facts()`). A push carries the job queued or running on the PR, a ready
-  `opened` when the PR was first seen already ready. The bridge's producer state
-  (`~/.local/state/remote-agent/loop-facts.json`, the last head, draft flag and state per PR) moves on only once a
-  PR's facts are in the log. The next scan retries a failed write. The worker retries job facts at the next step.
-  A terminal save includes a pending marker until root acknowledges the facts and finish. The worker
+  content: a PR fact's kind, clone, PR and head; a job fact's kind, job, round and head (`job_pr`: job and PR); an
+  override fact's kind, clone, PR and override id. Root keeps the ids it wrote for 30 days
+  (`/srv/agent/secrets/loop-facts.json`) and writes each once; readers take each id once (`loop_events.loop_facts()`).
+  A push carries the job queued or running on the PR, a ready `opened` when the PR was first seen already ready. The
+  bridge's producer state (`~/.local/state/remote-agent/loop-facts.json`, the last head, draft flag and state per PR)
+  moves on only once a PR's facts are in the log. The next scan retries a failed write. The worker retries job facts at
+  the next step. A terminal save includes a pending marker until root acknowledges the facts and finish. The worker
   [checks pending records and interrupted jobs](dev-jobs.md#background-dev-jobs) against root's report digest.
   Root records the finish once per job. Readers also deduplicate by `finish:ID` if an acknowledgement is lost.
 - **Readers.** A Subscription reads the facts after its cursor (`pr_sub_feed.py`, see
   [Subscriptions](pr-subscriptions.md#events)); `activity --repo NAME --pr N` lists every line about one PR,
   including the lines of jobs linked to it (`loop_events.about_pr()`: a job line naming the PR or a `job_pr`
-  fact). Individual facts stay out of the ordinary Feed.
+  fact). Individual facts stay out of the ordinary Feed, except `override_recorded` and `override_applied`: the
+  Feed shows the latest of them per PR with its count. The text stays in root's record
+  ([Owner overrides](dev-jobs.md#owner-overrides)).
 - **Content.** `host/lib/devjobs/loop_content.py` reads what a line points at: `report(job, round, head)` from the
   job's `review_reports`, which keeps every round (a later round never drops an earlier one), `step(job, round,
   head)` from its `step_reports` (each published step's summary and check), and `reviews(job)`, the latest full

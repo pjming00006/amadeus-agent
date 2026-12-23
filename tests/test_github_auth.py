@@ -108,6 +108,7 @@ class GitHubPrLookupTest(unittest.TestCase):
                                             {"body": "", "submitted_at": "2026-11-30T10:00:00Z"}],
                       "/issues/49/comments": [{"body": "newer note", "created_at": "2026-11-29T10:00:00Z"}]})
         self.assertEqual(gh.last_comment(49), "newer note")
+        self.assertEqual(gh.last_comment(49, "newer"), "old review")
         self.assertIsNone(self.gh({}).last_comment(49))
 
     def test_unmerged_closure_history_pairs_close_and_reopen_across_pages(self):

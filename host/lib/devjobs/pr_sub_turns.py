@@ -315,7 +315,7 @@ def current_pr(sub, kept, ev, job=None):
         if kept.get("terminal") != {"state": ev["kind"], "trace_id": ev["trace_id"]}:
             return invalid
         ev["last"] = True
-    elif ev["kind"] not in core.REVIEW_EVENTS:
+    elif ev["kind"] not in (*core.REVIEW_EVENTS, *core.OVERRIDE_EVENTS):
         return invalid
     try:
         number, _ = binding(sub, kept, ev["trace_id"], job)
@@ -595,7 +595,8 @@ def _run(tb, notices, agents, msg, state, lock, sub, ev):
     may_review = may_use_review(kept, ev, pr)
     extendable = may_extend(kept, ev, pr, job)
     number = (pr or {}).get("number") or core.bound_pr(sub)
-    text, counts = prompt(kept, sub, ev, may_review, pr, job, may_extend=extendable)
+    text, counts = prompt(kept, sub, ev, may_review, pr, job, may_extend=extendable,
+                          overrides=loop_content.overrides(kept["repo"], number, trace_id=trace_id))
     trace_turn = {"trace_id": trace_id, "entry": core.KIND, "task_id": task_id(sub["id"]), "attachments": 0}
     core.trace("turn", "ok", "started", trace_id, sub=sub["id"], event=ev["kind"], grant=may_review,
                extend=extendable, **counts)

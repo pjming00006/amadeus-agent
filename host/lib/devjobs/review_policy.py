@@ -5,6 +5,7 @@ import re
 
 from devjobs.dev_job_leases import matches_path
 from devjobs.dev_job_pr import SEVERITIES, blocking_findings
+from ra_common import overrides
 
 POLICY_PATH = "docs/REVIEW-POLICY.md"
 POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
@@ -42,6 +43,28 @@ def brief_accepts(task, quote):
         elif not quoted and line == quote:
             return True
     return False
+
+
+def apply_overrides(result, record, note):
+    """Grade the findings the owner decided on as decided, after any policy grade. A finding names its decision by
+    quoting it in owner_override; only root's record counts, so an unknown quote changes nothing. A merge conflict
+    always blocks."""
+    decided = {overrides.key(f["finding"]): f["decision"] for f in record["findings"]}
+    kept = []
+    for index, finding in enumerate(result["findings"], 1):
+        decision = decided.get(overrides.key(finding.pop("owner_override", None)))
+        if finding.get("policy_case") == "merge_conflict" or finding.get("file") == "merge":
+            decision = None
+        if decision == "followup":
+            finding["severity"] = "followup"
+        elif decision == "fix" and finding.get("severity") in ("minor", "followup"):
+            finding["severity"] = "major"
+        if decision:
+            note(f"Review finding {index} graded by owner override: {decision}.")
+        if decision != "ignore":
+            kept.append(finding)
+    result["findings"] = kept
+    result["verdict"] = "changes" if blocking_findings(result) else "approve"
 
 
 class ReviewPolicy:

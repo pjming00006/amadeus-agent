@@ -11,8 +11,8 @@ a source word, an id, an outcome, a PR number and where it happened. Group title
 What counts (RELEVANT, first match wins): task created / confirmed / moved / cancelled, follow-up set /
 cancelled, deploy result / rollback, email sent / discarded, Drive share done, calendar change approved, repo
 created, ra-app request approved; plus dev jobs queued / done / failed and a Subscription's start, delivered
-events and ending (ra_common/loop_events.py feed_item()). A job that leaves the queue (root let it run, or the
-owner stopped it) loses its queued entry, and nothing else shows until it's done or failed (drop()).
+events and ending, and an owner override recorded or applied (ra_common/loop_events.py feed_item()). A job that
+leaves the queue (root let it run, or the owner stopped it) loses its queued entry, and nothing else shows until it's done or failed (drop()).
 Requests made in THIS conversation are left out (its decision lines, chat_decisions, already say it), and so is anything chat_decisions put in this
 conversation as a line (e.g. a deploy result in the owner's current conversation). Pure reads never count.
 
@@ -80,7 +80,8 @@ RELEVANT = (
     ("app", None, "approved", "approved"),
 )
 NOUNS = {"email": "email draft", "drive": "Drive share", "calendar": "calendar change", "app": "app request",
-         "repo": "repo", "task": "task", "followup": "follow-up", "deploy": "deploy", "job": "job"}
+         "repo": "repo", "task": "task", "followup": "follow-up", "deploy": "deploy", "job": "job",
+         "override": "owner override"}
 log = host_config.log
 
 
@@ -195,6 +196,9 @@ def text_of(item, chat_key, tz, now):
     ident = f"deploy {rid[:7]}" if src == "deploy" and rid else f"{NOUNS.get(src, src)} {rid}".strip()
     pr = f" (PR #{item['pr']})" if isinstance(item.get("pr"), int) else ""
     word = chat_decisions.plain(item.get("word"), 20)
+    if src == "override":
+        word += f", {item['decisions']} decision{'s' if item['decisions'] != 1 else ''}"
+        pr = f" ({loop_events.repo_of(item)} #{item['pr']})"
     if src == "job":
         from devjobs import dev_job_cards as cards
         word = chat_decisions.plain(cards.result_words(item), 40)

@@ -54,7 +54,15 @@ only what that turn may ask for (ra_common/signed.py).
                                  ({"kind", "repo", "pr", "head", "job", "opened", "trace_id"}); dev_completed /
                                  review_completed / job_pr from the dev-job worker ({"kind", "job", "pr", "round",
                                  "head", "verdict", "findings", "trace_id"}: clone, origin and producer from root's
-                                 copy of the job). Prints {"ok", "fact", "duplicate"}
+                                 copy of the job); override_recorded from the owner's chat turn ({"kind", "repo",
+                                 "pr", "override"}) and override_applied from the worker (its "job") or the chat
+                                 bridge (an outside author's line in the PR body), {"kind", "repo", "pr",
+                                 "override", "decisions"}: count and origin from root's record. Prints {"ok", "fact", "duplicate"}
+  sudo ra-turn sign override     agent-dev override: the owner's decisions about a PR's review findings (JSON on
+                                 stdin: {"repo", "pr", "findings", "note", "origin"}) added to root's record of that
+                                 PR (SECRETS_DIR/pr-overrides/, ra_common/overrides.py). Owner chat turn only
+  sudo ra-turn verify override   root's record of a PR's owner overrides ({"repo", "pr"} on stdin), {} for none.
+                                 Read-only, for any caller
   sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
                                  stdin): root's copy of the job when the fields a Retry takes are still what root
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
@@ -154,7 +162,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import activity, activity_event, agent_profiles, approval, files, grants, loop_events  # noqa: E402
-from ra_common import routes, signed, trace, turn  # noqa: E402
+from ra_common import overrides, routes, signed, trace, turn  # noqa: E402
 
 USAGE = __doc__.split("\n\n")[1]
 SECRETS_DIR = "/srv/agent/secrets"
@@ -166,6 +174,8 @@ SETTINGS_ENV = "/etc/remote-agent/env"  # the owner's runtime settings (approval
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
+OVERRIDE_DIR = os.path.join(SECRETS_DIR, "pr-overrides")  # root's record of each PR's owner overrides
+OVERRIDE_LOCK = os.path.join(SECRETS_DIR, "pr-overrides.lock")
 FACTS_FILE = os.path.join(SECRETS_DIR, "loop-facts.json")  # fact id -> when root wrote it (each fact once)
 FACTS_LOCK = os.path.join(SECRETS_DIR, "loop-facts.lock")
 FACTS_KEPT = 30 * 86400
@@ -309,6 +319,40 @@ def cmd_sign_sub(req, kind, now):
     return out
 
 
+def read_override(repo, pr):
+    """Root's record of the PR's owner overrides (ra_common/overrides.py), or None. Failed when it can't be trusted."""
+    path = os.path.join(OVERRIDE_DIR, f"{repo}#{pr}.json")
+    if not os.path.lexists(path):
+        return None
+    try:
+        return overrides.check(load_key(), json.loads(files.read_private(path, OVERRIDE_DIR, text=True)), repo, pr)
+    except (ValueError, Refused):
+        raise Failed("root's record of this PR's owner overrides is invalid") from None
+
+
+def cmd_sign_override(req, now):
+    if not owner_chat_turn():
+        raise Refused("only the owner's chat turn can record an owner override. Suggest it to the owner instead")
+    repo, pr = overrides.check_target(req)
+    files.ensure_dir(SECRETS_DIR)
+    with approval.Lock(OVERRIDE_LOCK):
+        out = overrides.sign(load_key(), read_override(repo, pr), req, now)
+        files.ensure_dir(OVERRIDE_DIR)
+        files.write_private(os.path.join(OVERRIDE_DIR, f"{repo}#{pr}.json"),
+                            json.dumps(out, ensure_ascii=False, sort_keys=True))
+    trace.trace(pr=pr, override=out["id"], decisions=len(out["findings"]))
+    return out
+
+
+def cmd_verify_override(stdin):
+    trace.trace("turn.verify_override")
+    repo, pr = overrides.check_target(read_stdin(stdin))
+    out = read_override(repo, pr) or {}
+    trace.trace(pr=pr, override=out.get("id"))
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def owner_controlled(jid):
     """Whether the owner stopped job `jid` or changed its rounds, or did so on a job it continues as a handoff
     (continuation_of: the same allocation). Root's own control records; an unreadable one counts as controlled."""
@@ -376,8 +420,8 @@ def sign_granted(req, kind, now):
 
 
 def cmd_sign(what, stdin, now):
-    # Job and Subscription requests distinguish deploy decisions from interactive owner turns.
-    kind = turn.kind_of(quiet=what in ("sub", "job"))
+    # These requests distinguish deploy decisions from interactive owner turns.
+    kind = turn.kind_of(quiet=what in ("sub", "job", "override"))
     trace.trace(f"turn.sign_{what}", kind=kind or "none")
     if turn.detached():
         raise Refused("this process is detached from its chat turn, so root signs nothing for it")
@@ -394,6 +438,8 @@ def cmd_sign(what, stdin, now):
         out = signed.sign_task(load_key(), req, kind, now, task=turn.task_of())
     elif what == "sub":
         out = cmd_sign_sub(req, kind, now)
+    elif what == "override":
+        out = cmd_sign_override(req, now)
     else:
         trace.trace(job=job_id_of(req))
         requester = job_requester(kind, req)
@@ -642,7 +688,9 @@ def written_facts(now):
 
 def cmd_note_fact(stdin, now):
     """One fact (loop_events), once per id. PR facts: the chat bridge only. Job facts: the dev-job worker only, for a
-    job root signed (its clone, origin and producer come from root's copy)."""
+    job root signed (its clone, origin and producer come from root's copy). override_recorded: the owner's chat turn
+    only, for the id root's record of that PR has now. override_applied: the worker for its job, else the chat bridge.
+    An override's count and origin come from the record (the count of an earlier one is the author's claim)."""
     trace.trace("turn.note_fact")
     req = read_stdin(stdin)
     kind = req.get("kind") if req.get("kind") in loop_events.FACTS else "other"
@@ -651,7 +699,7 @@ def cmd_note_fact(stdin, now):
     if trace_id is not None and not activity_event.valid_trace_id(trace_id):
         raise Refused("not a fact note")
     kept_job = None
-    if kind in loop_events.JOB_FACTS:
+    if kind in loop_events.JOB_FACTS or (kind == loop_events.OVERRIDE_APPLIED and req.get("job") is not None):
         jid = job_id_of({"id": req.get("job")})
         trace.trace(job=jid)
         require_job_worker()
@@ -659,6 +707,9 @@ def cmd_note_fact(stdin, now):
         if not kept:
             raise Refused("root has no signed copy of this job")
         kept_job = kept["job"]
+    elif kind == loop_events.OVERRIDE_RECORDED:
+        if not owner_chat_turn():
+            raise Refused("only the owner's chat turn notes an owner override")
     elif turn.sudo_caller() != turn.bridge_main_pid():
         raise Refused("only the chat bridge notes a PR fact")
     fields, bad = loop_events.checked_fact(req)
@@ -669,8 +720,15 @@ def cmd_note_fact(stdin, now):
         if loop_events.repo_of(kept_job) is None or (cont.get("pr") and cont["pr"] != fields["pr"]):
             raise Refused("the fact doesn't match root's copy of the job")
         fields.update(repo=kept_job["repo"], job=jid)
+    record = None
+    if kind in loop_events.OVERRIDE_FACTS:
+        record = read_override(fields["repo"], fields["pr"])
+        if record and record["id"] == fields["override"]:
+            fields["decisions"] = len(record["findings"])
+        elif not record or kind == loop_events.OVERRIDE_RECORDED or fields["decisions"] is None:
+            raise Refused("root has no such owner override")
     fid = loop_events.fact_id(kind, fields["repo"], fields["pr"], fields.get("head"), fields.get("job"),
-                              fields.get("round"))
+                              fields.get("round"), fields.get("override"))
     trace.trace(fact=fid)
     files.ensure_dir(SECRETS_DIR)
     with approval.Lock(FACTS_LOCK):
@@ -678,10 +736,10 @@ def cmd_note_fact(stdin, now):
         if fid in written:
             print(json.dumps({"ok": True, "fact": fid, "duplicate": True}))
             return 0
-        details = loop_events.fact_details(fields, fid, kept_job, trace_id)
-        source = "job" if kept_job is not None else "github"
+        details = loop_events.fact_details(fields, fid, kept_job, trace_id, record)
+        source = "github" if kind in loop_events.GITHUB_FACTS else "job"
         subject = f"{fields['repo']} #{fields['pr']}"
-        if not activity.record(source, kind, "done", fields.get("job") if kept_job is not None else None, "system",
+        if not activity.record(source, kind, "done", fields.get("job") if source == "job" else None, "system",
                                subject, details, tool="ra-turn"):
             raise Failed("the activity log couldn't be written")  # the producer tries again
         files.write_private(FACTS_FILE, json.dumps(dict(written, **{fid: int(now)}), sort_keys=True))
@@ -978,9 +1036,10 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or \
-        (cmd == "sign" and args in (["task"], ["job"], ["sub"])) or \
+        (cmd == "sign" and args in (["task"], ["job"], ["sub"], ["override"])) or \
         (cmd in ("check", "inspect", "verify", "continue", "migrate", "control", "take", "review", "boundary") and args == ["job"]) or \
         (cmd in ("verify", "end", "pin", "note") and args == ["sub"]) or \
+        (cmd == "verify" and args == ["override"]) or \
         (cmd == "note" and args in (["job"], ["fact"]))
     if not ok:
         print(USAGE, file=sys.stderr)
@@ -1001,6 +1060,8 @@ def run(argv, stdin=None, now=None):
         return cmd_review_job(stdin)
     if cmd == "inspect":
         return cmd_check_job(stdin, now, inspect_only=True)
+    if cmd == "verify" and args == ["override"]:
+        return cmd_verify_override(stdin)
     if cmd == "verify":
         return cmd_verify_sub(stdin) if args == ["sub"] else cmd_verify_job(stdin, now)
     if cmd == "end":
@@ -1035,6 +1096,7 @@ REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "
                   "turn.continue_job": ("job", "queue"), "turn.migrate_job": ("job", "run"),
                   "turn.sign_sub": ("github", "subscribe"), "turn.end_sub": ("github", "unsubscribe"),
                   "turn.pin_sub": ("github", "pr_pin"),
+                  "turn.sign_override": ("github", "override"),
                   "turn.begin": ("chat", "turn")}
 REFUSAL_ACTORS = {"run": "system", "retry": "owner"}
 

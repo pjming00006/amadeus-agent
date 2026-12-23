@@ -48,13 +48,21 @@ left, continue that loop with up to N more rounds (N: the owner's dev review rou
 Root checks both ([`signed.py`](../host/rootlib/ra_common/signed.py)). See
 [the grants](architecture/pr-subscriptions.md#read-only-and-the-grants).
 
+## Owner overrides
+
+What the owner decided in chat about a PR's review findings: `fix`, `followup` or `ignore` per finding, plus one
+scope note. Recorded with `agent-dev override`, only from the owner's chat turn. Root keeps one standing record per
+PR ([`overrides.py`](../host/rootlib/ra_common/overrides.py)), which holds across commits until the owner changes it.
+Dev jobs, reviews and Subscription turns get it in their prompt, and outside authors read the same text in the PR
+comment that starts with `[owner-override]`. See [Owner overrides](architecture/dev-jobs.md#owner-overrides).
+
 ## Loop events
 
 The activity log's dev job and Subscription lines, written only by root: a job queued, started, done or failed
 (and the owner's stop), a Subscription's start, events and end, and the loop's **facts**: a PR's push, ready,
-merge or close, a job's published step, finished review and PR link. A fact is logged once with a stable id,
-whether or not anything follows it. They are the one layer under the Feed and every Subscription.
-They hold codes, IDs and counts; the findings they point at stay in the job's record. See
+merge or close, a job's published step, finished review and PR link, and an owner override recorded or applied. A fact
+is logged once with a stable id, whether or not anything follows it. They are the one layer under the Feed and every
+Subscription. They hold codes, IDs and counts; the findings they point at stay in the job's record. See
 [Loop events](architecture/activity-log.md#loop-events).
 
 ## Where to look

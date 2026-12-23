@@ -635,6 +635,47 @@ Review-only gets exactly one review. A completed review uses one round. Approval
   even with budget left. Standalone Sync and review-only jobs keep their usual limits.
   Traces record job IDs, counts and outcomes without task or review text.
 
+#### Owner overrides
+
+What the owner decides in chat about a PR's review findings: `fix`, `followup` or `ignore` per finding, and one scope
+note. `agent-dev override --repo NAME --pr N` records it once, and every author and reviewer of the PR gets it.
+
+- **Record.** `sudo ra-turn sign override` accepts only an owner chat turn (the same check as an owner control) and
+  keeps one signed record per clone and PR (`/srv/agent/secrets/pr-overrides/<repo>#<pr>.json`, root 0600,
+  `ra_common/overrides.py`). A later decision for the same finding (same words, case and spacing aside) replaces the
+  earlier one, and a later note replaces the note. The record names no head, so it holds until the owner changes it.
+  Each recording gets a new id. The PR must be open and the host needs a GitHub identity.
+- **One reader, one wording.** `loop_content.overrides()` (`sudo ra-turn verify override`, any caller, read-only) is
+  the only way the text leaves root, and `pr_overrides.render()` words it: the block at the end of a prompt and the PR
+  comment are the same text, always the whole current list, with `[owner-override]` as the first line. So the latest
+  marked comment reads the same as root's record, whoever wrote the PR and however its review started.
+- **PR comment.** Every recording posts that text, whoever authors the PR at the moment, so the next author can be a
+  dev job or an outside one without any extra step. It is one comment (a review without a verdict, like the
+  runner's own comments) for authors outside this host (AGENTS.md). Nothing on the host reads it back. If GitHub
+  refuses it, the record stands and the command says to run it again.
+- **Dev turns** on the PR (fix, check fix, sync) end their prompt with the text. Before a fix round ends, the runner
+  reads the record again. If it changed, the same dev session gets the new list and applies it, once.
+- **Applied.** The PR body then has the line "Owner overrides seen/applied" with the record's id. The runner writes it
+  for a dev job. An outside author copies it from the comment, and the chat bridge finds it when it scans the PR
+  (GitHub's webhook for a push, or the next scan). Either way root logs `override_applied` once per record, from the
+  worker or the bridge. It is the author's own claim (`self_reported`), and the next review is the check.
+- **Activity** holds ids and counts only: `github override_recorded` and `github override_applied`
+  ([Loop events](activity-log.md#loop-events)).
+- **Review turns** (manual, `pr.review`, merge-only) end with the same text after their fixed task, read from root
+  for each round, never from the job file, the model or the PR. The reviewer names the decided line in
+  `owner_override`, and the runner grades by root's record (`review_policy.apply_overrides`): `followup` never blocks,
+  `ignore` is dropped and a `fix` that is still missing is at least major. A merge conflict always blocks.
+- **Subscription event turns** get the list with the event ([Delivery](pr-subscriptions.md#delivery)).
+- If root's record can't be read, the job fails instead of working without it.
+- Actions stay bound to their head as before (`pr.review`, `loop.extend`). An override starts nothing.
+- Traces: `turn.sign_override`, `turn.verify_override` (root), `pr_override.record`, `pr_override.comment`,
+  `pr_override.fact`, `pr_override.read` (failures only) and `dev_job.override`. A refusal is also a `github override`
+  activity event.
+
+Accepted as follow-ups (owner decisions 2026-12-22): an override posted while a round runs may apply only in the
+next round, external agents trust any marked comment from the owner's account, and `override_applied` is the author's
+own claim. Tests: `tests/test_review_override.py`.
+
 #### Who can request a job action
 
 Root decides in `ra-turn` from its own turn record and the sudo caller, never from the environment,
@@ -657,6 +698,7 @@ a matching message. Root still decides every request.
 - **Owner chat turn:** any live owner chat turn, in any conversation, Subscription or none. A quiet deploy
   decision turn doesn't count. Detached processes don't count either. Target, task, repository, round, lease and
   signature checks still apply. "Continue" covers `agent-dev continue ID` and `start --continue PR_OR_BRANCH`.
+  Only this turn can record an [owner override](#owner-overrides).
 - **Unattended turns** (scheduled tasks, follow-ups, check-ins, deploy decisions, the owner's forwarded mail,
   correspondent mail, failed-job investigations): no job action, even when the task holds a grant.
 - **Subscription event:** only the fixed review-only request for the bound PR and the eligible head, once per
@@ -725,8 +767,8 @@ record:
 - **What's refused** in a `jobfail` turn: `ra-email` sending (and every other non-read mode), `ra-drive`
   put/mkdir/mv/copy/trash/share/link/--discard, `ra-calendar` add/move/delete/--discard, `ra-repo`
   request/--discard, `ra-app` everything but `--list`, `--list-pending`, `--status`, `--history` and an app's
-  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|continue|cancel|stop|rounds`; `agent-tasks` except
-  `list` and `chats`; root's signatures below. Still allowed: the read commands, and `--approval` /
+  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|continue|cancel|stop|rounds|override`;
+  `agent-tasks` except `list` and `chats`; root's signatures below. Still allowed: the read commands, and `--approval` /
   `ra-repo --created` (the owner's signed taps). Refusals exit 3 with "this turn investigates a failed dev job
   and is read-only: …", trace reason `read_only_turn`.
 - **Signed requests** (`ra_common/signed.py`). The agent user has the instance role (it can invoke the wake-bot
@@ -756,6 +798,8 @@ record:
     run-once id isn't touched.
   - `sudo ra-turn continue job` accepts only the worker's `MainPID`. Root checks that the original job ran,
     verifies that the continuation preserves the signed task, checkout and settings, and issues a fresh stamp.
+  - `sudo ra-turn sign override` (`agent-dev override`): an owner chat turn only. See [Owner
+    overrides](#owner-overrides).
   - On startup the worker converts legacy checkpoints only when root verifies the record's digest
     (`sudo ra-turn migrate job`) and the checkout matches the saved branch and head. Root clears the retired
     digests after the migration pass.

@@ -11,7 +11,7 @@ from dataclasses import asdict
 
 from chat.notice_format import shorten
 from ra_common.text import one_line
-from devjobs import loop_content, loop_controller, loop_recovery, pr_subscriptions
+from devjobs import loop_content, loop_controller, loop_facts, loop_recovery, pr_overrides, pr_subscriptions
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
@@ -29,6 +29,44 @@ class JobSteps:
         reviewing = (self.phase and self.phase[0] == "review"
                      and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
         apply_control(self.job, stop_only=bool(reviewing))
+
+    def owner_overrides(self):
+        """The owner overrides of the job's PR from root's record now, or None (none, or no PR yet)."""
+        if not self.pr_number:
+            return None
+        record, problem = loop_content.overrides(self.job["repo"], self.pr_number, trace_id=self.job.get("trace_id"))
+        if problem:  # working without them would bring back what the owner already decided
+            self.fail(f"Could not read the owner overrides of PR #{self.pr_number}. {problem}")
+        return record
+
+    def dev_turn(self, ask, *, session=None, overrides=None):
+        """One dev session on the PR, its prompt ending with the owner overrides (read now unless given)."""
+        block = pr_overrides.render(overrides or self.owner_overrides())
+        return self.agent_turn(session, f"{ask}\n\n{block}" if block else ask, self.dev_dir, self.dev_rules)
+
+    def settle_overrides(self, rnd, session, seen, summary):
+        """Before a fix round ends: read the overrides again and have the same dev session apply a newer record.
+        One pass: anything newer still applies in the next round. -> the reply to publish. The job's claim to have
+        applied them goes into the PR body (pr_body) and, once published, the log (report_overrides)."""
+        latest = self.owner_overrides()
+        if latest and latest["id"] != (seen or {}).get("id"):
+            before, check_fix = self._git(self.dev_dir, "rev-parse", "HEAD"), self.check_fix_summary
+            session, reply = self.dev_turn(self.load("overrides_changed"), session=session, overrides=latest)
+            self.update(dev_sessions=[*self.job.get("dev_sessions", []), session])
+            self.note(f"dev, newer owner overrides {latest['id']}:\n{reply}")
+            self.check_cancel()
+            self.turn_check("fix", rnd, before)
+            self.check_fix_summary = self.check_fix_summary or check_fix
+            summary = reply if extract_pr_body(reply) else summary
+        if latest:
+            self.update(overrides_applied={"id": latest["id"], "decisions": len(latest["findings"])})
+        return summary
+
+    def report_overrides(self):
+        """The fact override_applied, once per record (root drops a repeat)."""
+        if applied := self.job.get("overrides_applied"):
+            loop_facts.job_fact(self.job, "override_applied", repo=self.job["repo"], pr=self.pr_number,
+                                override=applied["id"], decisions=applied["decisions"])
 
     def run_steps(self, pr=None, result=None):
         job = self.job
@@ -476,17 +514,20 @@ class JobSteps:
             self.fail("The branch changed after review. Run a review of the latest commit.", reason="pr_head_changed")
         ask = self.fix_prompt(rnd, dev_dir, self.base_ref, self.branch, summary, result)
         self.phase = ("fix", rnd)
-        fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)
+        overrides = self.owner_overrides()
+        fix_session, summary = self.dev_turn(ask, overrides=overrides)
         self.update(dev_sessions=[*job.get("dev_sessions", []), fix_session])
         self.note(f"dev fix {rnd}:\n{summary}")
         self.check_cancel()
         self.turn_check("fix", rnd, head)
+        summary = self.settle_overrides(rnd, fix_session, overrides, summary)
         # Prefer the fix report before the updated PR description for the progress event.
         body = extract_pr_body(summary)
         fix = summary.rpartition(body)[0].strip() if body else summary.strip()
         self.prepare_step_progress(rnd, fix or body)
         if not self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary):
             self.pending_step = None
+        self.report_overrides()
         self.summary = summary
 
     def prepare_step_progress(self, rnd, summary):

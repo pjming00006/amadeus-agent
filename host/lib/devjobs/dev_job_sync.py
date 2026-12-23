@@ -136,7 +136,7 @@ def tail(text, chars):
 
 class SyncSteps:
     """Needs from the Runner: job, repo_dir, dev_dir, base, base_ref, branch, dev_rules, pr_number, _git(),
-    note(), tell(), update(), agent_turn(), wait_killable(), pr_comment(), review_checkout(), review_turn(),
+    note(), tell(), update(), dev_turn(), wait_killable(), pr_comment(), review_checkout(), review_turn(),
     load(), push_branch(), lease_check() (lib/devjobs/dev_job_leases.py: every sync checks the job's lease first)."""
 
     def merge_settings(self, repo_dir, worktree):
@@ -268,7 +268,7 @@ class SyncSteps:
                 ask = self.load("sync", branch=self.branch, base=self.base, base_ref=self.base_ref,
                                 files=bullets(left), reused=bullets(reused) if reused else "- (none)",
                                 task=job["task"], base_changes=changes)  # commit messages last: never expanded
-                session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
+                session, reply = self.dev_turn(ask)
                 self.update(dev_sessions=(job.get("dev_sessions") or []) + [session],
                             syncs=(job.get("syncs") or 0) + 1)
                 self.note(f"sync:\n{reply}")
@@ -321,7 +321,7 @@ class SyncSteps:
         ask = self.load("check_fix", branch=self.branch, base_ref=self.base_ref, merge=merge[:7], check=shown,
                         output=tail(out, CHECK_OUTPUT_CHARS))
         self.phase = ("sync", rnd)
-        session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
+        session, reply = self.dev_turn(ask)
         self.update(dev_sessions=[*self.job.get("dev_sessions", []), session])
         self.note(f"check fix:\n{reply}")
         self.merge_left_clean(conflicts, "the check fix turn", reply)
@@ -352,7 +352,7 @@ class SyncSteps:
             self.check_line = f"`{shown}` passed"
             return self.check_line
         ask = self.load("turn_check_fix", branch=self.branch, check=shown, output=tail(out, CHECK_OUTPUT_CHARS))
-        session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
+        session, reply = self.dev_turn(ask)
         self.update(dev_sessions=[*self.job.get("dev_sessions", []), session])
         self.note(f"check fix after the {stage} turn:\n{reply}")
         self.check_fix_summary = reply.strip()[:700]

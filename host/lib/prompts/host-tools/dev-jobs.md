@@ -33,6 +33,13 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   dev, fix or sync turn and never pushes; the PR's author pushes the fixes, then the owner asks for another review.
   It needs an open PR. A conflict with the default branch is reported, never merged. A later `--continue` without
   the flag is a normal continuation.
+- When the owner decides review findings in chat, record it before anything else on that PR:
+  `agent-dev override --repo NAME --pr N [--fix TEXT] [--followup TEXT] [--ignore TEXT] [--note TEXT]`, each decision
+  repeatable. Record only what the owner decided, never your own advice. Write each finding as one short line that
+  makes sense without the review (what breaks, and where), and put scope notes in `--note`. It holds for later
+  commits, and every dev job, review and Subscription turn on the PR gets it. Don't repeat it in `--task`. To change
+  a decision, repeat the finding in the words the command shows. A new `--note` replaces the old one. With only
+  `--repo` and `--pr` it prints the current list.
 - Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise use the dev route.
 - Pass `--effort LEVEL` only when the owner clearly requests that level for this job. It covers
   development and review. Use the adapter's own level. If refused, report why and ask before

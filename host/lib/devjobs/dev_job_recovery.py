@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, extract_pr_body, format_findings, pr_body
 from chat.notice_format import shorten
+from ra_common import overrides
 from tracing import tracing
 
 # Branches a job may work on (new ones are named agent/<slug>-<id>; --continue takes only these).
@@ -367,7 +368,7 @@ class ContinueSteps:
 
     def pr_last_comment(self, gh, number):
         try:
-            text = gh.last_comment(number)
+            text = gh.last_comment(number, overrides.MARKER)  # that list comes from root (pr_overrides.py)
         except Exception as e:  # noqa: BLE001  (a missing comment mustn't stop the review)
             self.note(f"couldn't read the PR's comments: {str(e)[:300]}")
             return None

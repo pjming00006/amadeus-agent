@@ -10,8 +10,8 @@ A subscription record keeps only where it is in the log and the one delivery it 
   position then: facts before it are the baseline), "baseline" (the matching scan's facts) and "replay" (a ready PR
   opened after the subscription or a merge or close the match saw: delivered first).
 
-Matching: a PR fact by repo and the pinned PR (after bound_at); a job fact (dev_completed, review_completed, the
-job's `job finish` line) through the job: the job the subscription was set for, or the PR the job works on (its
+Matching: a PR fact or an owner override's fact by repo and the pinned PR (after bound_at); a job fact
+(dev_completed, review_completed, the job's `job finish` line) through the job: the job the subscription was set for, or the PR the job works on (its
 record, or the job_pr link when the record is gone), as pr_subscriptions.covers() checks; one from before the match
 only for the job that made it. Facts with the same
 producer trace (one scan) for one PR make one event: merged / closed / ready / push, in that order, with every change.
@@ -37,7 +37,7 @@ PR_FACTS = loop_events.PR_FACTS
 PROGRESS = ("dev_completed", "review_completed")
 REPLAY_WAIT = 3600  # a replayed fact root hasn't written yet is waited for this long, then left out
 DELIVERY_FIELDS = ("kind", "job", "pr", "changes", "head", "old", "pushes", "last", "result", "round", "stage",
-                   "outcome", "findings", "reviewed_head", "phase")
+                   "outcome", "findings", "reviewed_head", "phase", "override", "decisions")
 
 
 def trace_for(fid, sub_id):
@@ -91,7 +91,7 @@ def matches(sub, f, job, links, order):
     if f.get("repo") != sub.get("repo"):
         return False
     kind = f["kind"]
-    if kind in PR_FACTS:
+    if kind in PR_FACTS or kind in core.OVERRIDE_EVENTS:
         return (bool(core.bound_pr(sub)) and f["pr"] == core.bound_pr(sub) and not before_bind(sub, f, order)
                 and f["id"] not in (sub.get("baseline") or []))
     # Final reports belong to the finish delivery, even across separate polls or a delayed repair.
@@ -179,6 +179,14 @@ def progress_event(sub, f, job):
     return ev
 
 
+def override_event(sub, f):
+    """An owner override recorded or applied: ids and counts. The turn reads the text (loop_content.overrides)."""
+    head = (sub.get("seen") or {}).get("head")
+    return {"fact": f["id"], "facts": [f["id"]], "kind": f["kind"], "job": f.get("job"), "pr": f["pr"], "head": head,
+            "old": head, "pushes": [], "override": f["override"], "decisions": f["decisions"],
+            "origin": f.get("trace_id")}
+
+
 def finish_summary(f):
     return {"outcome": (f.get("verdict") or "unknown").replace("_", " "), "round": f.get("round"),
             "findings": f.get("findings"), "phase": f["phase"], "reviewed_head": f.get("reviewed_head")}
@@ -231,7 +239,7 @@ def advance(sub, facts, effects, now=None):
         f = todo[i]
         i += 1
         sub["cursor"] = {"ts": f["ts"], "fact": f["id"]}
-        job = job_of(f.get("job")) if f["kind"] not in PR_FACTS and f["kind"] != "job_pr" else None
+        job = job_of(f.get("job")) if f["kind"] in (*PROGRESS, "job_finish") else None
         if not matches(sub, f, job, links, order):
             continue
         if f["kind"] in PR_FACTS:
@@ -242,6 +250,8 @@ def advance(sub, facts, effects, now=None):
                 sub["cursor"] = {"ts": todo[i]["ts"], "fact": todo[i]["id"]}
                 i += 1
             ev = pr_event(sub, group, effects)
+        elif f["kind"] in core.OVERRIDE_EVENTS:
+            ev = override_event(sub, f)
         elif f["kind"] in PROGRESS:
             ev = progress_event(sub, f, job)
         else:
@@ -269,10 +279,12 @@ def event_of(sub, facts):
     by_id = {f["id"]: f for f in facts}
     primary = by_id.get(d.get("fact"))
     if primary is None or primary.get("repo") not in (None, sub.get("repo")) or (
-            primary["kind"] in PR_FACTS and primary["pr"] != core.bound_pr(sub)):
+            primary["kind"] in (*PR_FACTS, *core.OVERRIDE_EVENTS) and primary["pr"] != core.bound_pr(sub)):
         return None  # gone, or (the record is the agent's to write) a fact about another PR
     if primary["kind"] in PR_FACTS:
         ev.update(kind=PR_FACTS[primary["kind"]], head=by_id.get((d.get("facts") or [None])[-1], primary)["head"])
+    elif primary["kind"] in core.OVERRIDE_EVENTS:
+        ev.update({k: primary.get(k) for k in ("kind", "job", "pr", "override", "decisions")})
     elif primary["kind"] in PROGRESS:
         ev.update(kind=primary["kind"], job=primary["job"], pr=primary["pr"], head=primary["head"],
                   round=primary.get("round"))

@@ -95,6 +95,12 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
   `.github/pull_request_template.md`. Deployment says `/deploy <sha>` vs `/deploy <sha> now`, what restarts
   ("What restarts after a host deploy" in docs/ARCHITECTURE.md §6), and any laptop-only steps (or "no deploy needed").
   Dev jobs write the same format (`host/lib/prompts/dev-job-rules.md`; this repo's details in "Dev jobs on this repo").
+- **Owner overrides (outside authors):** a PR comment whose first line is `[owner-override]` (GitHub lists it with
+  the PR's reviews), from the owner's account or the one that opens this repo's dev job PRs, holds what the owner
+  decided about the review findings. The latest one is the whole current list. It wins over review grades and holds
+  for later commits. Read it again before each push. When the change follows it, put its "Owner overrides
+  seen/applied" line in the PR body before you push: the host logs it. Dev jobs and reviews on the host get the same
+  text in their prompt ([Owner overrides](docs/architecture/dev-jobs.md#owner-overrides)).
 - **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
   outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently

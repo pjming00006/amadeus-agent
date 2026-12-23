@@ -82,6 +82,10 @@ failed, with a try count) and its binding and push accounting.
   The worker logs `job_pr` when it opens or adopts the PR. A job's result is its `job finish` line. A successful edit to the PR description counts
   even when the commit stays the same. A check fix goes with the step it fixed. If another PR holds a lease, the
   parent job reports the fix once it pushes to its existing PR. The worker never waits for a delivery or reply.
+- **Owner overrides.** `override_recorded` (the owner recorded a decision in chat) and `override_applied` (the
+  PR's author, a dev job or not, says it applied it) reach every Subscription on the PR by repo and PR, like a finished
+  review. The fact carries an id and a count, and the turn gets the text from root's record
+  ([Owner overrides](dev-jobs.md#owner-overrides)). Neither can request a review or an extension.
 - **Matching.** A PR fact counts for a Subscription by repo and pinned PR, after the scan that pinned it (that
   scan's own facts are its baseline). A job fact counts through its job: the job the Subscription was set for, or
   the PR the job works on (its record, or the `job_pr` link when the record is gone), as
@@ -127,7 +131,9 @@ These records contain metadata only.
 
 `pr_sub_turns` verifies root's copy again when taking a delivery. It resumes the recorded agent and account in
 the original conversation. The prompt includes the owner's note, repo, PR, event, head, author, compare link
-and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
+and retained pushes, and the PR's current [owner overrides](dev-jobs.md#owner-overrides) from root's record, so
+advice and the `EXTEND_LOOP` choice start from what the owner already decided. PR text, job errors and review
+findings share one untrusted block with a fresh tag.
 
 Before posting a review, `dev_job_review.py` saves the round, commit, verdict and every graded finding in
 `review_reports`, after the earlier rounds. A review stays marked unpublished until GitHub accepts it. If
@@ -206,11 +212,13 @@ or publishing a review of another head. A granted review leaves the PR's file le
 | `/etc/remote-agent/config.json` | Host deploy | Bridge, CLI, jobs worker and root tools read the shared webhook allowlist |
 | `/srv/agent/secrets/pr-subscriptions/<id>.json` and lock, root 0600 | `ra-turn` | Root only. The bridge gets copies through `verify sub` and `pin sub` |
 | `~/.local/state/remote-agent/pr-subscriptions.json` and lock, agent-owned | Bridge, jobs worker and owner-turn CLIs | The same processes. Local records hold the binding, cursor and delivery state, no events |
+| `/srv/agent/secrets/pr-overrides/<repo>#<pr>.json` and lock, root 0600 | `ra-turn sign override` | Root only. Everyone else reads through `verify override` (`loop_content.overrides`) |
 | `/srv/agent/activity/*.jsonl` (loop facts), root 0644 | `ra-turn note fact` | The bridge's Subscriptions (`pr_sub_feed`), `activity` |
 | `/run/remote-agent/turns/*.json`, root 0644 | `ra-turn begin` | Root tools and `turn_record.current` |
 
 Only the bridge process may use `sudo ra-turn verify sub`, `pin sub` and `note sub`, and `note fact` for PR facts
-(job facts: the dev-job worker only). `note job` (dev jobs'
+(job facts: the dev-job worker only; `override_applied`: either; `override_recorded`: the owner's chat turn that
+recorded it). `note job` (dev jobs'
 lifecycle lines) is described in [Loop events](activity-log.md#loop-events). Root accepts `end sub`
 from the bridge or a cancellation from the owner's chat turn. In a normal Codex chat the `pr-sub` prefix rule
 lets the CLI run outside the sandbox.

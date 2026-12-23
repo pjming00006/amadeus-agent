@@ -4,6 +4,7 @@ import re
 
 from devjobs import dev_job_leases, loop_facts
 from devjobs.dev_job_cards import parse_time
+from ra_common import overrides
 from ra_common import signed as ra_signed
 from tracing import turn_record
 
@@ -42,7 +43,8 @@ def pr_facts(pr, gh_repo):
             "author": author if GITHUB_LOGIN.fullmatch(author) else "", "title": str(pr.get("title") or ""),
             "same_repo": ((head.get("repo") or {}).get("full_name") or "").lower() == gh_repo.lower()
                          and (base or "").lower() == gh_repo.lower(),
-            "head": head.get("sha") or "", "draft": bool(pr.get("draft")), "state": state}
+            "head": head.get("sha") or "", "draft": bool(pr.get("draft")), "state": state,
+            "applied": overrides.applied_in(pr.get("body"))}
 
 
 def adopt(sub, facts, base=None):

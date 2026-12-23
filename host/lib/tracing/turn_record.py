@@ -196,8 +196,15 @@ def _json_answer(out, problem, refused):
 
 def sign(what, obj, run=None, trace_id=None):
     """Root's signature for an agent-tasks request (what="task": the signed request), a new dev job ("job": its
-    "signed" stamp) or a new PR subscription ("sub": root's signed copy). -> (dict, problem, refused)."""
+    "signed" stamp), a new PR subscription ("sub": root's signed copy) or the owner's decisions about a PR's findings
+    ("override": root's new record). -> (dict, problem, refused)."""
     return _json_answer(*_root(["sign", what], obj, run, trace_id))
+
+
+def verify_override(repo, pr, run=None, trace_id=None):
+    """Root's record of a PR's owner overrides ({} for none). Read it through devjobs.loop_content.overrides().
+    -> (dict, problem, refused)."""
+    return _json_answer(*_root(["verify", "override"], {"repo": repo, "pr": pr}, run, trace_id))
 
 
 def verify_sub(sub_id, run=None, trace_id=None, *, ended=False):
@@ -237,12 +244,14 @@ def note_job(job_id, event, run=None, trace_id=None, **meta):
     return _json_answer(*_root(["note", "job"], req, run, trace_id))
 
 
-FACT_FIELDS = ("kind", "repo", "pr", "head", "job", "opened", "round", "verdict", "findings", "review_status")
+FACT_FIELDS = ("kind", "repo", "pr", "head", "job", "opened", "round", "verdict", "findings", "review_status",
+               "override", "decisions")
 
 
 def note_fact(kind, run=None, trace_id=None, **fields):
     """Root writes one fact of the loop, once per fact id (ra_common/loop_events.py): a PR fact from the chat bridge,
-    a job fact from the dev-job worker. -> ({"ok", "fact", "duplicate"}, problem, refused)."""
+    a job fact from the dev-job worker, override_recorded from the owner's chat turn, override_applied from the
+    worker or the bridge. -> ({"ok", "fact", "duplicate"}, problem, refused)."""
     req = {"kind": kind, "trace_id": trace_id,
            **{k: v for k, v in fields.items() if k in FACT_FIELDS and v is not None}}
     return _json_answer(*_root(["note", "fact"], req, run, trace_id))

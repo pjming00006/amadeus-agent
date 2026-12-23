@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
-from devjobs import dev_job_git, loop_controller, loop_recovery, review_policy
+from devjobs import dev_job_git, loop_controller, loop_recovery, pr_overrides, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, blocking_findings, find_review, finding_texts, format_findings
@@ -71,6 +71,7 @@ class ReviewSteps:
         task = self.job.get("task") or ""
         if policy:
             rules += policy.prompt(selected, task)
+        overrides = self.owner_overrides()  # every round, manual, granted or merge-only: root's record as it is now
         commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
         full = rnd != "merge"
@@ -97,12 +98,16 @@ class ReviewSteps:
                 ask += "\n\n" + self.load("review_diff", pieces=piece_list(pieces), carried=piece_list(carried),
                                           samples="\n".join(f"- {sample}" for sample in samples) or "None.")
                 pieces.extend(carried)
+            if overrides:  # last, after everything the PR's author wrote (review-rules.md)
+                ask += "\n\n" + pr_overrides.render(overrides)
             result, found, missing = self.review_verdict(where, ask, rules, pieces)
             if full:
                 self.unread_patches = [(piece.patch(), piece.files) for piece in missing]
         result.pop("receipts", None)
         if found and policy:
             policy.apply(result, selected, task, self.note)
+        if found and overrides:
+            review_policy.apply_overrides(result, overrides, self.note)
         coverage = {}
         incomplete = bool(found and missing and result["verdict"] == "approve")
         if full:

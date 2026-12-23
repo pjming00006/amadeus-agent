@@ -19,6 +19,11 @@ and content), so the same fact written or read twice is one fact; root writes ea
   job dev_completed | review_completed               the dev-job worker published a step or finished a review
                              (job, repo, pr, round, head, verdict, findings, producer: the job's agent)
   job job_pr                 the dev-job worker opened or adopted the job's PR (job, repo, pr)
+  github override_recorded   the owner recorded overrides for a PR in chat (repo, pr, override: the record's id,
+                             decisions: how many stand now); its text stays in root's record (overrides.py)
+  github override_applied    the PR's author says it applied that override (repo, pr, override, decisions, and the job
+                             when a dev job did): the dev-job worker for its round, the chat bridge for an outside
+                             author's line in the PR body. The author's own claim: root adds "self_reported": true
 Root takes the origin (chat, conversation) and the clone's name from its own signed copy (of the job or the
 Subscription), never from the request. The rest are fixed codes, ids and counts the caller passes and root checks:
 pr, continues (the PR a continuation picks up), round (a number or "merge"), verdict (VERDICTS), findings (a count).
@@ -32,20 +37,22 @@ Stdlib only.
 import hashlib
 import re
 
-from ra_common import signed
+from ra_common import overrides, signed
 
 JOB_EVENTS = {"queued": ("queue", "started"), "done": ("finish", "done"), "failed": ("finish", "failed")}
 JOB_START = ("start", "started")
 JOB_ACTIONS = ("queue", "start", "finish")
 STOPS = ("stop", "now", "after-round")  # a job control that takes a queued job out of the queue
+OVERRIDE_RECORDED, OVERRIDE_APPLIED = OVERRIDE_FACTS = ("override_recorded", "override_applied")
 SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended", "dev_completed", "review_completed",
-              "subscribed")  # a Subscription event's codes (`ra-turn note sub` takes only these)
+              *OVERRIDE_FACTS, "subscribed")  # a Subscription event's codes (`ra-turn note sub` takes only these)
 VERDICTS = ("approve", "changes", "clean", "needs_attention", "accepted", "failed", "pr_wait", "unknown")
 CHAT = re.compile(r"-?[0-9]{1,20}").fullmatch
 CONV = re.compile(r"[0-9a-f]{1,16}").fullmatch
 PR_FACTS = {"pr_push": "push", "pr_ready": "ready", "pr_merged": "merged", "pr_closed": "closed"}  # action -> event
 JOB_FACTS = ("dev_completed", "review_completed", "job_pr")
-FACTS = (*PR_FACTS, *JOB_FACTS)
+GITHUB_FACTS = (*PR_FACTS, *OVERRIDE_FACTS)  # the facts with source "github"; the rest are "job"
+FACTS = (*GITHUB_FACTS, *JOB_FACTS)
 FACT_ID = re.compile(r"f_[0-9a-f]{16}").fullmatch
 ROUND_MAX = 99
 PR_MAX = 10**9
@@ -138,10 +145,13 @@ def repo_of(record):
 
 # ---- facts ----------------------------------------------------------------------------------------------------
 
-def fact_id(kind, repo, pr=None, head=None, job=None, rnd=None):
+def fact_id(kind, repo, pr=None, head=None, job=None, rnd=None, override=None):
     """A fact's stable id from its content: a PR fact by kind, repo, PR and head; a job fact by kind, job, round and
-    head (job_pr: job and PR). The same fact always gets the same id, whoever writes or reads it."""
-    if kind in PR_FACTS:
+    head (job_pr: job and PR); an override fact by kind, repo, PR and override. The same fact always gets the
+    same id, whoever writes or reads it."""
+    if kind in OVERRIDE_FACTS:
+        parts = (kind, repo, pr, override)
+    elif kind in PR_FACTS:
         parts = (kind, repo, pr, head)
     elif kind == "job_pr":
         parts = (kind, job, pr)
@@ -167,6 +177,15 @@ def checked_fact(req, kept_job=None):
     out = {"kind": kind, "pr": pr_number(req.get("pr"))}
     if out["pr"] is None:
         return None, "pr"
+    if kind in OVERRIDE_FACTS:
+        if not (isinstance(req.get("override"), str) and overrides.ID(req["override"])):
+            return None, "override"
+        if not (isinstance(req.get("repo"), str) and signed.REPO_NAME(req["repo"])):
+            return None, "repo"
+        if req.get("decisions") is not None and count(req["decisions"]) is None:
+            return None, "decisions"
+        out.update(override=req["override"], repo=req["repo"], decisions=req.get("decisions"))
+        return out, None
     head = req.get("head")
     if head is not None and not (isinstance(head, str) and signed.GIT_OID(head)):
         return None, "head"
@@ -201,15 +220,21 @@ def checked_fact(req, kept_job=None):
     return out, None
 
 
-def fact_details(fields, fid, kept_job, trace_id):
+def fact_details(fields, fid, kept_job, trace_id, kept_override=None):
     """A fact's details, in the order make() keeps them (at most DETAILS_MAX): the id, then the origin, clone and
-    producer from root's copy of the job (job facts), then the checked fields."""
+    producer from root's copy of the job (job facts; an override's origin: from root's record), then the checked
+    fields."""
     job = kept_job if isinstance(kept_job, dict) else {}
     agent = str(job.get("agent") or "")
-    details = {"fact": fid, **(job_origin(job) if job else {}), "repo": fields.get("repo") or repo_of(job),
-               "pr": fields["pr"], "head": fields.get("head"), "job": None if job else fields.get("job"),
+    # An override record's origin has a Subscription's shape.
+    origin_ = sub_origin(kept_override) if kept_override else job_origin(job)
+    details = {"fact": fid, **origin_, "repo": fields.get("repo") or repo_of(job),
+               "pr": fields["pr"], "head": fields.get("head"),
+               "job": fields.get("job") if fields.get("kind") in GITHUB_FACTS else None,
                "round": fields.get("round"), "verdict": fields.get("verdict"), "findings": fields.get("findings"),
-               "review_status": fields.get("review_status"),
+               "review_status": fields.get("review_status"), "override": fields.get("override"),
+               "decisions": fields.get("decisions"),
+               "self_reported": True if fields.get("kind") == OVERRIDE_APPLIED else None,
                "opened": fields.get("opened"), "producer": agent if signed.NAME_PART(agent) else None,
                "trace_id": trace_id}
     return {k: v for k, v in details.items() if v is not None}
@@ -218,13 +243,13 @@ def fact_details(fields, fid, kept_job, trace_id):
 def fact(ev):
     """One fact as the readers take it, or None (not a fact, or its id doesn't match its content):
     {"id", "kind", "ts", "repo", "pr", "head", "job", "round", "verdict", "findings", "opened", "producer",
-    "trace_id"}. A job fact's job is its request id."""
+    "trace_id"} (an override fact also "override" and "decisions"). A job fact's job is its request id."""
     action, d = ev.get("action"), ev.get("details") or {}
     if ev.get("actor") != "system" or ev.get("outcome") != "done" or action not in FACTS:
         return None
-    if (ev.get("source"), action in PR_FACTS) not in (("github", True), ("job", False)):
+    if (ev.get("source"), action in GITHUB_FACTS) not in (("github", True), ("job", False)):
         return None
-    job = d.get("job") if action in PR_FACTS else ev.get("request_id")
+    job = d.get("job") if action in GITHUB_FACTS else ev.get("request_id")
     out = {"id": d.get("fact"), "kind": action, "ts": ev.get("ts"), "repo": d.get("repo"),
            "pr": pr_number(d.get("pr")), "head": d.get("head"), "job": job, "round": round_value(d.get("round")),
            "verdict": d.get("verdict") if d.get("verdict") in VERDICTS else None, "findings": count(d.get("findings")),
@@ -232,8 +257,10 @@ def fact(ev):
            "trace_id": d.get("trace_id")}
     if action == "review_completed" and d.get("review_status"):
         out["review_status"] = d["review_status"]
+    if action in OVERRIDE_FACTS:
+        out.update(override=d.get("override"), decisions=count(d.get("decisions")))
     if not (out["pr"] and isinstance(out["repo"], str)) or out["id"] != fact_id(
-            action, out["repo"], out["pr"], out["head"], job, out["round"]):
+            action, out["repo"], out["pr"], out["head"], job, out["round"], out.get("override")):
         return None
     return out
 
@@ -310,9 +337,15 @@ def is_sub_event(ev):
         (action == "pr_event" and actor == "system") or (action == "unsubscribe" and actor in ("owner", "system")))
 
 
+def is_override(ev):
+    return ev.get("action") in OVERRIDE_FACTS and fact(ev) is not None
+
+
 def event_key(ev):
     """What tells two Subscription events apart beyond the log's own fields (one second, one Subscription, one
-    outcome): the event's own trace id and kind. "" for any other event."""
+    outcome): the event's own trace id and kind; two override facts: their id. "" for any other event."""
+    if is_override(ev):
+        return str(ev["details"].get("fact") or "")
     if not is_sub_event(ev):
         return ""
     d = ev.get("details") or {}
@@ -320,8 +353,8 @@ def event_key(ev):
 
 
 def origin(ev):
-    """{"chat", "conv"} root wrote on a job or Subscription event (from its signed copy), or None."""
-    if not (is_job_event(ev) or is_sub_event(ev)):
+    """{"chat", "conv"} root wrote on a job, Subscription or override event (from its signed copy), or None."""
+    if not (is_job_event(ev) or is_sub_event(ev) or is_override(ev)):
         return None
     d = ev.get("details") or {}
     out = {k: str(d[k]) for k, check in (("chat", CHAT), ("conv", CONV)) if check(str(d.get(k) or ""))}
@@ -332,8 +365,10 @@ JOB_WORDS = {"started": "queued", "done": "done", "failed": "failed"}
 
 
 def feed_item(ev):
-    """The Feed's fields for one job or Subscription event, or None when it doesn't count (or isn't one):
-    a job queued / done / failed; a Subscription's start, each delivered event and its end once its card was out.
+    """The Feed's fields for one job, Subscription or override event, or None when it doesn't count (or isn't one):
+    a job queued / done / failed; a Subscription's start, each delivered event and its end once its card was out;
+    an owner override recorded or applied ("src": "override", "decisions": the count; the latest one per PR). Its
+    delivery to a Subscription isn't a second entry.
     A job's start or the owner's stop of it -> {"key", "drop": True}: its queued entry goes, and nothing shows
     (the Feed only ever said queued, done or failed).
     -> {"src", "rid", "key", "word" (jobs), "pr", and for a Subscription "sub", "kind", "reason", "outcome",
@@ -347,7 +382,12 @@ def feed_item(ev):
                 "pr": pr_number(d.get("pr")) or pr_number(d.get("continues")), "repo": repo_of(d),
                 "outcome": verdict_code(d.get("verdict")), "round": round_value(d.get("round")),
                 "findings": count(d.get("findings")), **(finish_fields(d) or {})}
-    if not is_sub_event(ev) or not rid:
+    if is_override(ev):
+        f = fact(ev)
+        return {"src": "override", "rid": f["override"], "key": f"override:{f['repo']}#{f['pr']}",
+                "word": "recorded" if f["kind"] == OVERRIDE_RECORDED else "applied (self-reported)",
+                "pr": f["pr"], "repo": f["repo"], "decisions": f["decisions"]}
+    if not is_sub_event(ev) or not rid or d.get("event") in OVERRIDE_FACTS:
         return None
     if ev["action"] == "unsubscribe":
         if d.get("active") is not True:
