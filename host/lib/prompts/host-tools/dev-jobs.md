@@ -28,6 +28,8 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   An open development PR holds its files for 60 minutes by default, even after approval or a stop.
   A continuation inherits the hold and starts a fresh window when it ends. Merge, close or **Release**
   frees the files sooner. Use `--keep-hold` only when the owner wants to disable expiry.
+- For an outside PR, store the owner's brief before the first development `--continue` with
+  `agent-dev brief --repo NAME --branch agent/SLUG --file PATH`.
 - Add `--review-only` to a `--continue` only when the owner wants a review and no fixes, e.g. for a PR someone
   else wrote: the job runs `make validate` once, reviews once, posts the review on the PR and ends. It never runs a
   dev, fix or sync turn and never pushes; the PR's author pushes the fixes, then the owner asks for another review.

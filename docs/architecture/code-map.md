@@ -421,6 +421,7 @@ host/lib/devjobs/dev_jobs.py        executes the steps of each dev and review jo
 host/lib/devjobs/loop_controller.py selects the next step and tracks the first and active job IDs
 host/lib/devjobs/loop_status.py     resolves loop and PR lookups and checks the target before a continuation
 host/lib/devjobs/loop_recovery.py   verifies interrupted steps with root and repairs pending facts
+host/lib/devjobs/dev_job_briefs.py stores and reads briefs by repository and branch
 host/lib/devjobs/dev_job_gates.py   tracks PR-based scheduling gates and owner releases
 host/lib/devjobs/dev_job_git.py     runs Git operations under repo locks and checks the vault policy before remote access
 host/lib/devjobs/dev_job_leases.py  manages file-scope leases for parallel jobs
