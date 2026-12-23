@@ -33,8 +33,8 @@ Rules:
   with a fine-grained PAT. It has no Checks permission, so do not ask the owner to add one. For Actions
   CI, use `logs` for error lines and `validate-result` for the test artifact of a known attempt. Both use
   Actions: Read.
-- This repo's `validate` workflow runs only on pushes to `main` that pass the path filters and on manual
-  runs (`workflow_dispatch`). It is normal for a PR head to have no Actions runs.
+- This repo's `validate` workflow runs nightly on `main` and skips checks when no relevant files changed.
+  Manual runs (`workflow_dispatch`) always run the checks. A PR head normally has no Actions runs.
 - At most 10 runs a minute: don't poll in a loop. If it says no credential or no owner is set up, tell the owner
   (README: GitHub PR status). If a repo isn't on its list, or the GitHub App isn't installed on it, tell the
   owner (`make repo-add REPO=OWNER/NAME`, or install the App on it); don't try to work around it.

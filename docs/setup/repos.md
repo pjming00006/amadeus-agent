@@ -117,7 +117,7 @@ sudo ra-github issue remote-agent 14 --comments # state, labels, assignees, link
 - **Actions CI needs Actions: Read-only.** This permission covers failed jobs and steps in `pr` and
   `checks`, job logs in `ra-github logs`, and test artifacts in `ra-github validate-result`. It is
   available to both a fine-grained PAT and a GitHub App. PR heads normally have no `validate` runs because
-  the workflow runs on qualifying pushes to `main` and manual dispatch. See [CI results](ci-results.md).
+  the workflow runs nightly on `main` and by hand on any branch. See [CI results](ci-results.md).
 - **Issues need Issues: Read-only.** Add it to the App (GitHub asks you to accept the new permission on the
   installation) or to the PR token. Without it `issues` and `issue` say "the credential can't read issues" and
   name the permission; everything else works.

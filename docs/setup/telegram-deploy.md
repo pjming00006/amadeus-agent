@@ -36,8 +36,8 @@ library to sign App tokens.
 
 How it stays safe when the agent writes the code:
 - **Validation.** Dev jobs run `make validate` locally, and the host checks the merge result for eligible agent
-  PRs before you merge. GitHub Actions checks pushes to `main` outside the documentation filters, and you
-  can run it by hand on a branch. See [CI results](ci-results.md).
+  PRs before you merge. GitHub Actions checks relevant changes on `main` nightly. You can also run
+  the checks by hand on a branch. See [CI results](ci-results.md).
 - **You pick the commit.** Only your allowlisted Telegram account can trigger a deploy, for an exact commit on `main`
   you reviewed. The agent can push code but can't deploy it. GitHub Actions never gets AWS credentials.
 - **Only what you merged on GitHub.** The agent's deploy key can push to `main` (a private repo on GitHub Free has no
