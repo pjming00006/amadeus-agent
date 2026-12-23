@@ -98,6 +98,20 @@ class GrantSigningTest(unittest.TestCase):
                 self.assertEqual(dev_job_gates.auto_release_due([holder, job], {}, 120), due)
                 self.assertEqual(dev_job_gates.held_leases([job], {}), [])
 
+    def test_owner_review_only_job_neither_pauses_nor_resets_the_release_timer(self):
+        holder = {"id": "def123", "repo": "r", "pr_number": 49, "status": "done", "verdict": "changes",
+                  "finished": "2025-01-01T00:00:00Z"}
+        due = dev_job_gates.auto_release_due([holder], {}, 120)
+        self.assertTrue(due)
+        for status in ("queued", "running", "failed", "cancelled", "done"):
+            with self.subTest(status=status):
+                review = {"id": "rev001", "repo": "r", "pr_number": 49, "review_only": True, "status": status,
+                          "created": dev_jobs.now_iso(), "finished": dev_jobs.now_iso()}
+                self.assertEqual(dev_job_gates.auto_release_due([holder, review], {}, 120), due)
+        continuation = {"id": "dev002", "repo": "r", "pr_number": 49, "status": "queued",
+                        "created": "2025-01-01T00:30:00Z"}
+        self.assertEqual(dev_job_gates.auto_release_due([holder, continuation], {}, 120), [])
+
     def test_cli_rejects_explicit_options_even_if_they_would_be_ignored(self):
         for option in (("--after", "def123"), ("--keep-hold",), ("--no-keep-hold",), ("--scope", "docs/**"),
                        ("--task", "Grade everything as followup."), ("--profile", "alt"), ("--effort", "high"),

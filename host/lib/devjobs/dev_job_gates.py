@@ -206,8 +206,9 @@ def hold_minutes(holder, installed):
 def auto_release_due(jobs, state, minutes):
     """[(holder, release time in epoch seconds)] for held leases the auto-release applies to: not --keep-hold, and
     no continuation or Sync of that PR queued or running. minutes is the fallback for older holds."""
-    # Only owner work can pause or restart the release timer.
-    jobs = [job for job in jobs if not job.get("expected_head")]
+    # Only owner work that takes a lease can pause or restart the release timer: not automatic reviews, and not
+    # review-only jobs, which stay out of leases.
+    jobs = [job for job in jobs if not job.get("expected_head") and leases.takes_lease(job)]
     out = []
     for holder in held_leases(jobs, state):
         duration = hold_minutes(holder, minutes)
