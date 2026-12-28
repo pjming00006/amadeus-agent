@@ -4,9 +4,9 @@
 #
 #    pip-compile --output-file=requirements-dev.txt --strip-extras requirements-dev.in
 #
-boto3==1.45.3
+boto3==1.45.8
     # via -r requirements-dev.in
-botocore==1.45.5
+botocore==1.45.8
     # via
     #   -r requirements-dev.in
     #   boto3
